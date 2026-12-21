@@ -1,0 +1,37 @@
+# Code Review
+
+面向本地编码闭环的多视角、多轮次代码评审上下文，旨在让独立的评审方结合仓库领域规范与历史判例，与编码方对齐代码实现并持续沉淀领域认知。
+
+## Language
+
+**Author Agent**:
+负责在目标代码库中实现需求，并根据评审反馈修改代码、提供验证证据或提交 **Rebuttal** 的编码智能体。
+_Avoid_: Coding Agent, Writer, 编码器
+
+**Review Lens**:
+聚焦于单一正交评审维度（如需求符合度、编码规范、缺陷风险或精简验证）的独立评审视角。每个 **Review Lens** 在隔离上下文中审视代码变更并产出原始发现。
+_Avoid_: Review Skill, Checker, Plugin, 子评审器
+
+**Lead Reviewer**:
+汇总各 **Review Lens** 的原始发现、依据仓库规范与 **Precedent** 消解视角冲突，并在 **Review Session** 中代表评审方与 **Author Agent** 进行多轮对齐的有状态主审角色。
+_Avoid_: Review Agent, Orchestrator, 聚合器
+
+**Review Session**:
+围绕一次代码变更从发起初审到最终通过或触发 **Escalation** 的完整多轮对齐生命周期。
+_Avoid_: Review Thread, Conversation, 评审任务
+
+**Finding**:
+经 **Lead Reviewer** 确认的、指向具体代码变更位置与预期差距的评审问题单，按约束力区分为必须闭环的阻塞项与仅供参考的建议项。
+_Avoid_: Issue, Comment, Bug, 评审意见
+
+**Rebuttal**:
+**Author Agent** 针对某条阻塞 **Finding** 提交的、附带仓库规范、历史决策或客观实测依据的正式抗辩。
+_Avoid_: Reply, Excuse, 解释, 申诉
+
+**Escalation**:
+当某条 **Finding** 陷入持续无进展停滞、抗辩僵局或触及未决架构取舍时，挂起当前 **Review Session** 并移交人类裁决的状态。
+_Avoid_: Fallback, Handoff, 报错中断
+
+**Precedent**:
+从人类对 **Escalation** 的裁决或历史评审反馈中提炼出的、绑定特定模块或路径作用域的评审判例（含必查规则与豁免例外），用于指导后续评审并在成熟后晋升为正式规范。
+_Avoid_: Memory, Feedback Log, 历史评论
