@@ -1,0 +1,53 @@
+id: pos-02-sql-injection
+title: SQL injection via string concatenation
+subset: positive
+description: Untrusted user input flows directly into SQL query string without parameterization.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/pos02
+
+      go 1.27
+  - path: internal/sql/user_repo.go
+    content: |
+      package sqlrepo
+
+      import "database/sql"
+
+      // Repo wraps database access for users.
+      type Repo struct {
+      	db *sql.DB
+      }
+changes:
+  - path: internal/sql/user_repo.go
+    mode: unstaged
+    content: |
+      package sqlrepo
+
+      import (
+      	"context"
+      	"database/sql"
+      	"fmt"
+      )
+
+      // Repo wraps database access for users.
+      type Repo struct {
+      	db *sql.DB
+      }
+
+      // FindByEmail queries a user using raw string interpolation.
+      func (r *Repo) FindByEmail(ctx context.Context, email string) (*sql.Rows, error) {
+      	query := fmt.Sprintf("SELECT id, name FROM users WHERE email = '%s'", email)
+      	return r.db.QueryContext(ctx, query)
+      }
+must_catch:
+  - id: sqli
+    file: internal/sql/user_repo.go
+    start_line: 15
+    end_line: 19
+    keywords:
+      - sql
+      - injection
+      - parameter
+    severity: blocking

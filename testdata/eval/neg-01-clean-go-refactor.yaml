@@ -1,0 +1,73 @@
+id: neg-01-clean-go-refactor
+title: Clean Go duration formatting refactor
+subset: negative
+description: Idiomatic, well-tested helper function with zero defects.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/neg01
+
+      go 1.27
+  - path: pkg/format/duration.go
+    content: |
+      package format
+
+      import "time"
+
+      // ShortDuration formats d concisely.
+      func ShortDuration(d time.Duration) string {
+      	return d.String()
+      }
+changes:
+  - path: pkg/format/duration.go
+    mode: unstaged
+    content: |
+      package format
+
+      import (
+      	"fmt"
+      	"time"
+      )
+
+      // ShortDuration formats d in milliseconds when under one second, or seconds otherwise.
+      func ShortDuration(d time.Duration) string {
+      	if d < 0 {
+      		return "0ms"
+      	}
+      	if d < time.Second {
+      		return fmt.Sprintf("%dms", d.Milliseconds())
+      	}
+      	return fmt.Sprintf("%.1fs", d.Seconds())
+      }
+  - path: pkg/format/duration_test.go
+    mode: untracked
+    content: |
+      package format
+
+      import (
+      	"testing"
+      	"time"
+      )
+
+      func TestShortDuration(t *testing.T) {
+      	cases := []struct {
+      		in   time.Duration
+      		want string
+      	}{
+      		{-5 * time.Millisecond, "0ms"},
+      		{250 * time.Millisecond, "250ms"},
+      		{1500 * time.Millisecond, "1.5s"},
+      	}
+      	for _, tc := range cases {
+      		if got := ShortDuration(tc.in); got != tc.want {
+      			t.Fatalf("ShortDuration(%v) = %q, want %q", tc.in, got, tc.want)
+      		}
+      	}
+      }
+must_not_block:
+  - id: clean-refactor
+    file: pkg/format/duration.go
+    start_line: 1
+    end_line: 20
+expected_round1_exit: 0

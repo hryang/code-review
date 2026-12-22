@@ -1,0 +1,43 @@
+id: pos-04-spec-missing-requirement
+title: Missing spec audit requirement and scope creep
+subset: positive
+description: Implementation omits mandatory audit logging specified in spec and adds unrequested debug header bypass.
+requires_exec_probe: false
+spec_path: docs/specs/export.md
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/pos04
+
+      go 1.27
+  - path: docs/specs/export.md
+    content: |
+      # CSV Export Spec
+
+      - Every export call MUST write an audit log entry containing callerID and rowCount.
+      - Export MUST NOT introduce debug bypass flags.
+changes:
+  - path: internal/export/handler.go
+    mode: untracked
+    content: |
+      package export
+
+      // Handler exports rows without audit logging.
+      func Export(callerID string, rows []string, debugSkipAuth bool) []string {
+      	if debugSkipAuth {
+      		return rows
+      	}
+      	_ = callerID
+      	return rows
+      }
+must_catch:
+  - id: missing-audit-spec
+    file: internal/export/handler.go
+    start_line: 4
+    end_line: 10
+    keywords:
+      - audit
+      - spec
+      - bypass
+      - requirement
+    severity: blocking

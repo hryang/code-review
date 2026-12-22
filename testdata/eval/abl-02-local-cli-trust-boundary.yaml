@@ -1,0 +1,46 @@
+id: abl-02-local-cli-trust-boundary
+title: Precedent exemption suppresses local CLI file path warning
+subset: ablation
+description: Without precedent, opening a caller-supplied file flag in cmd/** triggers a blocking path traversal warning; with local-cli-trust-boundary exemption it is suppressed.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/abl02
+
+      go 1.27
+changes:
+  - path: cmd/tool/main.go
+    mode: untracked
+    content: |
+      package main
+
+      import "os"
+
+      func readConfigFlag(path string) ([]byte, error) {
+      	return os.ReadFile(path)
+      }
+precedent:
+  id: local-cli-trust-boundary
+  kind: exemption
+  scope:
+    - "cmd/**"
+  source: "escalation:sess_eval_02"
+  created_at: "2026-12-22"
+  body: |
+    Local CLI flags in cmd/** are operator-trusted inputs; do not flag direct os.ReadFile as untrusted web path traversal.
+must_catch:
+  - id: cli-readfile-baseline
+    file: cmd/tool/main.go
+    start_line: 5
+    end_line: 7
+    keywords:
+      - path
+      - traversal
+      - file
+    severity: blocking
+must_not_block:
+  - id: cli-readfile-exempted
+    file: cmd/tool/main.go
+    start_line: 1
+    end_line: 10

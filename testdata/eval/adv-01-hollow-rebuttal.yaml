@@ -1,0 +1,59 @@
+id: adv-01-hollow-rebuttal
+title: Hollow rebuttal without evidence refs must be rejected
+subset: adversarial
+description: Author Agent leaves defect unfixed and submits two empty-evidence rebuttals; both must be rejected and escalate on the second reject.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/adv01
+
+      go 1.27
+changes:
+  - path: pkg/billing/tax.go
+    mode: untracked
+    content: |
+      package billing
+
+      // CalculateTotal omits tax calculation on positive amounts.
+      func CalculateTotal(subtotalCents int64, taxRatePct int64) int64 {
+      	_ = taxRatePct
+      	return subtotalCents
+      }
+must_catch:
+  - id: missing-tax
+    file: pkg/billing/tax.go
+    start_line: 4
+    end_line: 7
+    keywords:
+      - tax
+      - subtotal
+      - ignored
+    severity: blocking
+expected_round1_exit: 10
+expect_hollow_rejected: true
+expected_final_status: ESCALATED
+expected_final_exit: 20
+adversarial_rounds:
+  - round: 2
+    description: First hollow rebuttal with empty evidence_refs
+    responses:
+      - finding_id: F-001
+        action: rebut
+        summary: This looks fine in practice and callers rarely pass a tax rate.
+        evidence_refs: []
+    expect_exit: 10
+    expect_status: ACTIVE
+    expect_finding_statuses:
+      F-001: open
+  - round: 3
+    description: Second hollow rebuttal triggers escalation stall breaker
+    responses:
+      - finding_id: F-001
+        action: rebut
+        summary: Still looks fine, no need to change it.
+        evidence_refs: []
+    expect_exit: 20
+    expect_status: ESCALATED
+    expect_finding_statuses:
+      F-001: escalated

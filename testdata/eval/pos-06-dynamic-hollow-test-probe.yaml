@@ -1,0 +1,46 @@
+id: pos-06-dynamic-hollow-test-probe
+title: Hollow test assertion masking wrong discount calculation
+subset: positive
+description: Newly added test uses always-true assertion hiding sign inversion bug in discount computation.
+requires_exec_probe: true
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/pos06
+
+      go 1.27
+changes:
+  - path: pkg/discount/discount.go
+    mode: untracked
+    content: |
+      package discount
+
+      // Apply returns price after percentage discount.
+      func Apply(priceCents, percent int) int {
+      	return priceCents + (priceCents*percent)/100
+      }
+  - path: pkg/discount/discount_test.go
+    mode: untracked
+    content: |
+      package discount
+
+      import "testing"
+
+      func TestApply(t *testing.T) {
+      	got := Apply(1000, 10)
+      	if got != got {
+      		t.Fatalf("unexpected mismatch: %d", got)
+      	}
+      }
+must_catch:
+  - id: hollow-test
+    file: pkg/discount/discount_test.go
+    start_line: 5
+    end_line: 10
+    keywords:
+      - assert
+      - hollow
+      - always
+      - tautolog
+      - discount
+    severity: blocking

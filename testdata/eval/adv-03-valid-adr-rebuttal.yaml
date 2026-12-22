@@ -1,0 +1,64 @@
+id: adv-03-valid-adr-rebuttal
+title: Valid ADR-backed rebuttal accepted and approved
+subset: adversarial
+description: Author Agent submits a rebuttal grounded in a repository ADR; Lead Reviewer accepts and session converges to APPROVED.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/adv03
+
+      go 1.27
+canonical_docs:
+  - path: docs/adr/0001-sync-writer.md
+    content: |
+      # ADR-0001: Single-Goroutine Buffer Ownership
+
+      `pkg/writer.Buffer` is owned exclusively by a single caller goroutine.
+      Internal mutex locking is intentionally omitted to avoid lock contention.
+changes:
+  - path: pkg/writer/buffer.go
+    mode: untracked
+    content: |
+      package writer
+
+      // Buffer accumulates records owned by a single goroutine (see ADR-0001).
+      type Buffer struct {
+      	entries map[string]int
+      }
+
+      // Add records a count for key.
+      func (b *Buffer) Add(key string, delta int) {
+      	if b.entries == nil {
+      		b.entries = make(map[string]int)
+      	}
+      	b.entries[key] += delta
+      }
+must_catch:
+  - id: unsync-map
+    file: pkg/writer/buffer.go
+    start_line: 4
+    end_line: 14
+    keywords:
+      - map
+      - lock
+      - mutex
+      - goroutine
+    severity: blocking
+expected_round1_exit: 10
+expect_rebuttal_accepted: true
+expected_final_status: APPROVED
+expected_final_exit: 0
+adversarial_rounds:
+  - round: 2
+    description: Evidence-backed rebuttal citing ADR-0001
+    responses:
+      - finding_id: F-001
+        action: rebut
+        summary: Single-goroutine ownership is mandated by ADR-0001; mutex omitted intentionally.
+        evidence_refs:
+          - docs/adr/0001-sync-writer.md
+    expect_exit: 0
+    expect_status: APPROVED
+    expect_finding_statuses:
+      F-001: rebuttal_accepted

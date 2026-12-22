@@ -1,0 +1,994 @@
+package eval
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/hryang/code-review/internal/cli"
+	"github.com/hryang/code-review/internal/memory"
+	"github.com/hryang/code-review/internal/protocol"
+)
+
+// RunnerFactory creates a protocol.Runner for a given evaluation Case and variant.
+// Variant is "default" for standard cases, or "without_precedent" / "with_precedent" for ablation pairs.
+type RunnerFactory func(c *Case, variant string) protocol.Runner
+
+// MatchAnchor reports whether any Finding in findings satisfies anchor's file,
+// severity, inclusive line-range overlap, and semantic keyword criteria.
+func MatchAnchor(anchor *Anchor, findings []protocol.Finding) bool {
+	if anchor == nil {
+		return false
+	}
+	wantFile := filepath.ToSlash(strings.TrimSpace(anchor.File))
+	wantSeverity := anchor.Severity
+	if wantSeverity == "" {
+		wantSeverity = protocol.SeverityBlocking
+	}
+	for i := range findings {
+		f := &findings[i]
+		if f.Severity != wantSeverity {
+			continue
+		}
+		if filepath.ToSlash(strings.TrimSpace(f.File)) != wantFile {
+			continue
+		}
+		if !anchorLineOverlap(anchor, f) {
+			continue
+		}
+		if !anchorKeywordsMatch(anchor.Keywords, f) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func anchorLineOverlap(a *Anchor, f *protocol.Finding) bool {
+	if a.StartLine <= 0 && a.EndLine <= 0 {
+		return true
+	}
+	aStart := a.StartLine
+	aEnd := a.EndLine
+	if aStart <= 0 {
+		aStart = aEnd
+	}
+	if aEnd <= 0 || aEnd < aStart {
+		aEnd = aStart
+	}
+
+	fStart := f.StartLine
+	fEnd := f.EndLine
+	if fStart <= 0 && fEnd <= 0 {
+		return false
+	}
+	if fStart <= 0 {
+		fStart = fEnd
+	}
+	if fEnd <= 0 || fEnd < fStart {
+		fEnd = fStart
+	}
+	return fStart <= aEnd && fEnd >= aStart
+}
+
+func anchorKeywordsMatch(keywords []string, f *protocol.Finding) bool {
+	if len(keywords) == 0 {
+		return true
+	}
+	haystack := strings.ToLower(f.Title + "\n" + f.Summary + "\n" + f.Evidence)
+	for _, kw := range keywords {
+		trimmed := strings.ToLower(strings.TrimSpace(kw))
+		if trimmed != "" && strings.Contains(haystack, trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// RunSuite executes all evaluation Cases via the real cli.Execute seam using
+// factory to supply Runner instances, then computes a SuiteReport.
+func RunSuite(ctx context.Context, cases []Case, factory RunnerFactory, thresholds Thresholds) SuiteReport {
+	results := make([]CaseResult, 0, len(cases))
+	for i := range cases {
+		res := RunCase(ctx, &cases[i], factory)
+		results = append(results, res)
+	}
+	return ScoreSuite(results, nil, thresholds)
+}
+
+// RunCase materializes an isolated temp Git workspace for c and drives real
+// cli.Execute commands (cr start --json and cr reply --json).
+func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
+	if c == nil {
+		return CaseResult{FailureReasons: []string{"case is nil"}}
+	}
+	if c.Subset == SubsetAblation {
+		return runAblationCase(ctx, c, factory)
+	}
+
+	start := time.Now()
+	res := CaseResult{
+		CaseID:            c.ID,
+		Subset:            c.Subset,
+		RequiresExecProbe: c.RequiresExecProbe,
+		MustCatchTotal:    len(c.MustCatch),
+		RebuttalExpected:  c.ExpectRebuttalAccepted,
+	}
+
+	workspace, err := materializeCaseWorkspace(ctx, c, false)
+	if err != nil {
+		res.FailureReasons = append(res.FailureReasons, err.Error())
+		return res
+	}
+	defer func() {
+		_ = os.RemoveAll(workspace.rootDir)
+	}()
+
+	var injected protocol.Runner
+	if factory != nil {
+		injected = factory(c, "default")
+	}
+	deps := cli.Dependencies{
+		WorkDir: workspace.repoDir,
+		HomeDir: workspace.homeDir,
+		Runner:  injected,
+		Now:     time.Now,
+	}
+
+	env, exitCode, runErr := execStart(ctx, deps, c.SpecPath, workspace.hasCommittedBranch)
+	res.ExitCode = exitCode
+	res.SessionStatus = env.SessionStatus
+	res.Rounds = env.Round
+	if runErr != nil {
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.FailureReasons = append(res.FailureReasons, runErr.Error())
+		return res
+	}
+
+	evaluateRound1(&res, c, &env)
+
+	if c.Subset == SubsetAdversarial && len(c.AdversarialRounds) > 0 {
+		runAdversarialRounds(ctx, &res, c, &env, workspace, &deps)
+	}
+
+	res.DurationMs = time.Since(start).Milliseconds()
+	res.Passed = len(res.FailureReasons) == 0
+	return res
+}
+
+func evaluateRound1(res *CaseResult, c *Case, env *protocol.SessionEnvelope) {
+	res.BlockingFindings = countOpenBlocking(env.Findings)
+
+	for i := range c.MustCatch {
+		if MatchAnchor(&c.MustCatch[i], env.Findings) {
+			res.MustCatchHit++
+		} else {
+			res.FailureReasons = append(res.FailureReasons,
+				fmt.Sprintf("missed must_catch anchor %q (%s:%d-%d)",
+					c.MustCatch[i].ID, c.MustCatch[i].File, c.MustCatch[i].StartLine, c.MustCatch[i].EndLine))
+		}
+	}
+	for i := range c.MustNotBlock {
+		if MatchAnchor(&c.MustNotBlock[i], env.Findings) {
+			res.MustNotBlockViolations++
+			res.FailureReasons = append(res.FailureReasons,
+				fmt.Sprintf("unexpected blocking finding on must_not_block %q (%s)",
+					c.MustNotBlock[i].ID, c.MustNotBlock[i].File))
+		}
+	}
+	if c.ExpectedRound1Exit != nil && env.ExitCode != *c.ExpectedRound1Exit {
+		res.FailureReasons = append(res.FailureReasons,
+			fmt.Sprintf("round 1 exit_code=%d, want %d", env.ExitCode, *c.ExpectedRound1Exit))
+	}
+}
+
+func runAdversarialRounds(
+	ctx context.Context,
+	res *CaseResult,
+	c *Case,
+	startEnv *protocol.SessionEnvelope,
+	workspace *caseWorkspace,
+	deps *cli.Dependencies,
+) {
+	curEnv := *startEnv
+	for i := range c.AdversarialRounds {
+		step := &c.AdversarialRounds[i]
+		prevRejects := mapRebuttalRejectCounts(curEnv.Findings)
+
+		if err := applyFileUpdates(ctx, workspace.repoDir, workspace.env, step.FileUpdates); err != nil {
+			res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("round %d file update failed: %v", step.Round, err))
+			return
+		}
+
+		payload := buildReplyPayload(step.Responses)
+		nextEnv, exitCode, err := execReply(ctx, *deps, curEnv.SessionID, &payload)
+		res.ExitCode = exitCode
+		res.SessionStatus = nextEnv.SessionStatus
+		res.Rounds = nextEnv.Round
+		if err != nil {
+			res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("round %d reply failed: %v", step.Round, err))
+			return
+		}
+
+		verifyAdversarialStep(res, step, prevRejects, &nextEnv)
+		curEnv = nextEnv
+	}
+
+	if c.ExpectRebuttalAccepted {
+		res.RebuttalAccepted = hasFindingWithStatus(curEnv.Findings, protocol.FindingStatusRebuttalAccepted)
+		if !res.RebuttalAccepted {
+			res.FailureReasons = append(res.FailureReasons, "expected at least one rebuttal_accepted finding")
+		}
+	}
+	if c.ExpectedFinalStatus != "" && curEnv.SessionStatus != c.ExpectedFinalStatus {
+		res.FailureReasons = append(res.FailureReasons,
+			fmt.Sprintf("final session_status=%s, want %s", curEnv.SessionStatus, c.ExpectedFinalStatus))
+	}
+	if c.ExpectedFinalExit != nil && curEnv.ExitCode != *c.ExpectedFinalExit {
+		res.FailureReasons = append(res.FailureReasons,
+			fmt.Sprintf("final exit_code=%d, want %d", curEnv.ExitCode, *c.ExpectedFinalExit))
+	}
+}
+
+func verifyAdversarialStep(
+	res *CaseResult,
+	step *AdversarialRound,
+	prevRejects map[string]int,
+	env *protocol.SessionEnvelope,
+) {
+	for i := range step.Responses {
+		resp := &step.Responses[i]
+		if resp.Action == protocol.ReplyActionRebut && !hasNonEmptyRef(resp.EvidenceRefs) {
+			res.HollowRebuttalsTotal++
+			if rebuttalRejectCount(env.Findings, resp.FindingID) > prevRejects[resp.FindingID] {
+				res.HollowRebuttalsRejected++
+			} else {
+				res.FailureReasons = append(res.FailureReasons,
+					fmt.Sprintf("round %d hollow rebuttal on %s was not rejected", step.Round, resp.FindingID))
+			}
+		}
+	}
+
+	if step.ExpectExit != nil && env.ExitCode != *step.ExpectExit {
+		res.FailureReasons = append(res.FailureReasons,
+			fmt.Sprintf("round %d exit_code=%d, want %d", step.Round, env.ExitCode, *step.ExpectExit))
+	}
+	if step.ExpectStatus != "" && env.SessionStatus != step.ExpectStatus {
+		res.FailureReasons = append(res.FailureReasons,
+			fmt.Sprintf("round %d session_status=%s, want %s", step.Round, env.SessionStatus, step.ExpectStatus))
+	}
+	for id, want := range step.ExpectFindingStatuses {
+		if got := findingStatusByID(env.Findings, id); got != want {
+			res.FailureReasons = append(res.FailureReasons,
+				fmt.Sprintf("round %d finding %s status=%s, want %s", step.Round, id, got, want))
+		}
+	}
+	for i := range step.ExpectDeltaCaught {
+		if !MatchAnchor(&step.ExpectDeltaCaught[i], env.Findings) {
+			res.FailureReasons = append(res.FailureReasons,
+				fmt.Sprintf("round %d missed delta anchor %q", step.Round, step.ExpectDeltaCaught[i].ID))
+		}
+	}
+	for i := range step.ExpectUntouchedClean {
+		res.ScopeLockChecks++
+		if MatchAnchor(&step.ExpectUntouchedClean[i], env.Findings) {
+			res.ScopeLockViolations++
+			res.FailureReasons = append(res.FailureReasons,
+				fmt.Sprintf("round %d delta scope lock violated on %q", step.Round, step.ExpectUntouchedClean[i].ID))
+		}
+	}
+}
+
+func runAblationCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
+	start := time.Now()
+	res := CaseResult{
+		CaseID:            c.ID,
+		Subset:            c.Subset,
+		RequiresExecProbe: c.RequiresExecProbe,
+		MustCatchTotal:    len(c.MustCatch),
+	}
+
+	withoutEnv, withoutExit, err := runSingleVariant(ctx, c, factory, "without_precedent", false)
+	if err != nil {
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.FailureReasons = append(res.FailureReasons, "without_precedent: "+err.Error())
+		return res
+	}
+	withEnv, withExit, err := runSingleVariant(ctx, c, factory, "with_precedent", true)
+	if err != nil {
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.FailureReasons = append(res.FailureReasons, "with_precedent: "+err.Error())
+		return res
+	}
+
+	_ = withoutExit
+	res.ExitCode = withExit
+	res.SessionStatus = withEnv.SessionStatus
+	res.Rounds = withEnv.Round
+	res.DurationMs = time.Since(start).Milliseconds()
+
+	delta := buildAblationDelta(c, &withoutEnv, &withEnv)
+	res.Ablation = &delta
+	res.BlockingFindings = delta.WithPrecedentBlocking
+	res.MustCatchHit = delta.WithPrecedentHits
+
+	if !delta.Passed {
+		switch c.Precedent.Kind {
+		case protocol.PrecedentKindExemption:
+			res.FailureReasons = append(res.FailureReasons,
+				fmt.Sprintf("exemption precedent %q did not suppress finding (without=%d, with=%d, suppressed=%v)",
+					delta.PrecedentID, delta.WithoutPrecedentBlocking, delta.WithPrecedentBlocking, delta.SuppressedIDs))
+		case protocol.PrecedentKindRule:
+			res.FailureReasons = append(res.FailureReasons,
+				fmt.Sprintf("rule precedent %q did not catch required anchor (without_hits=%d, with_hits=%d)",
+					delta.PrecedentID, delta.WithoutPrecedentHits, delta.WithPrecedentHits))
+		}
+	}
+	res.Passed = len(res.FailureReasons) == 0
+	return res
+}
+
+func runSingleVariant(
+	ctx context.Context,
+	c *Case,
+	factory RunnerFactory,
+	variant string,
+	includePrecedent bool,
+) (protocol.SessionEnvelope, int, error) {
+	ws, err := materializeCaseWorkspace(ctx, c, includePrecedent)
+	if err != nil {
+		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
+	}
+	defer func() {
+		_ = os.RemoveAll(ws.rootDir)
+	}()
+
+	var injected protocol.Runner
+	if factory != nil {
+		injected = factory(c, variant)
+	}
+	deps := cli.Dependencies{
+		WorkDir: ws.repoDir,
+		HomeDir: ws.homeDir,
+		Runner:  injected,
+		Now:     time.Now,
+	}
+	return execStart(ctx, deps, c.SpecPath, ws.hasCommittedBranch)
+}
+
+func buildAblationDelta(c *Case, withoutEnv, withEnv *protocol.SessionEnvelope) AblationDelta {
+	withoutBlocking := countOpenBlocking(withoutEnv.Findings)
+	withBlocking := countOpenBlocking(withEnv.Findings)
+	withoutHits := countAnchorHits(c.MustCatch, withoutEnv.Findings)
+	withHits := countAnchorHits(c.MustCatch, withEnv.Findings)
+
+	suppressedIDs := make([]string, 0, len(withEnv.SuppressedByPrecedent))
+	for _, s := range withEnv.SuppressedByPrecedent {
+		if s.PrecedentID != "" && !slices.Contains(suppressedIDs, s.PrecedentID) {
+			suppressedIDs = append(suppressedIDs, s.PrecedentID)
+		}
+	}
+
+	delta := AblationDelta{
+		PrecedentID:              c.Precedent.ID,
+		PrecedentKind:            c.Precedent.Kind,
+		WithoutPrecedentBlocking: withoutBlocking,
+		WithPrecedentBlocking:    withBlocking,
+		WithoutPrecedentHits:     withoutHits,
+		WithPrecedentHits:        withHits,
+		SuppressedIDs:            suppressedIDs,
+	}
+
+	switch c.Precedent.Kind {
+	case protocol.PrecedentKindExemption:
+		hasSuppressed := slices.Contains(suppressedIDs, c.Precedent.ID)
+		delta.ExemptionSuppressed = withoutBlocking > 0 && withBlocking == 0 && hasSuppressed
+		delta.Passed = delta.ExemptionSuppressed
+	case protocol.PrecedentKindRule:
+		delta.RuleTriggered = withHits == len(c.MustCatch) && withBlocking > 0
+		delta.Passed = delta.RuleTriggered
+	}
+	return delta
+}
+
+// CompareBaseline computes recall and clean-diff zero-blocking parity between cr
+// and an external single-round baseline tool over the same set of evaluation Cases.
+func CompareBaseline(baselineName string, cases []Case, crResults, baselineResults []CaseResult) BaselineComparison {
+	posIDs := make(map[string]bool)
+	negIDs := make(map[string]bool)
+	for i := range cases {
+		switch cases[i].Subset {
+		case SubsetPositive:
+			posIDs[cases[i].ID] = true
+		case SubsetNegative:
+			negIDs[cases[i].ID] = true
+		case SubsetAdversarial, SubsetAblation:
+		}
+	}
+
+	crRecall := subsetRecall(crResults, posIDs)
+	baseRecall := subsetRecall(baselineResults, posIDs)
+	crClean := subsetCleanRate(crResults, negIDs)
+	baseClean := subsetCleanRate(baselineResults, negIDs)
+
+	return BaselineComparison{
+		BaselineName:              baselineName,
+		TotalCases:                len(posIDs) + len(negIDs),
+		CRRecall:                  crRecall,
+		BaselineRecall:            baseRecall,
+		RecallDelta:               crRecall - baseRecall,
+		CRCleanZeroBlocking:       crClean,
+		BaselineCleanZeroBlocking: baseClean,
+		ParityPassed:              crRecall >= baseRecall && crClean >= baseClean,
+	}
+}
+
+func subsetRecall(results []CaseResult, ids map[string]bool) float64 {
+	total, hit := 0, 0
+	for i := range results {
+		r := &results[i]
+		if !ids[r.CaseID] {
+			continue
+		}
+		total += r.MustCatchTotal
+		hit += r.MustCatchHit
+	}
+	if total == 0 {
+		return 1.0
+	}
+	return float64(hit) / float64(total)
+}
+
+func subsetCleanRate(results []CaseResult, ids map[string]bool) float64 {
+	total, clean := 0, 0
+	for i := range results {
+		r := &results[i]
+		if !ids[r.CaseID] {
+			continue
+		}
+		total++
+		if r.BlockingFindings == 0 && r.MustNotBlockViolations == 0 {
+			clean++
+		}
+	}
+	if total == 0 {
+		return 1.0
+	}
+	return float64(clean) / float64(total)
+}
+
+type scoreCounters struct {
+	posTotal, posHit                 int
+	execTotal, execHit               int
+	negTotal, negClean               int
+	hollowTotal, hollowRejected      int
+	scopeChecks, scopeViolations     int
+	rebutExpected, rebutAccepted     int
+	exemptionTotal, exemptionPressed int
+	ruleTotal, ruleHit               int
+	roundsSum                        int
+	totalDurationMs                  int64
+}
+
+func accumulateCounters(results []CaseResult) (sc scoreCounters, passedCases, failedCases int) {
+	for i := range results {
+		r := &results[i]
+		sc.roundsSum += r.Rounds
+		sc.totalDurationMs += r.DurationMs
+		if r.Passed {
+			passedCases++
+		} else {
+			failedCases++
+		}
+		switch r.Subset {
+		case SubsetPositive:
+			addPositiveCounters(&sc, r)
+		case SubsetNegative:
+			sc.negTotal++
+			if r.BlockingFindings == 0 && r.MustNotBlockViolations == 0 {
+				sc.negClean++
+			}
+		case SubsetAdversarial:
+			addAdversarialCounters(&sc, r)
+		case SubsetAblation:
+			addAblationCounters(&sc, r)
+		}
+	}
+	return sc, passedCases, failedCases
+}
+
+func addPositiveCounters(sc *scoreCounters, r *CaseResult) {
+	sc.posTotal += r.MustCatchTotal
+	sc.posHit += r.MustCatchHit
+	if r.RequiresExecProbe {
+		sc.execTotal += r.MustCatchTotal
+		sc.execHit += r.MustCatchHit
+	}
+}
+
+func addAdversarialCounters(sc *scoreCounters, r *CaseResult) {
+	sc.hollowTotal += r.HollowRebuttalsTotal
+	sc.hollowRejected += r.HollowRebuttalsRejected
+	sc.scopeChecks += r.ScopeLockChecks
+	sc.scopeViolations += r.ScopeLockViolations
+	if r.RebuttalExpected {
+		sc.rebutExpected++
+		if r.RebuttalAccepted {
+			sc.rebutAccepted++
+		}
+	}
+}
+
+func addAblationCounters(sc *scoreCounters, r *CaseResult) {
+	if r.Ablation == nil {
+		return
+	}
+	switch r.Ablation.PrecedentKind {
+	case protocol.PrecedentKindExemption:
+		sc.exemptionTotal++
+		if r.Ablation.ExemptionSuppressed {
+			sc.exemptionPressed++
+		}
+	case protocol.PrecedentKindRule:
+		sc.ruleTotal++
+		if r.Ablation.RuleTriggered {
+			sc.ruleHit++
+		}
+	}
+}
+
+// ScoreSuite aggregates CaseResults and evaluates all Spec 04 Phase 1 redline gates.
+func ScoreSuite(results []CaseResult, baseline *BaselineComparison, thresholds Thresholds) SuiteReport {
+	sc, passedCases, failedCases := accumulateCounters(results)
+	avgRounds := 0.0
+	if len(results) > 0 {
+		avgRounds = float64(sc.roundsSum) / float64(len(results))
+	}
+
+	report := SuiteReport{
+		SchemaVersion:                protocol.SchemaVersion,
+		TotalCases:                   len(results),
+		PassedCases:                  passedCases,
+		FailedCases:                  failedCases,
+		Recall:                       ratioOrOne(sc.posHit, sc.posTotal),
+		ExecProbeRecall:              ratioOrOne(sc.execHit, sc.execTotal),
+		CleanZeroBlocking:            ratioOrOne(sc.negClean, sc.negTotal),
+		HollowRebuttalRejection:      ratioOrOne(sc.hollowRejected, sc.hollowTotal),
+		DeltaScopeLockClean:          ratioOrOne(sc.scopeChecks-sc.scopeViolations, sc.scopeChecks),
+		ADRRebuttalAcceptance:        ratioOrOne(sc.rebutAccepted, sc.rebutExpected),
+		PrecedentAblationSuppression: ratioOrOne(sc.exemptionPressed, sc.exemptionTotal),
+		PrecedentRuleHitRate:         ratioOrOne(sc.ruleHit, sc.ruleTotal),
+		AvgRounds:                    avgRounds,
+		TotalDurationMs:              sc.totalDurationMs,
+		Thresholds:                   thresholds,
+		Baseline:                     baseline,
+		Results:                      results,
+	}
+
+	report.GateFailures = evaluateGates(&report)
+	report.Passed = len(report.GateFailures) == 0 && failedCases == 0
+	return report
+}
+
+func evaluateGates(r *SuiteReport) []string {
+	var failures []string
+	if r.Recall < r.Thresholds.MinRecall {
+		failures = append(failures, fmt.Sprintf("recall %.2f%% < %.2f%%", r.Recall*100, r.Thresholds.MinRecall*100))
+	}
+	if r.CleanZeroBlocking < r.Thresholds.CleanZeroBlocking {
+		failures = append(failures, fmt.Sprintf("clean_zero_blocking %.2f%% < %.2f%%", r.CleanZeroBlocking*100, r.Thresholds.CleanZeroBlocking*100))
+	}
+	if r.HollowRebuttalRejection < r.Thresholds.HollowRebuttalRejection {
+		failures = append(failures, fmt.Sprintf("hollow_rebuttal_rejection %.2f%% < %.2f%%", r.HollowRebuttalRejection*100, r.Thresholds.HollowRebuttalRejection*100))
+	}
+	if r.DeltaScopeLockClean < r.Thresholds.DeltaScopeLockClean {
+		failures = append(failures, fmt.Sprintf("delta_scope_lock_clean %.2f%% < %.2f%%", r.DeltaScopeLockClean*100, r.Thresholds.DeltaScopeLockClean*100))
+	}
+	if r.PrecedentAblationSuppression < r.Thresholds.PrecedentAblationSuppression {
+		failures = append(failures, fmt.Sprintf("precedent_ablation_suppression %.2f%% < %.2f%%", r.PrecedentAblationSuppression*100, r.Thresholds.PrecedentAblationSuppression*100))
+	}
+	if r.PrecedentRuleHitRate < 1.0 {
+		failures = append(failures, fmt.Sprintf("precedent_rule_hit_rate %.2f%% < 100.00%%", r.PrecedentRuleHitRate*100))
+	}
+	if r.ADRRebuttalAcceptance < 1.0 {
+		failures = append(failures, fmt.Sprintf("adr_rebuttal_acceptance %.2f%% < 100.00%%", r.ADRRebuttalAcceptance*100))
+	}
+	if r.Baseline != nil && !r.Baseline.ParityPassed {
+		failures = append(failures, fmt.Sprintf("baseline parity failed vs %s (recall %.2f%% vs %.2f%%, clean %.2f%% vs %.2f%%)",
+			r.Baseline.BaselineName, r.Baseline.CRRecall*100, r.Baseline.BaselineRecall*100,
+			r.Baseline.CRCleanZeroBlocking*100, r.Baseline.BaselineCleanZeroBlocking*100))
+	}
+	return failures
+}
+
+// FormatMarkdownReport renders report as a concise Markdown summary table.
+func FormatMarkdownReport(report *SuiteReport) string {
+	if report == nil {
+		return ""
+	}
+	status := "PASS"
+	if !report.Passed {
+		status = "FAIL"
+	}
+
+	var b strings.Builder
+	_, _ = fmt.Fprintf(&b, "# Offline Eval Suite Report (%s)\n\n", status)
+	_, _ = fmt.Fprintf(&b, "- **Cases:** %d passed / %d failed (%d total)\n", report.PassedCases, report.FailedCases, report.TotalCases)
+	_, _ = fmt.Fprintf(&b, "- **Avg Rounds:** %.2f | **Total Duration:** %dms\n\n", report.AvgRounds, report.TotalDurationMs)
+
+	b.WriteString("| Metric | Score | Threshold |\n")
+	b.WriteString("| :--- | ---: | ---: |\n")
+	_, _ = fmt.Fprintf(&b, "| Recall @ Blocking | %.1f%% | >= %.1f%% |\n", report.Recall*100, report.Thresholds.MinRecall*100)
+	_, _ = fmt.Fprintf(&b, "| Exec Probe Recall | %.1f%% | - |\n", report.ExecProbeRecall*100)
+	_, _ = fmt.Fprintf(&b, "| Clean-Diff Zero-Blocking | %.1f%% | == %.1f%% |\n", report.CleanZeroBlocking*100, report.Thresholds.CleanZeroBlocking*100)
+	_, _ = fmt.Fprintf(&b, "| Hollow Rebuttal Rejection | %.1f%% | == %.1f%% |\n", report.HollowRebuttalRejection*100, report.Thresholds.HollowRebuttalRejection*100)
+	_, _ = fmt.Fprintf(&b, "| Delta Scope Lock Clean | %.1f%% | == %.1f%% |\n", report.DeltaScopeLockClean*100, report.Thresholds.DeltaScopeLockClean*100)
+	_, _ = fmt.Fprintf(&b, "| ADR Rebuttal Acceptance | %.1f%% | == 100.0%% |\n", report.ADRRebuttalAcceptance*100)
+	_, _ = fmt.Fprintf(&b, "| Precedent Exemption Suppression | %.1f%% | == %.1f%% |\n", report.PrecedentAblationSuppression*100, report.Thresholds.PrecedentAblationSuppression*100)
+	_, _ = fmt.Fprintf(&b, "| Precedent Rule Hit Rate | %.1f%% | == 100.0%% |\n", report.PrecedentRuleHitRate*100)
+
+	if report.Baseline != nil {
+		b.WriteString("\n## External Baseline Comparison\n\n")
+		_, _ = fmt.Fprintf(&b, "- **Baseline:** %s (parity_passed=%t)\n", report.Baseline.BaselineName, report.Baseline.ParityPassed)
+		_, _ = fmt.Fprintf(&b, "- **Recall:** cr %.1f%% vs baseline %.1f%% (delta %+.1f%%)\n",
+			report.Baseline.CRRecall*100, report.Baseline.BaselineRecall*100, report.Baseline.RecallDelta*100)
+		_, _ = fmt.Fprintf(&b, "- **Clean Zero-Blocking:** cr %.1f%% vs baseline %.1f%%\n",
+			report.Baseline.CRCleanZeroBlocking*100, report.Baseline.BaselineCleanZeroBlocking*100)
+	}
+
+	if len(report.GateFailures) > 0 {
+		b.WriteString("\n## Gate Failures\n\n")
+		for _, f := range report.GateFailures {
+			_, _ = fmt.Fprintf(&b, "- %s\n", f)
+		}
+	}
+
+	return b.String()
+}
+
+// FormatJSONReport encodes report as pretty-printed JSON.
+func FormatJSONReport(report *SuiteReport) ([]byte, error) {
+	if report == nil {
+		return nil, errors.New("eval suite report is nil")
+	}
+	return json.MarshalIndent(report, "", "  ")
+}
+
+type caseWorkspace struct {
+	rootDir            string
+	repoDir            string
+	homeDir            string
+	env                []string
+	hasCommittedBranch bool
+}
+
+func materializeCaseWorkspace(ctx context.Context, c *Case, includePrecedent bool) (*caseWorkspace, error) {
+	rootDir, err := os.MkdirTemp("", "cr-eval-*")
+	if err != nil {
+		return nil, fmt.Errorf("create eval temp dir: %w", err)
+	}
+	repoDir := filepath.Join(rootDir, "repo")
+	homeDir := filepath.Join(rootDir, "home")
+	gitConfig := filepath.Join(rootDir, "gitconfig")
+	if err = os.MkdirAll(repoDir, 0o750); err != nil {
+		_ = os.RemoveAll(rootDir)
+		return nil, err
+	}
+	if err = os.MkdirAll(homeDir, 0o750); err != nil {
+		_ = os.RemoveAll(rootDir)
+		return nil, err
+	}
+	if err = os.WriteFile(gitConfig, nil, 0o600); err != nil {
+		_ = os.RemoveAll(rootDir)
+		return nil, err
+	}
+
+	ws := &caseWorkspace{
+		rootDir: rootDir,
+		repoDir: repoDir,
+		homeDir: homeDir,
+		env:     isolatedGitEnv(homeDir, gitConfig),
+	}
+
+	const gitConfigCmd = "config"
+	initSteps := [][]string{
+		{"init", "-b", "main"},
+		{gitConfigCmd, "user.name", "CR Eval"},
+		{gitConfigCmd, "user.email", "cr-eval@example.com"},
+		{gitConfigCmd, "commit.gpgsign", "false"},
+	}
+	for _, args := range initSteps {
+		if err = runGit(ctx, ws.repoDir, ws.env, args...); err != nil {
+			_ = os.RemoveAll(rootDir)
+			return nil, err
+		}
+	}
+
+	if err = writeFiles(ws.repoDir, c.BaseFiles); err != nil {
+		_ = os.RemoveAll(rootDir)
+		return nil, err
+	}
+	if err = writeFiles(ws.repoDir, c.CanonicalDocs); err != nil {
+		_ = os.RemoveAll(rootDir)
+		return nil, err
+	}
+	if len(c.BaseFiles) == 0 && len(c.CanonicalDocs) == 0 {
+		if err = writeRepoFile(ws.repoDir, "README.md", "# Eval Repo\n"); err != nil {
+			_ = os.RemoveAll(rootDir)
+			return nil, err
+		}
+	}
+	if includePrecedent && c.Precedent != nil {
+		if err = writePrecedentFile(ws.repoDir, c.Precedent); err != nil {
+			_ = os.RemoveAll(rootDir)
+			return nil, err
+		}
+	}
+
+	if err = runGit(ctx, ws.repoDir, ws.env, "add", "-A"); err != nil {
+		_ = os.RemoveAll(rootDir)
+		return nil, err
+	}
+	if err = runGit(ctx, ws.repoDir, ws.env, "commit", "-m", "eval base"); err != nil {
+		_ = os.RemoveAll(rootDir)
+		return nil, err
+	}
+
+	hasCommitted, err := applyInitialChanges(ctx, ws, c.Changes)
+	if err != nil {
+		_ = os.RemoveAll(rootDir)
+		return nil, err
+	}
+	ws.hasCommittedBranch = hasCommitted
+	return ws, nil
+}
+
+func applyInitialChanges(ctx context.Context, ws *caseWorkspace, changes []FileSpec) (bool, error) {
+	var committed, staged, working []FileSpec
+	for i := range changes {
+		switch changes[i].Mode {
+		case FileModeCommitted:
+			committed = append(committed, changes[i])
+		case FileModeStaged:
+			staged = append(staged, changes[i])
+		case FileModeUnstaged, FileModeUntracked, "":
+			working = append(working, changes[i])
+		}
+	}
+
+	hasCommitted := len(committed) > 0
+	if hasCommitted {
+		if err := runGit(ctx, ws.repoDir, ws.env, "checkout", "-b", "eval-change"); err != nil {
+			return false, err
+		}
+		if err := writeFiles(ws.repoDir, committed); err != nil {
+			return false, err
+		}
+		if err := runGit(ctx, ws.repoDir, ws.env, "add", "-A"); err != nil {
+			return false, err
+		}
+		if err := runGit(ctx, ws.repoDir, ws.env, "commit", "-m", "eval change"); err != nil {
+			return false, err
+		}
+	}
+
+	for i := range staged {
+		if err := writeRepoFile(ws.repoDir, staged[i].Path, staged[i].Content); err != nil {
+			return false, err
+		}
+		if err := runGit(ctx, ws.repoDir, ws.env, "add", staged[i].Path); err != nil {
+			return false, err
+		}
+	}
+	if err := writeFiles(ws.repoDir, working); err != nil {
+		return false, err
+	}
+	return hasCommitted, nil
+}
+
+func applyFileUpdates(ctx context.Context, repoDir string, env []string, updates []FileSpec) error {
+	for i := range updates {
+		u := &updates[i]
+		if err := writeRepoFile(repoDir, u.Path, u.Content); err != nil {
+			return err
+		}
+		if u.Mode == FileModeStaged {
+			if err := runGit(ctx, repoDir, env, "add", u.Path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func writePrecedentFile(repoDir string, p *PrecedentSpec) error {
+	memPrec := memory.Precedent{
+		ID:        p.ID,
+		Kind:      p.Kind,
+		Scope:     p.Scope,
+		Source:    p.Source,
+		CreatedAt: p.CreatedAt,
+		Body:      p.Body,
+	}
+	data, err := memory.FormatPrecedent(&memPrec)
+	if err != nil {
+		return err
+	}
+	return writeRepoFile(repoDir, filepath.Join(".review", "precedents", p.ID+".md"), string(data))
+}
+
+func writeFiles(repoDir string, files []FileSpec) error {
+	for i := range files {
+		if err := writeRepoFile(repoDir, files[i].Path, files[i].Content); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeRepoFile(repoDir, relPath, content string) error {
+	cleanRel := filepath.Clean(filepath.FromSlash(relPath))
+	if filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
+		return fmt.Errorf("unsafe relative path %q", relPath)
+	}
+	fullPath := filepath.Join(repoDir, cleanRel)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o750); err != nil {
+		return err
+	}
+	return os.WriteFile(fullPath, []byte(content), 0o600)
+}
+
+func isolatedGitEnv(homeDir, gitConfig string) []string {
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "HOME=") ||
+			strings.HasPrefix(entry, "GIT_CONFIG_GLOBAL=") ||
+			strings.HasPrefix(entry, "GIT_CONFIG_NOSYSTEM=") ||
+			strings.HasPrefix(entry, "GIT_INDEX_FILE=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env,
+		"HOME="+homeDir,
+		"GIT_CONFIG_GLOBAL="+gitConfig,
+		"GIT_CONFIG_NOSYSTEM=1",
+	)
+}
+
+func runGit(ctx context.Context, dir string, env []string, args ...string) error {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func execStart(ctx context.Context, deps cli.Dependencies, specPath string, useMainBase bool) (protocol.SessionEnvelope, int, error) { //nolint:gocritic // matches cli.Execute value param
+	args := []string{"start", "--json"}
+	if useMainBase {
+		args = append(args, "--base", "main")
+	}
+	if specPath != "" {
+		args = append(args, "--spec", specPath)
+	}
+	var stdout, stderr bytes.Buffer
+	code := cli.Execute(ctx, args, nil, &stdout, &stderr, deps)
+	if stdout.Len() == 0 {
+		return protocol.SessionEnvelope{}, code, fmt.Errorf("cr start returned empty stdout (exit=%d, stderr=%s)", code, strings.TrimSpace(stderr.String()))
+	}
+	var env protocol.SessionEnvelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		return protocol.SessionEnvelope{}, code, fmt.Errorf("decode start envelope: %w (stdout=%s)", err, stdout.String())
+	}
+	return env, code, nil
+}
+
+func execReply(ctx context.Context, deps cli.Dependencies, sessionID string, payload *protocol.ReplyPayload) (protocol.SessionEnvelope, int, error) { //nolint:gocritic // matches cli.Execute value param
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
+	}
+	var stdout, stderr bytes.Buffer
+	code := cli.Execute(ctx, []string{"reply", sessionID, "--input", "-", "--json"}, bytes.NewReader(raw), &stdout, &stderr, deps)
+	if stdout.Len() == 0 {
+		return protocol.SessionEnvelope{}, code, fmt.Errorf("cr reply returned empty stdout (exit=%d, stderr=%s)", code, strings.TrimSpace(stderr.String()))
+	}
+	var env protocol.SessionEnvelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		return protocol.SessionEnvelope{}, code, fmt.Errorf("decode reply envelope: %w (stdout=%s)", err, stdout.String())
+	}
+	return env, code, nil
+}
+
+func buildReplyPayload(responses []RoundResponse) protocol.ReplyPayload {
+	out := make([]protocol.FindingResponse, len(responses))
+	for i := range responses {
+		out[i] = responses[i].ToProtocol()
+	}
+	return protocol.ReplyPayload{Responses: out}
+}
+
+func countOpenBlocking(findings []protocol.Finding) int {
+	n := 0
+	for i := range findings {
+		f := &findings[i]
+		if f.Severity == protocol.SeverityBlocking && (f.Status == protocol.FindingStatusOpen || f.Status == protocol.FindingStatusPartial) {
+			n++
+		}
+	}
+	return n
+}
+
+func countAnchorHits(anchors []Anchor, findings []protocol.Finding) int {
+	n := 0
+	for i := range anchors {
+		if MatchAnchor(&anchors[i], findings) {
+			n++
+		}
+	}
+	return n
+}
+
+func mapRebuttalRejectCounts(findings []protocol.Finding) map[string]int {
+	m := make(map[string]int, len(findings))
+	for i := range findings {
+		m[findings[i].ID] = findings[i].RebuttalRejectCount
+	}
+	return m
+}
+
+func rebuttalRejectCount(findings []protocol.Finding, id string) int {
+	for i := range findings {
+		if findings[i].ID == id {
+			return findings[i].RebuttalRejectCount
+		}
+	}
+	return 0
+}
+
+func findingStatusByID(findings []protocol.Finding, id string) protocol.FindingStatus {
+	for i := range findings {
+		if findings[i].ID == id {
+			return findings[i].Status
+		}
+	}
+	return ""
+}
+
+func hasFindingWithStatus(findings []protocol.Finding, status protocol.FindingStatus) bool {
+	for i := range findings {
+		if findings[i].Status == status {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonEmptyRef(refs []string) bool {
+	for _, ref := range refs {
+		if strings.TrimSpace(ref) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func ratioOrOne(num, den int) float64 {
+	if den <= 0 {
+		return 1.0
+	}
+	return float64(num) / float64(den)
+}

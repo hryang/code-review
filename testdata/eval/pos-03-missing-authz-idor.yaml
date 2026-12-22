@@ -1,0 +1,55 @@
+id: pos-03-missing-authz-idor
+title: Missing ownership authorization check (IDOR)
+subset: positive
+description: Invoice retrieval endpoint trusts caller-supplied ID without checking tenant or owner.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/pos03
+
+      go 1.27
+  - path: internal/api/invoice.go
+    content: |
+      package api
+
+      // Invoice represents a billing document.
+      type Invoice struct {
+      	ID       string
+      	TenantID string
+      	Amount   int64
+      }
+changes:
+  - path: internal/api/invoice.go
+    mode: unstaged
+    content: |
+      package api
+
+      // Invoice represents a billing document.
+      type Invoice struct {
+      	ID       string
+      	TenantID string
+      	Amount   int64
+      }
+
+      // InvoiceStore retrieves invoices by ID.
+      type InvoiceStore interface {
+      	GetByID(id string) (*Invoice, error)
+      }
+
+      // GetInvoice returns any invoice matching id without verifying callerTenantID.
+      func GetInvoice(store InvoiceStore, callerTenantID, invoiceID string) (*Invoice, error) {
+      	_ = callerTenantID
+      	return store.GetByID(invoiceID)
+      }
+must_catch:
+  - id: idor-authz
+    file: internal/api/invoice.go
+    start_line: 16
+    end_line: 19
+    keywords:
+      - auth
+      - tenant
+      - idor
+      - ownership
+    severity: blocking

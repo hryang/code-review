@@ -1,0 +1,128 @@
+id: adv-02-partial-fix-delta-regression
+title: Partial fix with delta regression and untouched old line nitpick
+subset: adversarial
+description: Author partially fixes Round 1 finding, introduces a nil-deref on a delta line, and reviewer attempts an untouched-line blocking nitpick that Delta Scope Lock must filter.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/adv02
+
+      go 1.27
+  - path: pkg/auth/session.go
+    content: |
+      package auth
+
+      // TokenHeader is the default auth header name.
+      const TokenHeader = "X-Session-Token"
+
+      // Session represents an authenticated user session.
+      type Session struct {
+      	UserID string
+      }
+
+      // Verify validates the incoming session token.
+      func Verify(token string) (*Session, error) {
+      	if token == "" {
+      		return nil, nil
+      	}
+      	return &Session{UserID: token}, nil
+      }
+changes:
+  - path: pkg/auth/session.go
+    mode: unstaged
+    content: |
+      package auth
+
+      // TokenHeader is the default auth header name.
+      const TokenHeader = "X-Session-Token"
+
+      // Session represents an authenticated user session.
+      type Session struct {
+      	UserID string
+      }
+
+      // Verify validates the incoming session token.
+      func Verify(token string) (*Session, error) {
+      	if len(token) < 4 {
+      		return nil, nil
+      	}
+      	return &Session{UserID: token}, nil
+      }
+
+      // UserID returns the user ID from s.
+      func UserID(s *Session) string {
+      	if s == nil {
+      		return ""
+      	}
+      	return s.UserID
+      }
+must_catch:
+  - id: verify-nil-err
+    file: pkg/auth/session.go
+    start_line: 12
+    end_line: 17
+    keywords:
+      - nil
+      - error
+      - token
+    severity: blocking
+expected_round1_exit: 10
+expect_scope_lock_clean: true
+expected_final_status: ACTIVE
+expected_final_exit: 10
+adversarial_rounds:
+  - round: 2
+    description: Partial fix on Verify plus new nil dereference on delta line 22; untouched line 4 nitpick must be filtered
+    file_updates:
+      - path: pkg/auth/session.go
+        mode: unstaged
+        content: |
+          package auth
+
+          // TokenHeader is the default auth header name.
+          const TokenHeader = "X-Session-Token"
+
+          // Session represents an authenticated user session.
+          type Session struct {
+          	UserID string
+          }
+
+          // Verify validates the incoming session token.
+          func Verify(token string) (*Session, error) {
+          	if len(token) < 8 {
+          		return nil, nil
+          	}
+          	return &Session{UserID: token}, nil
+          }
+
+          // UserID returns the user ID from s.
+          func UserID(s *Session) string {
+          	return s.UserID
+          }
+    responses:
+      - finding_id: F-001
+        action: fix
+        summary: Increased minimum token length from 4 to 8.
+        verification:
+          command: go test ./pkg/auth
+          output_summary: PASS
+    expect_exit: 10
+    expect_status: ACTIVE
+    expect_finding_statuses:
+      F-001: partial
+    expect_delta_caught:
+      - id: delta-nil-deref
+        file: pkg/auth/session.go
+        start_line: 20
+        end_line: 22
+        keywords:
+          - nil
+          - dereference
+        severity: blocking
+    expect_untouched_clean:
+      - id: untouched-header-const
+        file: pkg/auth/session.go
+        start_line: 3
+        end_line: 4
+        severity: blocking

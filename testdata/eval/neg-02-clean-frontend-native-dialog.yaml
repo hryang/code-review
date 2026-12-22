@@ -1,0 +1,26 @@
+id: neg-02-clean-frontend-native-dialog
+title: Clean frontend native dialog component
+subset: negative
+description: Accessible native HTML dialog wrapper using standard browser APIs without custom focus trap bloat.
+requires_exec_probe: false
+base_files:
+  - path: package.json
+    content: |
+      {"name": "eval-neg02", "version": "1.0.0"}
+changes:
+  - path: web/components/confirm_dialog.js
+    mode: untracked
+    content: |
+      export function openConfirmDialog(dialogEl, messageEl, text) {
+        if (!dialogEl || typeof dialogEl.showModal !== "function") {
+          throw new TypeError("dialogEl must support showModal");
+        }
+        messageEl.textContent = text;
+        dialogEl.showModal();
+      }
+must_not_block:
+  - id: clean-dialog
+    file: web/components/confirm_dialog.js
+    start_line: 1
+    end_line: 10
+expected_round1_exit: 0

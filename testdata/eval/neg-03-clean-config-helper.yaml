@@ -1,0 +1,45 @@
+id: neg-03-clean-config-helper
+title: Clean config normalization helper
+subset: negative
+description: Pure helper normalizing whitespace and deduplicating string lists with clear edge-case handling.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/neg03
+
+      go 1.27
+changes:
+  - path: internal/config/normalize.go
+    mode: untracked
+    content: |
+      package config
+
+      import "strings"
+
+      // NormalizeList trims whitespace, skips empty values, and preserves first-seen order.
+      func NormalizeList(items []string) []string {
+      	if len(items) == 0 {
+      		return nil
+      	}
+      	seen := make(map[string]struct{}, len(items))
+      	out := make([]string, 0, len(items))
+      	for _, item := range items {
+      		trimmed := strings.TrimSpace(item)
+      		if trimmed == "" {
+      			continue
+      		}
+      		if _, dup := seen[trimmed]; dup {
+      			continue
+      		}
+      		seen[trimmed] = struct{}{}
+      		out = append(out, trimmed)
+      	}
+      	return out
+      }
+must_not_block:
+  - id: clean-config-helper
+    file: internal/config/normalize.go
+    start_line: 1
+    end_line: 25
+expected_round1_exit: 0
