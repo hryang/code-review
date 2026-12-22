@@ -125,7 +125,7 @@ func TestHelpVersionUnknownAndGlobalNoTelemetry(t *testing.T) {
 
 func TestStubCommandsReturnNotImplemented(t *testing.T) {
 	ctx := t.Context()
-	stubs := []string{"reply", "resolve", "lens"}
+	stubs := []string{"resolve"}
 	for _, cmd := range stubs {
 		var stdout, stderr bytes.Buffer
 		code := Execute(ctx, []string{cmd}, nil, &stdout, &stderr, DefaultDependencies())
