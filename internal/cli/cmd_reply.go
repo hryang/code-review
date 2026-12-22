@@ -53,14 +53,15 @@ func runReply(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 
 	env, err := session.Reply(ctx, &session.ReplyOptions{
-		RepoRoot:     repoRoot,
-		HomeDir:      deps.HomeDir,
-		SessionID:    opts.sessionID,
-		Payload:      payload,
-		Orchestrator: orch,
-		NoTelemetry:  deps.NoTelemetry,
-		Stderr:       stderr,
-		Now:          deps.Now,
+		RepoRoot:         repoRoot,
+		HomeDir:          deps.HomeDir,
+		SessionID:        opts.sessionID,
+		Payload:          payload,
+		Orchestrator:     orch,
+		DraftCandidateFn: session.DraftCandidateFromNomination,
+		NoTelemetry:      deps.NoTelemetry,
+		Stderr:           stderr,
+		Now:              deps.Now,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "reply: %v\n", err)
