@@ -11,10 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
+	"github.com/hryang/code-review/internal/procgroup"
 	"github.com/hryang/code-review/internal/protocol"
 )
 
@@ -86,21 +86,7 @@ func execCommand(ctx context.Context, spec *execSpec) (execOutput, error) {
 		cmd.Env = spec.Env
 	}
 	cmd.Stdin = strings.NewReader(spec.Stdin)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		proc := cmd.Process
-		if proc == nil || proc.Pid <= 0 {
-			return os.ErrProcessDone
-		}
-		if err := syscall.Kill(-proc.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
-		}
-		return nil
-	}
-	cmd.WaitDelay = defaultWaitDelay
+	procgroup.Configure(cmd, defaultWaitDelay)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

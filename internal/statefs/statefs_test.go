@@ -163,3 +163,72 @@ func TestRepoRootConfinesWritesAndBlocksEscapes(t *testing.T) {
 		t.Fatalf("Remove: %v", rmErr)
 	}
 }
+
+func TestOpenDirRootAndRemoveTempDirConfinement(t *testing.T) {
+	if _, err := OpenDirRoot(os.TempDir()); err == nil { //nolint:usetesting // intentionally verifies OpenDirRoot rejects os.TempDir() itself
+		t.Fatal("expected OpenDirRoot to reject os.TempDir() itself")
+	}
+	if err := RemoveTempDir(os.TempDir()); err == nil { //nolint:usetesting // intentionally verifies RemoveTempDir rejects os.TempDir() itself
+		t.Fatal("expected RemoveTempDir to reject os.TempDir() itself")
+	}
+
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	if _, openErr := OpenDirRoot(homeDir); openErr == nil {
+		t.Fatalf("expected OpenDirRoot to reject path outside os.TempDir(): %s", homeDir)
+	}
+	if rmErr := RemoveTempDir(homeDir); rmErr == nil {
+		t.Fatalf("expected RemoveTempDir to reject path outside os.TempDir(): %s", homeDir)
+	}
+
+	tmpDir, err := NewTempDir("cr-statefs-test-*")
+	if err != nil {
+		t.Fatalf("NewTempDir: %v", err)
+	}
+	root, err := OpenDirRoot(tmpDir)
+	if err != nil {
+		_ = RemoveTempDir(tmpDir)
+		t.Fatalf("OpenDirRoot(tmpDir): %v", err)
+	}
+	if writeErr := WriteDirFile(root, "sub/ok.txt", []byte("ok"), 0o600); writeErr != nil {
+		_ = root.Close()
+		_ = RemoveTempDir(tmpDir)
+		t.Fatalf("WriteDirFile: %v", writeErr)
+	}
+	if closeErr := root.Close(); closeErr != nil {
+		t.Fatalf("root.Close: %v", closeErr)
+	}
+	if rmErr := RemoveTempDir(tmpDir); rmErr != nil {
+		t.Fatalf("RemoveTempDir(tmpDir): %v", rmErr)
+	}
+}
+
+func TestRejectCRHomeInsideRepoRoot(t *testing.T) {
+	base := t.TempDir()
+	repoDir := filepath.Join(base, "repo")
+	if err := os.MkdirAll(repoDir, 0o750); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	initTestGitRepo(t, repoDir)
+
+	insideCRHome := filepath.Join(repoDir, ".cr-inside")
+	if _, err := ResolveLayout(t.Context(), insideCRHome, repoDir); err == nil {
+		t.Fatal("expected ResolveLayout to reject CR_HOME inside repo root")
+	}
+	if _, err := ProbeStateDirWritable(insideCRHome, insideCRHome, repoDir); err == nil {
+		t.Fatal("expected ProbeStateDirWritable to reject state directory inside repo root")
+	}
+	if _, err := os.Stat(insideCRHome); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to be created, stat err=%v", insideCRHome, err)
+	}
+
+	if _, err := OpenRepoRoot(Layout{
+		CRHome:       filepath.Join(base, "cr-home"),
+		RepoRoot:     repoDir,
+		RepoStateDir: filepath.Join(repoDir, "escape"),
+	}); err == nil {
+		t.Fatal("expected OpenRepoRoot to reject RepoStateDir outside CR_HOME / inside repo root")
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hryang/code-review/internal/procgroup"
 	"github.com/hryang/code-review/internal/protocol"
 )
 
@@ -496,6 +497,7 @@ func readCommitLog(ctx context.Context, repoRoot, baseRef string) string {
 
 func gitCommandOutput(ctx context.Context, repoRoot string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
+	procgroup.Configure(cmd, 0)
 	cmd.Dir = filepath.Clean(repoRoot)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

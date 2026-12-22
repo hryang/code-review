@@ -347,16 +347,17 @@ func TestRunConfigAndPrecedentsAndStateChecks(t *testing.T) {
 	})
 
 	t.Run("non-dir cr_home is error and missing cr_home checks parent", func(t *testing.T) {
-		filePath := filepath.Join(t.TempDir(), "not-a-dir")
+		crHome := t.TempDir()
+		filePath := filepath.Join(crHome, "not-a-dir")
 		if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
 			t.Fatalf("write file: %v", err)
 		}
-		if _, err := probeDirWritable(filePath); err == nil {
+		if _, err := probeDirWritable(filePath, crHome, ""); err == nil {
 			t.Fatalf("expected error for non-directory path")
 		}
 
 		missing := filepath.Join(t.TempDir(), "future", "cache", "lenses")
-		msg, err := probeDirWritable(missing)
+		msg, err := probeDirWritable(missing, filepath.Dir(filepath.Dir(missing)), "")
 		if err != nil {
 			t.Fatalf("expected writable parent probe to succeed, got %v", err)
 		}
@@ -366,6 +367,35 @@ func TestRunConfigAndPrecedentsAndStateChecks(t *testing.T) {
 		if _, statErr := os.Stat(missing); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("probeDirWritable must not create missing directory %s", missing)
 		}
+	})
+
+	t.Run("cr_home inside repo root reports errors without touching repo", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		snap := fx.SnapshotRealGitState()
+		insideCRHome := filepath.Join(fx.RepoDir, ".cr-inside")
+
+		report := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   insideCRHome,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+		})
+		if report.Summary.Errors == 0 {
+			t.Fatalf("expected errors when CR_HOME is inside repo root, got checks=%+v", report.Checks)
+		}
+		if !hasCheck(report.Checks, CategoryGit, "git_workspace", StatusError) {
+			t.Errorf("expected git_workspace error, got %+v", report.Checks)
+		}
+		if !hasCheck(report.Checks, CategoryStateAndSandbox, "cr_home", StatusError) {
+			t.Errorf("expected cr_home error, got %+v", report.Checks)
+		}
+		if _, statErr := os.Stat(insideCRHome); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("doctor must not create directory inside repo root: %s", insideCRHome)
+		}
+		fx.AssertWorkspaceUntouched(snap)
 	})
 
 	t.Run("external lens compatibility warnings reported as warn", func(t *testing.T) {

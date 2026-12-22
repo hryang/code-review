@@ -44,7 +44,6 @@ const (
 
 	defaultProbeTimeout = 30 * time.Second
 	maxDetailBytes      = 512
-	probeDirPattern     = ".cr-doctor-probe-*"
 	probeTempPattern    = "cr-doctor-probe-*"
 )
 
@@ -134,7 +133,7 @@ func Run(ctx context.Context, opts *Options) Report {
 		checkLenses(&report, &cfg, &o)
 	}
 	checkPrecedents(&report, &layout, hasLayout)
-	checkStateAndSandbox(&report, o.CRHome)
+	checkStateAndSandbox(&report, o.CRHome, o.RepoRoot)
 
 	return report
 }
@@ -573,7 +572,7 @@ func checkPrecedents(report *Report, layout *statefs.Layout, hasLayout bool) {
 	}
 }
 
-func checkStateAndSandbox(report *Report, crHome string) {
+func checkStateAndSandbox(report *Report, crHome, repoRoot string) {
 	targets := []struct {
 		name string
 		dir  string
@@ -594,14 +593,14 @@ func checkStateAndSandbox(report *Report, crHome string) {
 			)
 			continue
 		}
-		msg, err := probeDirWritable(target.dir)
+		msg, err := probeDirWritable(target.dir, crHome, repoRoot)
 		if err != nil {
 			report.add(
 				CategoryStateAndSandbox,
 				target.name,
 				StatusError,
 				sanitizeDetail(err.Error()),
-				fmt.Sprintf("ensure %s (or its nearest existing parent) is a writable directory", target.dir),
+				fmt.Sprintf("ensure %s (or its nearest existing parent) is a writable directory outside the reviewed repository", target.dir),
 			)
 			continue
 		}
@@ -609,59 +608,8 @@ func checkStateAndSandbox(report *Report, crHome string) {
 	}
 }
 
-func probeDirWritable(dir string) (string, error) {
-	clean := filepath.Clean(dir)
-	info, err := os.Stat(clean)
-	if err == nil {
-		if !info.IsDir() {
-			return "", fmt.Errorf("%s exists but is not a directory", clean)
-		}
-		if probeErr := touchTempDir(clean); probeErr != nil {
-			return "", fmt.Errorf("%s is not writable: %w", clean, probeErr)
-		}
-		return clean + " is writable", nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("stat %s: %w", clean, err)
-	}
-
-	ancestor, ancErr := findExistingAncestor(clean)
-	if ancErr != nil {
-		return "", fmt.Errorf("%s does not exist and no accessible parent found: %w", clean, ancErr)
-	}
-	if probeErr := touchTempDir(ancestor); probeErr != nil {
-		return "", fmt.Errorf("%s does not exist and parent %s is not writable: %w", clean, ancestor, probeErr)
-	}
-	return fmt.Sprintf("%s does not exist yet; parent %s is writable", clean, ancestor), nil
-}
-
-func findExistingAncestor(dir string) (string, error) {
-	cur := dir
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("reached filesystem root without finding existing directory for %s", dir)
-		}
-		cur = parent
-		info, err := os.Stat(cur)
-		if err == nil {
-			if !info.IsDir() {
-				return "", fmt.Errorf("parent %s is not a directory", cur)
-			}
-			return cur, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-	}
-}
-
-func touchTempDir(dir string) error {
-	tmp, err := os.MkdirTemp(dir, probeDirPattern)
-	if err != nil {
-		return err
-	}
-	return os.RemoveAll(tmp)
+func probeDirWritable(dir, crHome, repoRoot string) (string, error) {
+	return statefs.ProbeStateDirWritable(dir, crHome, repoRoot)
 }
 
 func sanitizeDetail(raw string) string {

@@ -16,8 +16,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/hryang/code-review/internal/procgroup"
 )
 
 const (
@@ -137,21 +138,7 @@ func extractGitArchive(ctx context.Context, repoRoot, treeSHA, destDir string) e
 
 	cmd := exec.CommandContext(archiveCtx, "git", "archive", "--format=tar", treeSHA)
 	cmd.Dir = repoRoot
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		proc := cmd.Process
-		if proc == nil || proc.Pid <= 0 {
-			return os.ErrProcessDone
-		}
-		if killErr := syscall.Kill(-proc.Pid, syscall.SIGKILL); killErr != nil {
-			if errors.Is(killErr, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return killErr
-		}
-		return nil
-	}
-	cmd.WaitDelay = archiveWaitDelay
+	procgroup.Configure(cmd, archiveWaitDelay)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

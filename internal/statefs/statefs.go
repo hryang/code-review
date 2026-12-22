@@ -16,8 +16,11 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/hryang/code-review/internal/procgroup"
 )
 
 const (
@@ -91,6 +94,11 @@ func ResolveLayout(ctx context.Context, crHome, repoRoot string) (Layout, error)
 	if err != nil {
 		return Layout{}, fmt.Errorf("resolve repo root %q: %w", repoRoot, err)
 	}
+	if within, _, checkErr := isWithinDir(resolvedHome, canonicalRepo); checkErr != nil {
+		return Layout{}, fmt.Errorf("validate CR_HOME %q against repo root %q: %w", resolvedHome, canonicalRepo, checkErr)
+	} else if within {
+		return Layout{}, fmt.Errorf("CR_HOME %s must not reside inside reviewed repository %s", resolvedHome, canonicalRepo)
+	}
 
 	commonDir, err := resolveGitCommonDir(ctx, canonicalRepo)
 	if err != nil {
@@ -129,8 +137,23 @@ func ResolveLayout(ctx context.Context, crHome, repoRoot string) (Layout, error)
 // OpenRepoRoot ensures layout.RepoStateDir exists, opens an os.Root handle anchored
 // to it, and atomically records meta.json.
 func OpenRepoRoot(layout Layout) (*RepoRoot, error) { //nolint:gocritic // value param matches public statefs API
+	if strings.TrimSpace(layout.CRHome) == "" {
+		return nil, errors.New("CR_HOME is required")
+	}
 	if strings.TrimSpace(layout.RepoStateDir) == "" {
 		return nil, errors.New("repo state directory is required")
+	}
+	if _, strictSub, err := isWithinDir(layout.RepoStateDir, layout.CRHome); err != nil {
+		return nil, fmt.Errorf("validate repo state dir %s: %w", layout.RepoStateDir, err)
+	} else if !strictSub {
+		return nil, fmt.Errorf("repo state dir %s must be a strict subdirectory of CR_HOME %s", layout.RepoStateDir, layout.CRHome)
+	}
+	if strings.TrimSpace(layout.RepoRoot) != "" {
+		if within, _, err := isWithinDir(layout.RepoStateDir, layout.RepoRoot); err != nil {
+			return nil, fmt.Errorf("validate repo state dir %s against repo root %s: %w", layout.RepoStateDir, layout.RepoRoot, err)
+		} else if within {
+			return nil, fmt.Errorf("repo state dir %s must not reside inside reviewed repository %s", layout.RepoStateDir, layout.RepoRoot)
+		}
 	}
 	if err := os.MkdirAll(layout.RepoStateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create repo state dir %s: %w", layout.RepoStateDir, err)
@@ -366,20 +389,32 @@ func NewTempDir(pattern string) (string, error) {
 }
 
 // RemoveTempDir removes a temporary directory created by NewTempDir.
+// It refuses to remove os.TempDir() itself or any path outside os.TempDir().
 func RemoveTempDir(dir string) error {
 	if strings.TrimSpace(dir) == "" {
 		return nil
 	}
-	return os.RemoveAll(dir)
+	clean, err := ensureStrictSubdirOfTemp(dir)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(clean)
 }
 
-// OpenDirRoot opens a Go 1.27 os.Root scoped strictly to dir.
+// OpenDirRoot opens a Go 1.27 os.Root scoped strictly to a subdirectory inside os.TempDir().
 func OpenDirRoot(dir string) (*os.Root, error) {
-	return os.OpenRoot(dir)
+	clean, err := ensureStrictSubdirOfTemp(dir)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(clean)
 }
 
 // WriteDirFile creates missing parent directories and writes rel inside root.
 func WriteDirFile(root *os.Root, rel string, data []byte, perm os.FileMode) error {
+	if root == nil {
+		return errors.New("nil os.Root")
+	}
 	clean, err := sanitizeRelPath(rel)
 	if err != nil {
 		return err
@@ -391,6 +426,127 @@ func WriteDirFile(root *os.Root, rel string, data []byte, perm os.FileMode) erro
 		}
 	}
 	return root.WriteFile(filepath.FromSlash(clean), data, perm)
+}
+
+// ProbeStateDirWritable verifies that dir (or its nearest existing parent) is
+// writable without modifying any reviewed repository path. It confines probes
+// to paths under os.TempDir() or crHome using Go 1.27 *os.Root.
+func ProbeStateDirWritable(dir, crHome, repoRoot string) (string, error) {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." && strings.TrimSpace(dir) == "" {
+		return "", errors.New("state directory path is required")
+	}
+	if err := ensureAllowedProbeTarget(clean, crHome, repoRoot); err != nil {
+		return "", err
+	}
+
+	info, err := os.Stat(clean)
+	if err == nil {
+		if !info.IsDir() {
+			return "", fmt.Errorf("%s exists but is not a directory", clean)
+		}
+		if probeErr := probeRootWritable(clean); probeErr != nil {
+			return "", fmt.Errorf("%s is not writable: %w", clean, probeErr)
+		}
+		return clean + " is writable", nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat %s: %w", clean, err)
+	}
+
+	ancestor, ancErr := findExistingAncestor(clean)
+	if ancErr != nil {
+		return "", fmt.Errorf("%s does not exist and no accessible parent found: %w", clean, ancErr)
+	}
+	if strings.TrimSpace(repoRoot) != "" {
+		if within, _, checkErr := isWithinDir(ancestor, repoRoot); checkErr != nil {
+			return "", fmt.Errorf("validate parent %s against repo root %s: %w", ancestor, repoRoot, checkErr)
+		} else if within {
+			return "", fmt.Errorf("state directory %s parent %s must not reside inside reviewed repository %s", clean, ancestor, repoRoot)
+		}
+	}
+	if probeErr := probeRootWritable(ancestor); probeErr != nil {
+		return "", fmt.Errorf("%s does not exist and parent %s is not writable: %w", clean, ancestor, probeErr)
+	}
+	return fmt.Sprintf("%s does not exist yet; parent %s is writable", clean, ancestor), nil
+}
+
+func ensureStrictSubdirOfTemp(dir string) (string, error) {
+	clean, err := cleanAbsPath(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve temp dir %q: %w", dir, err)
+	}
+	tempDir := os.TempDir()
+	_, strictSub, err := isWithinDir(clean, tempDir)
+	if err != nil {
+		return "", fmt.Errorf("validate temp dir %q: %w", clean, err)
+	}
+	if !strictSub {
+		return "", fmt.Errorf("path %s must be a strict subdirectory of temp dir %s", clean, tempDir)
+	}
+	return clean, nil
+}
+
+func ensureAllowedProbeTarget(dir, crHome, repoRoot string) error {
+	if strings.TrimSpace(repoRoot) != "" {
+		if within, _, err := isWithinDir(dir, repoRoot); err != nil {
+			return fmt.Errorf("validate state directory %s against repo root %s: %w", dir, repoRoot, err)
+		} else if within {
+			return fmt.Errorf("state directory %s must not reside inside reviewed repository %s", dir, repoRoot)
+		}
+	}
+	inTemp, _, tempErr := isWithinDir(dir, os.TempDir())
+	if tempErr != nil {
+		return fmt.Errorf("validate state directory %s against temp dir: %w", dir, tempErr)
+	}
+	if inTemp {
+		return nil
+	}
+	if strings.TrimSpace(crHome) != "" {
+		inHome, _, homeErr := isWithinDir(dir, crHome)
+		if homeErr != nil {
+			return fmt.Errorf("validate state directory %s against CR_HOME %s: %w", dir, crHome, homeErr)
+		}
+		if inHome {
+			return nil
+		}
+	}
+	return fmt.Errorf("state directory %s must reside under temp dir or CR_HOME", dir)
+}
+
+func probeRootWritable(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	probeName := fmt.Sprintf(".cr-doctor-probe-%d", time.Now().UnixNano())
+	if err := root.Mkdir(probeName, 0o700); err != nil {
+		return err
+	}
+	return root.Remove(probeName)
+}
+
+func findExistingAncestor(dir string) (string, error) {
+	cur := dir
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("reached filesystem root without finding existing directory for %s", dir)
+		}
+		cur = parent
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return "", fmt.Errorf("parent %s is not a directory", cur)
+			}
+			return cur, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
 }
 
 func resolveGitCommonDir(ctx context.Context, repoRoot string) (string, error) {
@@ -412,6 +568,7 @@ func resolveGitCommonDir(ctx context.Context, repoRoot string) (string, error) {
 func runGitRevParse(ctx context.Context, repoRoot string, args ...string) (string, error) {
 	fullArgs := append([]string{"-C", repoRoot, "rev-parse"}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	procgroup.Configure(cmd, 0)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -438,14 +595,50 @@ func canonicalPath(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+	var tail []string
+	cur := abs
+	for {
+		resolved, evalErr := filepath.EvalSymlinks(cur)
+		if evalErr == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for _, seg := range slices.Backward(tail) {
+				parts = append(parts, seg)
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		if !errors.Is(evalErr, fs.ErrNotExist) {
+			return "", evalErr
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
 			return abs, nil
 		}
-		return "", err
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
 	}
-	return filepath.Clean(resolved), nil
+}
+
+func isWithinDir(target, base string) (within, strictSubdir bool, err error) {
+	canonTarget, err := canonicalPath(target)
+	if err != nil {
+		return false, false, err
+	}
+	canonBase, err := canonicalPath(base)
+	if err != nil {
+		return false, false, err
+	}
+	rel, err := filepath.Rel(canonBase, canonTarget)
+	if err != nil {
+		return false, false, err
+	}
+	if rel == "." {
+		return true, false, nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false, false, nil
+	}
+	return true, true, nil
 }
 
 func shortHash(value string) string {

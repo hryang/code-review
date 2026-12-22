@@ -16,6 +16,7 @@ import (
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/learn"
 	"github.com/hryang/code-review/internal/memory"
+	"github.com/hryang/code-review/internal/procgroup"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/reviewer"
 	"github.com/hryang/code-review/internal/session"
@@ -1199,6 +1200,7 @@ func isolatedGitEnv(homeDir, gitConfig string) []string {
 
 func runGit(ctx context.Context, dir string, env []string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
+	procgroup.Configure(cmd, 0)
 	cmd.Dir = dir
 	cmd.Env = env
 	var stderr bytes.Buffer

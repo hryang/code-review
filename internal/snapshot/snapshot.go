@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/hryang/code-review/internal/procgroup"
 )
 
 const (
@@ -391,6 +393,7 @@ func envWithIndexFile(indexPath string) []string {
 func gitOutput(ctx context.Context, repoRoot string, env []string, stdin []byte, args ...string) ([]byte, error) {
 	fullArgs := append([]string{"-c", "core.quotepath=false"}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	procgroup.Configure(cmd, 0)
 	cmd.Dir = repoRoot
 	if len(env) > 0 {
 		cmd.Env = env

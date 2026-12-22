@@ -4,7 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,9 +14,12 @@ import (
 var gatedPackages = []string{
 	"internal/cli",
 	"internal/config",
+	"internal/doctor",
 	"internal/eval",
 	"internal/learn",
 	"internal/memory",
+	"internal/procgroup",
+	"internal/protocol",
 	"internal/reviewer",
 	"internal/session",
 	"internal/telemetry",
@@ -26,11 +29,20 @@ var forbiddenOSFuncs = map[string]bool{
 	"WriteFile":  true,
 	"Create":     true,
 	"CreateTemp": true,
+	"OpenFile":   true,
 	"Mkdir":      true,
 	"MkdirAll":   true,
+	"MkdirTemp":  true,
 	"Rename":     true,
 	"Remove":     true,
 	"RemoveAll":  true,
+	"Truncate":   true,
+	"Chmod":      true,
+	"Chown":      true,
+	"Lchown":     true,
+	"Chtimes":    true,
+	"Symlink":    true,
+	"Link":       true,
 }
 
 func TestZeroRepoWriteASTGate(t *testing.T) {
@@ -40,22 +52,26 @@ func TestZeroRepoWriteASTGate(t *testing.T) {
 	var violations []string
 	for _, pkgRel := range gatedPackages {
 		pkgDir := filepath.Join(moduleRoot, filepath.FromSlash(pkgRel))
-		entries, err := os.ReadDir(pkgDir)
-		if err != nil {
-			t.Fatalf("read package dir %s: %v", pkgRel, err)
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
-				continue
+		err := filepath.WalkDir(pkgDir, func(fullPath string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
 			}
-			fullPath := filepath.Join(pkgDir, entry.Name())
-			file, err := parser.ParseFile(fset, fullPath, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", fullPath, err)
+			if d.IsDir() {
+				if d.Name() == "testdata" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			file, parseErr := parser.ParseFile(fset, fullPath, nil, 0)
+			if parseErr != nil {
+				t.Fatalf("parse %s: %v", fullPath, parseErr)
 			}
 			osAliases := findOSImportAliases(file)
 			if len(osAliases) == 0 {
-				continue
+				return nil
 			}
 			ast.Inspect(file, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
@@ -76,6 +92,10 @@ func TestZeroRepoWriteASTGate(t *testing.T) {
 				}
 				return true
 			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk package dir %s: %v", pkgRel, err)
 		}
 	}
 

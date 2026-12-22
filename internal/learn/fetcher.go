@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/hryang/code-review/internal/procgroup"
 )
 
 type ghPRListItem struct {
@@ -266,6 +268,7 @@ func extractGHAuthor(a *ghAuthor) (login string, isBot bool) {
 func defaultRunCommand(dir string) func(ctx context.Context, name string, args ...string) ([]byte, error) {
 	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, name, args...)
+		procgroup.Configure(cmd, 0)
 		if strings.TrimSpace(dir) != "" {
 			cmd.Dir = dir
 		}
