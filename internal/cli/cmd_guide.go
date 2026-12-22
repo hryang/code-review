@@ -64,7 +64,8 @@ func buildGuideEnvelope() guideEnvelope {
 			{Name: "status", Usage: "cr status [<session-id>] [--json]", Summary: "Inspect the active or specified Review Session and its Findings."},
 			{Name: "reply", Usage: "cr reply <session-id> --input <file|-> [--json]", Summary: "Submit structured Author Agent responses for Round 2..N incremental review."},
 			{Name: "resolve", Usage: "cr resolve <session-id> --action uphold|overrule|exempt [--json]", Summary: "Human arbitration command for an escalated Review Session."},
-			{Name: "precedent", Usage: "cr precedent list|accept|reject [args]", Summary: "Inspect or promote Precedent candidates bound to path scopes."},
+			{Name: "learn", Usage: "cr learn [flags] | cr learn list|accept|reject|rm [args]", Summary: "Mine merged PR discussions into candidate drafts, or list, accept, reject, and remove staged Precedents under CR_HOME."},
+			{Name: "precedent", Usage: "cr precedent list|accept|reject|rm [args]", Summary: "Hidden compatibility alias for `cr learn` lifecycle subcommands."},
 			{Name: "lens", Usage: "cr lens list [--json]", Summary: "List configured Review Lenses, resolved sources, and compatibility warnings."},
 			{Name: "stats", Usage: "cr stats [--since <dur>] [--lens <id>] [--last <n>] [--json]", Summary: "Summarize local Review Session telemetry and attribution metrics."},
 		},
@@ -77,6 +78,7 @@ func buildGuideEnvelope() guideEnvelope {
 			"6. For action=rebut, include non-empty evidence_refs grounded in repo standards, specs, ADRs, or measured output.",
 			"7. Pipe the ReplyPayload JSON into `cr reply <session-id> --input - --json` and repeat based on the returned exit code.",
 			"8. Exit code 20 means ESCALATED; halt immediately and hand the session ID to a human for `cr resolve`.",
+			"9. Note on unpromoted_precedents warnings: Author Agents code strictly against Git-tracked canonical docs (CODING_STANDARDS.md, GLOSSARY.md, docs/adr/) and linters, NOT local staging precedents under CR_HOME. Humans promote or clear staged precedents with `cr learn accept|reject|rm`.",
 		},
 		ReplySchemaExample: protocol.ReplyPayload{
 			Responses: []protocol.FindingResponse{

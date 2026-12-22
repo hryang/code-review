@@ -26,3 +26,8 @@ Follow the workflow returned by `cr guide`:
    - `10` (`CHANGES_REQUESTED`): address each open or partial blocking Finding by fixing and verifying in the workspace, or rebutting with concrete repo evidence, then submit your response with `cr reply --json` and repeat.
    - `20` (`ESCALATED`): stop immediately and ask a human to resolve the escalated Finding with `cr resolve`.
    - `1` (`RUNTIME_ERROR`): report the error and stop.
+
+## Learning & Precedents (`cr learn`)
+
+- Humans manage local staging rules with `cr learn` (PR mining), `cr learn list`, `cr learn accept`, `cr learn reject`, and `cr learn rm`.
+- When `warnings` includes `unpromoted_precedents`, treat it as a non-blocking reminder for humans to codify those rules into linters or Git-tracked canonical docs (`CODING_STANDARDS.md`, `GLOSSARY.md`, `docs/adr/`). **Author Agents code strictly against Git-tracked canonical docs and linters, never against local staging precedents under `~/.cr/`.**

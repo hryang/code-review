@@ -37,7 +37,12 @@ const StubContent = "---\n" +
 	"   - `0` (`APPROVED`): stop and summarize the outcome.\n" +
 	"   - `10` (`CHANGES_REQUESTED`): address each open or partial blocking Finding by fixing and verifying in the workspace, or rebutting with concrete repo evidence, then submit your response with `cr reply --json` and repeat.\n" +
 	"   - `20` (`ESCALATED`): stop immediately and ask a human to resolve the escalated Finding with `cr resolve`.\n" +
-	"   - `1` (`RUNTIME_ERROR`): report the error and stop.\n"
+	"   - `1` (`RUNTIME_ERROR`): report the error and stop.\n" +
+	"\n" +
+	"## Learning & Precedents (`cr learn`)\n" +
+	"\n" +
+	"- Humans manage local staging rules with `cr learn` (PR mining), `cr learn list`, `cr learn accept`, `cr learn reject`, and `cr learn rm`.\n" +
+	"- When `warnings` includes `unpromoted_precedents`, treat it as a non-blocking reminder for humans to codify those rules into linters or Git-tracked canonical docs (`CODING_STANDARDS.md`, `GLOSSARY.md`, `docs/adr/`). **Author Agents code strictly against Git-tracked canonical docs and linters, never against local staging precedents under `~/.cr/`.**\n"
 
 // StubContentForName returns the canonical SKILL.md content for the given skill name.
 // For DefaultName it matches skills/cr/SKILL.md byte-for-byte; for custom aliases it

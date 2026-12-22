@@ -53,7 +53,7 @@ func TestGuideJSONAndText(t *testing.T) {
 			t.Fatalf("exit code = %d, want 0", code)
 		}
 		out := stdout.String()
-		for _, needle := range []string{"Exit Codes:", "CHANGES_REQUESTED", "ESCALATED", "cr reply"} {
+		for _, needle := range []string{"Exit Codes:", "CHANGES_REQUESTED", "ESCALATED", "cr reply", "cr learn", "unpromoted_precedents"} {
 			if !strings.Contains(out, needle) {
 				t.Errorf("guide text missing %q:\n%s", needle, out)
 			}
