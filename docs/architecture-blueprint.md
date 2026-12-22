@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **载体与命名** | 最新稳定版 **Go 1.27**（`CGO_ENABLED=0` 纯静态单二进制 **`cr`**）+ 版本解耦薄 Stub Skill **`/cr`**（默认与现有 `/code-review` 并存） | [ADR-0001](./adr/0001-cli-engine-with-thin-skill-adapters.md)、[ADR-0006](./adr/0006-go-static-binary-with-decoupled-skill-stub.md) |
 | **进程驱动拓扑** | 本地 Pre-PR 闭环中由当前交互的 **Author Agent** 调用有状态 CLI（`cr start` / `cr reply`）主控循环；评审侧在严格只读的独立子进程中运行 | [ADR-0001](./adr/0001-cli-engine-with-thin-skill-adapters.md)、[ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
-| **多视角组合模型** | 首轮并行隔离运行多个只读 **Review Lens**（内置四维 + 仓库自定义 Markdown 透镜）；由有状态 **Lead Reviewer** 按“本仓优先”消解冲突并独家主导第 2..N 轮复核 | [ADR-0002](./adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md) |
+| **多视角组合模型** | 首轮并行隔离运行多个只读 **Review Lens**（原生直挂 `.agents/skills/` 外部 SOTA `SKILL.md` 或原生评审命令，三级回退至构建期评测锁定的内置开源快照，支持仓库自定义透镜）；透镜原生产出 Markdown 报告，由有状态 **Lead Reviewer** 按“本仓优先”归一化仲裁并主导第 2..N 轮复核 | [ADR-0002](./adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)、[ADR-0007](./adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md) |
 | **执行后端与异构互审** | 统一 `Runner` 接口优先封装本机无头只读 Agent CLI（首期原生支持 `agy` 与 `codex`，预留 `claude` 与 HTTP API），支持按角色配置异构模型对抗互审 | [ADR-0005](./adr/0005-agent-cli-runners-over-direct-llm-sdks.md) |
 | **5+ 轮渐进收敛控制** | 私有临时索引（`git write-tree`）无侵入轮次快照；第 2..N 轮执行**增量复核锁定**防“挤牙膏”；以**单点停滞**（而非低总轮数）触发 **Escalation**，辅以 12 轮全局兜底 | [ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
 | **双层领域知识与沉淀** | 全 Git 版本化的“仓库显式规范 + 路径作用域化 **Precedent**”双层记忆，物理隔离本地临时会话态；AI 起草 + 人类确认防污染，晋升正式文档后自动注销原判例 | [ADR-0003](./adr/0003-git-tracked-canonical-docs-and-scoped-precedents.md) |
@@ -50,7 +50,7 @@
 │    └─ 终态归因记录器 (Finding / Lens / Precedent 命中与采纳账本)            │
 │                                                                             │
 │  [4. 可插拔只读执行池 Runner Pool (agy / codex / claude / api)]             │
-│    ├─ Round 1 并行隔离进程: [spec] [standards] [correctness] [hygiene] [...]│
+│    ├─ Round 1 并行隔离进程: [spec][standards][correctness][simplify][verify*]│
 │    └─ Round 1..N 有状态进程: [Lead Reviewer] (冲突仲裁 + 增量复核)          │
 └─────────────────────────────────────┬───────────────────────────────────────┘
                                       │ 仅在 Escalation 裁决或确认候选 Precedent 时介入
@@ -69,20 +69,30 @@
 - **零侵入快照实现**：每轮使用会话私有的临时索引文件 `GIT_INDEX_FILE=.review/sessions/<session-id>/tmp.index`，对工作区变更文件执行 `git update-index` 与 `git write-tree`，产出 40 字节的 Git Tree SHA（`tree_r1`, `tree_r2`, ...），**绝不触碰用户真实的 `.git/index` 暂存区与 `HEAD`**。
 - **存储保护与双粒度 Diff**：未修改文件直接复用 `.git/objects` 既有哈希（0 字节额外开销）；快照时自动跳过二进制大文件或 `> 1MB` 的未追踪文件（仅记录路径与大小摘要）。基于相邻 Tree SHA 由原生 Git 毫秒级计算全量净变更 `Net Diff` 与本轮增量 `Round Delta Diff`。
 
-### 2. `Review Lens` 体系与 `Lead Reviewer` 仲裁优先级
+### 2. `Review Lens` 体系（原版 SOTA Skill 直挂）与 `Lead Reviewer` 仲裁优先级
 
-#### 内置四维正交 `Review Lens`
+#### 三级零联网透镜挂载链与非交互执行信封
 
-| 透镜标识 | 核心关注维度 | 关键输入与降级规则 |
+- **三级挂载解析优先级（运行期全程零联网）**：
+  1. **业务仓显式定制**：`<repo>/.review/lenses/*.md` 或 `<repo>/.agents/skills/<skill-name>/SKILL.md`（支持按 `paths` Glob 按需激活、配置异构 `runner`/`model`，或显式锁定 `source: vendored`）；
+  2. **本机外部已装 SOTA Skill**：`~/.agents/skills/<skill-name>/SKILL.md`（直接复用开发者通过标准 `npx skills add/update` 安装维护的原版 `SKILL.md` 及同目录附属引用文件；同时支持挂载 `codex review` 等原生 CLI 只读评审命令）；
+  3. **二进制内置 Vendored 快照兜底**：`cr` 在构建发版期同步上游 MIT 开源 SOTA Skill（锁定精确 Commit SHA 并保留许可证署名，经 L4 离线黄金评测集门禁验证不退化后静态嵌入二进制），确保裸机零配置开箱即用。
+- **非交互只读执行信封（Non-Interactive Envelope）**：为原封不动复用面向交互式对话编写的外部 `SKILL.md`，`cr` 在外层注入薄上下文信封——直接提供 `cr` 私有索引快照补丁与已解析的 `Spec` 路径（无规格源时自动跳过 `spec` 维度），强制声明“无头只读模式：严禁反问用户、严禁修改工作区、在当前隔离进程内直接完成审查而不套娃派生嵌套子 Agent”，且**不向透镜强加 JSON Schema**，保留原版 Skill 最佳自由 Markdown 推理表现。
+
+#### 严格 1:1 原版上游 SOTA 透镜基线与隔离快照实证沙箱
+
+| 透镜标识 | 1:1 上游 SOTA Skill（及许可证） | 核心关注点与调度/降级规则 |
 | :--- | :--- | :--- |
-| `spec` | 需求遗漏、未要求行为（范围蔓延）、实现与规格语义偏差 | 按 `--spec` 参数 → 分支/提交关联本地文档（`docs/`、`specs/`）→ Issue 描述查找；**无规格源时优雅跳过并在报告注明**，绝不脑补需求 |
-| `standards` | 仓库成文编码规范违例 + Fowler 代码异味基线（12 类常见 Smell） | 仓库规范始终覆盖通用异味基线；跳过已被 Linter/编译器强制拦截的格式项 |
-| `correctness` | 生产级逻辑缺陷、空指针/边界条件、并发竞态、资源泄漏、安全隐患与隐藏回归 | 允许只读探查被修改函数的上下游调用方与类型契约，消除局部裸 Diff 误报 |
-| `verification-hygiene` | 测试与验证证据充分性、死代码/冗余抽象/无用注释清理（`unslop`） | 校验行为变更是否具备对应测试或可复现验证手段 |
+| `spec` | `mattpocock/skills` → `code-review` *(Spec 子任务, MIT)* | 需求遗漏、范围蔓延、语义实现偏差；按 `--spec` → `docs/|specs/` → Issue 查找，**无规格源时优雅跳过** |
+| `standards` | `mattpocock/skills` → `code-review` *(Standards 子任务, MIT)* | 本仓成文规范违例 + 12 类 Fowler 代码异味；本仓规范覆盖基线，跳过 Linter/编译器已强制项 |
+| `correctness` | `garrytan/gstack` → `review` *(MIT，或并挂 `codex review`)* | 生产级逻辑/并发/状态机缺陷、SQL/数据一致性与关键测试覆盖缺口；只读探查上下游调用链 |
+| `simplification` | `getsentry/skills` → `code-simplifier` *(Apache-2.0)* | 只读审视过度复杂控制流、投机性抽象与冗余代码 |
+| `verification` | `backnotprop/pstack` → `correct` *(MIT)* | **隔离快照沙箱动手实证**：在 `/tmp` 物化的 `TreeSHA` 临时副本中编译、跑关联测试并编写对抗性探针证伪（支持 `--no-exec-verify` 跳过；缺外部环境时优雅降级 `env_unavailable`） |
+| `security` | `getsentry/skills` → `security-review` *(Apache-2.0)* | 证据驱动安全与可利用路径审计（鉴权/IDOR/注入/密钥）；默认触及敏感路径自动激活（或配置常驻开启） |
 
-- **自定义透镜扩展**：支持在全局或业务仓库 `.review/lenses/*.md` 通过 YAML Frontmatter（`name`、`paths` glob、`enabled`、`runner`/`model` 覆盖）定义领域专属 **Review Lens**（如数据库迁移透镜、公开 API 兼容性透镜）。
-- **只读沙箱约束**：所有 **Review Lens** 与 **Lead Reviewer** 均在只读模式下运行（如 `agy --mode plan --sandbox`、`codex exec` 只读沙箱），拥有代码库查阅权但无工作区写入权。
-- **`Lead Reviewer` 冲突消解与分级硬边界**：
+- **双模安全沙箱约束**：静态透镜与 **Lead Reviewer** 在原仓库严格 `read-only` 沙箱下运行；唯独 `verification` 实证透镜将工作目录指向从当轮 `TreeSHA` 导出的一次性 `/tmp/cr-verify-<session>-r<k>/` 副本（按需只读复用本地依赖与构建缓存），开启**禁外网、仅该 `/tmp` 副本可写**的内核沙箱（如 `codex exec -C <tmp> -s workspace-write`），单轮结束即销毁副本，确保开发者真实工作区 100% 零改动。
+- **`Lead Reviewer` 归一化、冲突消解与分级硬边界**：
+  - **结构化归一化与证据硬约束**：由 **Lead Reviewer** 统一消费各透镜产出的原生 Markdown 报告（或命令输出），强制转化为满足 `cr` JSON Schema 的结构化 **Finding**（每条必须附带具体源码位置或调用链 `evidence` 引用，无确凿代码证据不得定为 `Blocking`）。
   - **优先级铁律**：`本仓显式文档（GLOSSARY / ADR / CODING_STANDARDS）与匹配的 Precedent` **>** `Spec 需求规格` **>** `通用最佳实践与代码异味基线`。
   - **分级准入**：仅违反显式规范/`ADR`/**Precedent**、偏离 `Spec`、高置信度 `correctness` 缺陷、或关键逻辑变更缺失验证可定为 `Blocking`；无本仓规范背书的通用代码异味一律定为 `Advisory`。
   - **放行门禁**：所有 `Blocking` **Finding** 闭环即返回 `APPROVED`；`Advisory` 项随报告透传供 **Author Agent** 斟酌，**永不阻塞放行，也不触发 Escalation**。
@@ -149,7 +159,7 @@ type RunRequest struct {
     Role         string          // "lens:spec" | "lens:correctness" | "lead_reviewer" ...
     WorkDir      string          // 被审业务仓库根目录（只读沙箱执行）
     Prompt       string          // 组装完毕的评审上下文与指令
-    JSONSchema   json.RawMessage // 强制结构化输出 Schema
+    JSONSchema   json.RawMessage // 可选：Lead Reviewer 强制结构化 Schema；原版 Skill 透镜允许原生 Markdown 输出
     ResumeToken  string          // 可选：Lead Reviewer 跨轮会话恢复标识
     Model        string          // 可选：覆盖指定模型
     Timeout      time.Duration
@@ -171,14 +181,14 @@ type RunRequest struct {
 ├── GLOSSARY.md
 ├── docs/
 │   ├── architecture-blueprint.md
-│   └── adr/0001..0006.md
+│   └── adr/0001..0007.md
 ├── cmd/cr/                         # CLI 入口
 ├── internal/
 │   ├── cli/                        # 子命令参数解析与终端/JSON 输出渲染
 │   ├── session/                    # Review Session 状态机、单点停滞检测、增量锁与归因账本
 │   ├── snapshot/                   # GIT_INDEX_FILE + git write-tree 快照与 Net/Delta Diff 计算
 │   ├── memory/                     # 规范层文档发现、Precedent 路径匹配、候选草稿与晋升管理
-│   ├── lens/                       # 内置四维透镜定义、自定义 Markdown 透镜加载与并行调度器
+│   ├── lens/                       # 原版 SKILL.md 三级挂载器、非交互信封、构建期 Vendored 快照与并行调度器
 │   ├── reviewer/                   # Lead Reviewer 冲突消解、分级门禁与增量复核编排
 │   ├── runner/                     # Runner 接口及 agy / codex (/ claude) 驱动实现
 │   └── eval/                       # 黄金样本与多轮对抗剧本评测跑分器
@@ -189,11 +199,12 @@ type RunRequest struct {
 ### 2. CLI 命令面规划
 
 - **Phase 1 核心命令**：
-  - `cr start [--base <ref>] [--spec <path>]`：创建 **Review Session**、打首轮快照、并行跑 **Review Lens** 与 **Lead Reviewer**，输出结构化首轮报告。
+  - `cr start [--base <ref>] [--spec <path>] [--no-exec-verify]`：创建 **Review Session**、打首轮快照、并行跑静态与隔离沙箱实证 **Review Lens** 及 **Lead Reviewer**，输出结构化首轮报告。
   - `cr reply <session-id> --input <json|file>`：**Author Agent** 提交本轮 `Fix / Rebut / Escalate` 响应，自动打增量快照并由 **Lead Reviewer** 复核，返回更新后的未决项、`APPROVED` 或 `ESCALATED`。
   - `cr status [<session-id>]`：查看当前活跃会话、轮次进度与未决 **Finding**。
   - `cr resolve <session-id>`：人类裁决 **Escalation**（确认阻塞有效、推翻误报或豁免），并自动生成候选 **Precedent**。
   - `cr precedent list|accept|reject`：查看与确认入库候选 **Precedent**。
+  - `cr lens list`：查看当前激活的 **Review Lens** 清单及每个透镜实际命中的来源层级（业务仓定制 / 本机 `.agents/skills/` 外部版 / 内置 Vendored 快照）。
   - `cr guide`：向 **Author Agent** 动态输出当前二进制版本的完整调用协议与响应 JSON 格式。
   - `cr skill setup|remove [--name cr]`：向 `~/.agents/skills/` 及宿主目录安装/卸载版本解耦的薄 Stub `SKILL.md`。
 - **Phase 2 扩展命令**：
