@@ -8,6 +8,7 @@ import (
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/reviewer"
 	"github.com/hryang/code-review/internal/runner"
+	"github.com/hryang/code-review/internal/verify"
 )
 
 func defaultOrchestrator(repoRoot string, deps *Dependencies, stderr io.Writer) (protocol.ReviewOrchestrator, error) {
@@ -36,11 +37,12 @@ func defaultOrchestrator(repoRoot string, deps *Dependencies, stderr io.Writer) 
 	}
 
 	return reviewer.NewOrchestrator(&reviewer.OrchestratorOptions{
-		HomeDir:       homeDir,
-		Config:        &cfg,
-		RunnerFactory: factory,
-		NoTelemetry:   noTelemetry,
-		Stderr:        stderr,
-		Now:           now,
+		HomeDir:            homeDir,
+		Config:             &cfg,
+		RunnerFactory:      factory,
+		VerificationRunner: verify.NewExecutor(),
+		NoTelemetry:        noTelemetry,
+		Stderr:             stderr,
+		Now:                now,
 	}), nil
 }

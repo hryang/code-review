@@ -1,0 +1,219 @@
+package verify
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/reviewer"
+)
+
+const (
+	defaultRoleName  = "verification"
+	envStatusPrefix  = "verification_status:"
+	envUnavailMarker = "env_unavailable"
+)
+
+var _ reviewer.VerificationExecutor = (*Executor)(nil)
+
+// Executor implements reviewer.VerificationExecutor by materializing the
+// snapshot TreeSHA into an ephemeral temp directory, pre-compiling
+// <cr_test_topology>, and running the verification Review Lens.
+type Executor struct {
+	Round int
+}
+
+// NewExecutor constructs an Executor configured for Round 1 by default.
+func NewExecutor() *Executor {
+	return &Executor{Round: 1}
+}
+
+// RunVerification executes the empirical verification lens inside a disposable
+// /tmp/cr-verify-* copy of req.TreeSHA and destroys the copy before returning.
+func (e *Executor) RunVerification(ctx context.Context, req *reviewer.VerificationRequest) (reviewer.VerificationOutcome, error) {
+	if req == nil {
+		return reviewer.VerificationOutcome{}, errors.New("verification request is nil")
+	}
+	if req.Runner == nil {
+		return reviewer.VerificationOutcome{}, errors.New("verification runner is nil")
+	}
+
+	round := 1
+	if e != nil && e.Round > 0 {
+		round = e.Round
+	}
+
+	tmpDir, cleanup, err := MaterializeTree(ctx, req.RepoRoot, req.SessionID, round, req.TreeSHA)
+	if err != nil {
+		return reviewer.VerificationOutcome{}, fmt.Errorf("materialize verification sandbox: %w", err)
+	}
+	defer cleanup()
+
+	ruleRefs := make([]string, 0, len(req.RulePrecedents))
+	for i := range req.RulePrecedents {
+		p := &req.RulePrecedents[i]
+		if p.ID != "" {
+			ruleRefs = append(ruleRefs, p.ID)
+		}
+	}
+
+	topo := CompileTopology(req.RepoRoot, &req.Config, req.ChangedFiles, req.NetDiff, req.SpecPaths, ruleRefs)
+	prompt := buildVerificationPrompt(req, &topo)
+
+	timeout := resolveVerificationTimeout(req)
+	role := strings.TrimSpace(req.Lens.ID)
+	if role == "" {
+		role = defaultRoleName
+	}
+
+	start := time.Now()
+	res, runErr := req.Runner.Run(ctx, protocol.RunRequest{
+		Role:         role,
+		WorkDir:      tmpDir,
+		SandboxMode:  protocol.SandboxEphemeralWorktreeExec,
+		ReadOnlyDirs: req.ReadOnlyDirs,
+		Prompt:       prompt,
+		JSONSchema:   "", // Empirical verification Review Lens emits free Markdown.
+		Model:        req.Lens.Model,
+		Timeout:      timeout,
+	})
+	dur := res.Duration
+	if dur <= 0 {
+		dur = time.Since(start)
+	}
+
+	outcome := reviewer.VerificationOutcome{
+		Report:     res.Output,
+		Duration:   dur,
+		Tokens:     res.Tokens,
+		RunnerName: req.Lens.Runner,
+		Model:      req.Lens.Model,
+	}
+	if runErr != nil {
+		return outcome, runErr
+	}
+
+	if ok, reason := ParseEnvUnavailable(res.Output); ok {
+		outcome.EnvUnavailable = true
+		outcome.Reason = reason
+	}
+	return outcome, nil
+}
+
+// ParseEnvUnavailable checks whether report contains a trimmed
+// `VERIFICATION_STATUS: env_unavailable` line (case-insensitive) and returns
+// any optional reason text accompanying it.
+func ParseEnvUnavailable(report string) (unavailable bool, reason string) {
+	for line := range strings.SplitSeq(report, "\n") {
+		trimmed := strings.TrimSpace(line)
+		trimmed = strings.TrimLeft(trimmed, ">*- ")
+		trimmed = strings.Trim(trimmed, "`")
+		trimmed = strings.TrimSpace(trimmed)
+
+		lower := strings.ToLower(trimmed)
+		if !strings.HasPrefix(lower, envStatusPrefix) {
+			continue
+		}
+		val := strings.TrimSpace(trimmed[len(envStatusPrefix):])
+		valLower := strings.ToLower(val)
+		if !strings.HasPrefix(valLower, envUnavailMarker) {
+			continue
+		}
+		rest := strings.TrimSpace(val[len(envUnavailMarker):])
+		if rest != "" {
+			next := rest[0]
+			if next != '(' && next != ':' && next != '-' && next != ' ' && next != '\t' {
+				continue
+			}
+		}
+		return true, cleanEnvReason(rest)
+	}
+	return false, ""
+}
+
+func cleanEnvReason(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimLeft(s, ":- \t")
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func resolveVerificationTimeout(req *reviewer.VerificationRequest) time.Duration {
+	if t := req.Config.Timeout.Std(); t > 0 {
+		return t
+	}
+	if req.Timeout > 0 {
+		return req.Timeout
+	}
+	return config.DefaultVerificationTimeout
+}
+
+func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopology) string {
+	var b strings.Builder
+
+	b.WriteString("<cr_context>\n")
+	b.WriteString("lens_id: verification\n")
+	if req.BaseRef != "" {
+		_, _ = fmt.Fprintf(&b, "base_ref: %s\n", req.BaseRef)
+	}
+	if req.TreeSHA != "" {
+		_, _ = fmt.Fprintf(&b, "snapshot_tree_sha: %s\n", req.TreeSHA)
+	}
+
+	b.WriteString("\n[NON-INTERACTIVE EPHEMERAL SANDBOX DISCIPLINE]\n")
+	b.WriteString("- Automated headless empirical verification inside an isolated disposable copy of the snapshot tree.\n")
+	b.WriteString("- Do NOT ask the user questions, do NOT spawn nested subagents, and do NOT access external networks.\n")
+	b.WriteString("- Stay strictly within the 90s execution budget by following the 3-step discipline:\n")
+	b.WriteString("  1. Run narrow impacted baseline tests from <cr_test_topology> (never default to repo-wide `go test ./...`).\n")
+	b.WriteString("  2. Audit newly added or modified tests (principle-prove-it-works): catch always-true assertions or fake mocks that bypass the logic under test.\n")
+	b.WriteString("  3. Write and execute a minimal adversarial probe (interrogate): ONLY findings proven by a real failing command with output/stack trace survive; discard suspicions that pass.\n")
+	b.WriteString("- If external infrastructure (DB, Docker, network) prevents running tests, output:\n")
+	b.WriteString("  VERIFICATION_STATUS: env_unavailable (<reason>)\n")
+	b.WriteString("- Output free-form Markdown evidence (failing command, output/stack trace, expected vs actual). Do NOT wrap output in JSON.\n")
+
+	if len(req.CanonicalDocs) > 0 {
+		b.WriteString("\ncanonical_docs:\n")
+		for _, doc := range req.CanonicalDocs {
+			_, _ = fmt.Fprintf(&b, "  - %s\n", doc)
+		}
+	}
+	if len(req.SpecPaths) > 0 {
+		b.WriteString("\nspec_paths:\n")
+		for _, sp := range req.SpecPaths {
+			_, _ = fmt.Fprintf(&b, "  - %s\n", sp)
+		}
+	}
+	if len(req.RulePrecedents) > 0 {
+		b.WriteString("\nrule_precedents:\n")
+		for i := range req.RulePrecedents {
+			p := &req.RulePrecedents[i]
+			_, _ = fmt.Fprintf(&b, "  - id: %s | scope: [%s]\n", p.ID, strings.Join(p.Scope, ", "))
+		}
+	}
+	if len(req.DiffManifest.Files) > 0 {
+		b.WriteString("\n<cr_diff_manifest>\n")
+		for i := range req.DiffManifest.Files {
+			f := &req.DiffManifest.Files[i]
+			_, _ = fmt.Fprintf(&b, "- [%s] %s (+%d/-%d)\n", f.Status, f.Path, f.AddedLines, f.DeletedLines)
+		}
+		b.WriteString("</cr_diff_manifest>\n")
+	}
+
+	b.WriteString("</cr_context>\n\n")
+	b.WriteString(FormatTopologyBlock(topo))
+	b.WriteByte('\n')
+
+	if strings.TrimSpace(req.Lens.SkillContent) != "" {
+		b.WriteString("\n<cr_lens_instructions>\n")
+		b.WriteString(strings.TrimSpace(req.Lens.SkillContent))
+		b.WriteString("\n</cr_lens_instructions>\n")
+	}
+	return b.String()
+}
