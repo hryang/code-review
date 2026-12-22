@@ -56,7 +56,7 @@ func runPrecedent(_ context.Context, args []string, _ io.Reader, stdout, stderr 
 	subArgs := args[1:]
 
 	switch sub {
-	case "-h", "--help", "help":
+	case "-h", flagHelp, cmdHelp:
 		printPrecedentHelp(stdout)
 		return protocol.ExitApproved
 	case "list":

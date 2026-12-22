@@ -15,6 +15,11 @@ import (
 // Version is the current CLI version string.
 const Version = "0.1.0-dev"
 
+const (
+	flagHelp = "--help"
+	cmdHelp  = "help"
+)
+
 // Dependencies bundles injectable runtime dependencies for CLI execution and testing.
 type Dependencies struct {
 	WorkDir      string
@@ -77,7 +82,7 @@ func Execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	cmdArgs := filtered[1:]
 
 	switch cmd {
-	case "-h", "--help", "help":
+	case "-h", flagHelp, cmdHelp:
 		printRootHelp(stdout)
 		return protocol.ExitApproved
 	case "version", "--version":

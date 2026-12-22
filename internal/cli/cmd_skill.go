@@ -22,7 +22,7 @@ func runSkill(_ context.Context, args []string, _ io.Reader, stdout, stderr io.W
 	subArgs := args[1:]
 
 	switch sub {
-	case "-h", "--help", "help":
+	case "-h", flagHelp, cmdHelp:
 		printSkillUsage(stdout)
 		return protocol.ExitApproved
 	case "setup":
