@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,6 +199,78 @@ func TestLoadInvalidYAMLDurationAndMissingExplicit(t *testing.T) {
 		t.Setenv("CR_CONFIG", filepath.Join(t.TempDir(), "missing-env.yaml"))
 		if _, err := Load(LoadOptions{CRHome: t.TempDir()}); err == nil {
 			t.Fatalf("expected error for missing CR_CONFIG")
+		}
+	})
+}
+
+func TestConfigValidate(t *testing.T) {
+	t.Run("default config is valid", func(t *testing.T) {
+		cfg := Default()
+		if errs := cfg.Validate(); len(errs) != 0 {
+			t.Fatalf("expected 0 errors for Default(), got %v", errs)
+		}
+	})
+
+	t.Run("nil receiver returns error", func(t *testing.T) {
+		var cfg *Config
+		errs := cfg.Validate()
+		if len(errs) != 1 || errs[0] != "config must not be nil" {
+			t.Fatalf("expected nil config error, got %v", errs)
+		}
+	})
+
+	t.Run("reports invalid top-level session and lens fields", func(t *testing.T) {
+		cfg := Default()
+		cfg.Version = 999
+		cfg.Concurrency = 0
+		cfg.Session.MaxRounds = 0
+		cfg.Session.HeavyRewriteRatio = 1.5
+		cfg.Session.MaxUntrackedFileBytes = 0
+		cfg.Session.RebuttalRejectLimit = 0
+		cfg.Session.StalledFixLimit = 0
+		cfg.LeadReviewer.Runner = "  "
+		cfg.LeadReviewer.Timeout = 0
+		cfg.Verification.Timeout = 0
+		cfg.Telemetry.MaxFileBytes = 0
+		cfg.Lenses = map[string]LensConfig{
+			"broken": {
+				Enabled:     true,
+				Command:     []string{""},
+				SandboxMode: protocol.SandboxMode("invalid"),
+				Timeout:     0,
+			},
+			"no-runner": {
+				Enabled:     true,
+				SandboxMode: protocol.SandboxRepoReadOnly,
+				Timeout:     Duration(DefaultLensTimeout),
+			},
+		}
+
+		errs := cfg.Validate()
+		wantSubs := []string{
+			"version must be",
+			"session.max_rounds must be > 0",
+			"session.heavy_rewrite_ratio must be in (0, 1]",
+			"session.max_untracked_file_bytes must be > 0",
+			"session.rebuttal_reject_limit must be > 0",
+			"session.stalled_fix_limit must be > 0",
+			"concurrency must be > 0",
+			"lead_reviewer.runner must not be empty",
+			"lead_reviewer.timeout must be > 0",
+			"verification.timeout must be > 0",
+			"telemetry.max_file_bytes must be > 0",
+			"lenses.broken.command[0] must not be empty",
+			"lenses.broken.sandbox_mode invalid",
+			"lenses.broken.timeout must be > 0",
+			"lenses.no-runner.runner must not be empty",
+		}
+		if len(errs) != len(wantSubs) {
+			t.Fatalf("got %d errors %v, want %d", len(errs), errs, len(wantSubs))
+		}
+		for i, want := range wantSubs {
+			if !strings.Contains(errs[i], want) {
+				t.Errorf("errs[%d] = %q, want substring %q", i, errs[i], want)
+			}
 		}
 	})
 }

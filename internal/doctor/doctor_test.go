@@ -11,6 +11,7 @@ import (
 
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/runner"
 	"github.com/hryang/code-review/internal/testutil"
 )
 
@@ -451,9 +452,9 @@ func TestRunConfigAndPrecedentsAndStateChecks(t *testing.T) {
 
 func TestSanitizeDetailTruncatesUTF8(t *testing.T) {
 	input := strings.Repeat("\u00e9", 300) // 600 bytes of multi-byte UTF-8
-	got := sanitizeDetail(input)
-	if len(got) > maxDetailBytes {
-		t.Fatalf("len(got) = %d, want <= %d", len(got), maxDetailBytes)
+	got := runner.SanitizeErrorDetail(input)
+	if len(got) > runner.MaxErrorDetailBytes {
+		t.Fatalf("len(got) = %d, want <= %d", len(got), runner.MaxErrorDetailBytes)
 	}
 	if !strings.HasSuffix(got, "...") {
 		t.Fatalf("expected ellipsis suffix, got %q", got)

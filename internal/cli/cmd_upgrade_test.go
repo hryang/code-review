@@ -30,12 +30,7 @@ type testReleaseAsset struct {
 }
 
 func TestRunUpgradeCheckOnly(t *testing.T) {
-	origVersion := Version
-	origHook := configureUpgradeOptions
-	t.Cleanup(func() {
-		Version = origVersion
-		configureUpgradeOptions = origHook
-	})
+	t.Parallel()
 
 	var archiveHits atomic.Int32
 	var checksumHits atomic.Int32
@@ -63,10 +58,10 @@ func TestRunUpgradeCheckOnly(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
 	target := filepath.Join(t.TempDir(), "cr")
-	configureUpgradeOptions = func(opts *upgrade.Options) {
+	configure := func(opts *upgrade.Options) {
 		opts.BaseURL = srv.URL
 		opts.HTTPClient = srv.Client()
 		opts.GOOS = "linux"
@@ -77,9 +72,10 @@ func TestRunUpgradeCheckOnly(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("update available json skips download", func(t *testing.T) {
-		Version = "v0.1.0"
+		t.Parallel()
 		var stdout, stderr bytes.Buffer
-		code := runUpgrade(ctx, []string{"--check", "--json"}, nil, &stdout, &stderr, nil)
+		deps := Dependencies{Version: "v0.1.0", ConfigureUpgrade: configure}
+		code := Execute(ctx, []string{"upgrade", "--check", "--json"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitApproved {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
@@ -113,9 +109,10 @@ func TestRunUpgradeCheckOnly(t *testing.T) {
 	})
 
 	t.Run("update available text", func(t *testing.T) {
-		Version = "v0.1.0"
+		t.Parallel()
 		var stdout, stderr bytes.Buffer
-		code := runUpgrade(ctx, []string{"--check"}, nil, &stdout, &stderr, nil)
+		deps := &Dependencies{Version: "v0.1.0", ConfigureUpgrade: configure}
+		code := runUpgrade(ctx, []string{"--check"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitApproved {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
@@ -127,9 +124,10 @@ func TestRunUpgradeCheckOnly(t *testing.T) {
 	})
 
 	t.Run("already up to date json and text", func(t *testing.T) {
-		Version = tag
+		t.Parallel()
 		var stdout, stderr bytes.Buffer
-		code := runUpgrade(ctx, []string{"--check", "--json"}, nil, &stdout, &stderr, nil)
+		deps := &Dependencies{Version: tag, ConfigureUpgrade: configure}
+		code := runUpgrade(ctx, []string{"--check", "--json"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitApproved {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
@@ -142,7 +140,7 @@ func TestRunUpgradeCheckOnly(t *testing.T) {
 		}
 
 		stdout.Reset()
-		code = runUpgrade(ctx, []string{"--check"}, nil, &stdout, &stderr, nil)
+		code = runUpgrade(ctx, []string{"--check"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitApproved {
 			t.Fatalf("text exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
@@ -153,13 +151,6 @@ func TestRunUpgradeCheckOnly(t *testing.T) {
 }
 
 func TestRunUpgradeHappyPathForcePinnedAndRepo(t *testing.T) {
-	origVersion := Version
-	origHook := configureUpgradeOptions
-	t.Cleanup(func() {
-		Version = origVersion
-		configureUpgradeOptions = origHook
-	})
-
 	newBin := []byte("#!/bin/sh\necho upgraded-cr-binary\n")
 	archive := buildTestTarGz(t, newBin)
 	sum := testSHA256Hex(archive)
@@ -197,7 +188,7 @@ func TestRunUpgradeHappyPathForcePinnedAndRepo(t *testing.T) {
 	if err := os.WriteFile(target, []byte("old-cr-binary"), 0o755); err != nil { //nolint:gosec // test executable
 		t.Fatalf("seed target: %v", err)
 	}
-	configureUpgradeOptions = func(opts *upgrade.Options) {
+	configure := func(opts *upgrade.Options) {
 		opts.BaseURL = srv.URL
 		opts.HTTPClient = srv.Client()
 		opts.GOOS = "darwin"
@@ -208,9 +199,9 @@ func TestRunUpgradeHappyPathForcePinnedAndRepo(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("upgrade json replaces binary atomically with 0755", func(t *testing.T) {
-		Version = "v0.1.0"
 		var stdout, stderr bytes.Buffer
-		code := runUpgrade(ctx, []string{"--json"}, nil, &stdout, &stderr, nil)
+		deps := &Dependencies{Version: "v0.1.0", ConfigureUpgrade: configure}
+		code := runUpgrade(ctx, []string{"--json"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitApproved {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
@@ -250,9 +241,9 @@ func TestRunUpgradeHappyPathForcePinnedAndRepo(t *testing.T) {
 		if err := os.WriteFile(target, []byte("sentinel"), 0o755); err != nil { //nolint:gosec // test executable
 			t.Fatalf("seed sentinel: %v", err)
 		}
-		Version = tag
 		var stdout, stderr bytes.Buffer
-		code := runUpgrade(ctx, []string{"--version", tag, "--json"}, nil, &stdout, &stderr, nil)
+		deps := &Dependencies{Version: tag, ConfigureUpgrade: configure}
+		code := runUpgrade(ctx, []string{"--version", tag, "--json"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitApproved {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
@@ -273,9 +264,9 @@ func TestRunUpgradeHappyPathForcePinnedAndRepo(t *testing.T) {
 	})
 
 	t.Run("force reinstalls pinned version and prints text", func(t *testing.T) {
-		Version = tag
 		var stdout, stderr bytes.Buffer
-		code := runUpgrade(ctx, []string{"--version", tag, "--force"}, nil, &stdout, &stderr, nil)
+		deps := &Dependencies{Version: tag, ConfigureUpgrade: configure}
+		code := runUpgrade(ctx, []string{"--version", tag, "--force"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitApproved {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
@@ -294,9 +285,9 @@ func TestRunUpgradeHappyPathForcePinnedAndRepo(t *testing.T) {
 	})
 
 	t.Run("custom repo flag", func(t *testing.T) {
-		Version = "v0.1.0"
 		var stdout, stderr bytes.Buffer
-		code := runUpgrade(ctx, []string{"--repo", "custom/repo", "--check", "--json"}, nil, &stdout, &stderr, nil)
+		deps := &Dependencies{Version: "v0.1.0", ConfigureUpgrade: configure}
+		code := runUpgrade(ctx, []string{"--repo", "custom/repo", "--check", "--json"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitApproved {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
 		}
@@ -307,12 +298,7 @@ func TestRunUpgradeHappyPathForcePinnedAndRepo(t *testing.T) {
 }
 
 func TestRunUpgradeRejectsTamperedArchiveAndMissingChecksum(t *testing.T) {
-	origVersion := Version
-	origHook := configureUpgradeOptions
-	t.Cleanup(func() {
-		Version = origVersion
-		configureUpgradeOptions = origHook
-	})
+	t.Parallel()
 
 	original := []byte("original-untouched-cr")
 	goodArchive := buildTestTarGz(t, []byte("new-cr-binary"))
@@ -324,24 +310,30 @@ func TestRunUpgradeRejectsTamperedArchiveAndMissingChecksum(t *testing.T) {
 		name      string
 		checksums string
 		archive   []byte
+		wantErr   string
 	}{
 		{
 			name:      "tampered byte",
 			checksums: testSHA256Hex(goodArchive) + "  " + asset + "\n",
 			archive:   tampered,
+			wantErr:   "sha256 mismatch for " + asset,
 		},
 		{
 			name:      "missing checksum entry",
 			checksums: testSHA256Hex(goodArchive) + "  other.tar.gz\n",
 			archive:   goodArchive,
+			wantErr:   upgrade.ChecksumsFilename + " missing entry for " + asset,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var releaseHits, checksumHits, archiveHits atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/repos/" + upgrade.DefaultRepo + "/releases/latest":
+					releaseHits.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(testRelease{
 						TagName: "v0.4.0",
@@ -351,8 +343,10 @@ func TestRunUpgradeRejectsTamperedArchiveAndMissingChecksum(t *testing.T) {
 						},
 					})
 				case "/dl/" + upgrade.ChecksumsFilename:
+					checksumHits.Add(1)
 					_, _ = w.Write([]byte(tc.checksums))
 				case "/dl/" + asset:
+					archiveHits.Add(1)
 					_, _ = w.Write(tc.archive)
 				default:
 					http.NotFound(w, r)
@@ -365,25 +359,30 @@ func TestRunUpgradeRejectsTamperedArchiveAndMissingChecksum(t *testing.T) {
 				t.Fatalf("seed target: %v", err)
 			}
 
-			Version = "v0.1.0"
-			configureUpgradeOptions = func(opts *upgrade.Options) {
-				opts.BaseURL = srv.URL
-				opts.HTTPClient = srv.Client()
-				opts.GOOS = "linux"
-				opts.GOARCH = "amd64"
-				opts.TargetPath = target
+			deps := &Dependencies{
+				Version: "v0.1.0",
+				ConfigureUpgrade: func(opts *upgrade.Options) {
+					opts.BaseURL = srv.URL
+					opts.HTTPClient = srv.Client()
+					opts.GOOS = "linux"
+					opts.GOARCH = "amd64"
+					opts.TargetPath = target
+				},
 			}
 
 			var stdout, stderr bytes.Buffer
-			code := runUpgrade(t.Context(), []string{"--json"}, nil, &stdout, &stderr, nil)
+			code := runUpgrade(t.Context(), []string{"--json"}, nil, &stdout, &stderr, deps)
 			if code != protocol.ExitRuntimeError {
 				t.Fatalf("exit code = %d, want %d; stdout=%s stderr=%s", code, protocol.ExitRuntimeError, stdout.String(), stderr.String())
 			}
 			if stdout.Len() != 0 {
 				t.Errorf("expected empty stdout on failure, got %q", stdout.String())
 			}
-			if stderr.Len() == 0 {
-				t.Error("expected error message on stderr")
+			if !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Errorf("stderr = %q, want substring %q", stderr.String(), tc.wantErr)
+			}
+			if releaseHits.Load() != 1 || checksumHits.Load() != 1 || archiveHits.Load() != 1 {
+				t.Errorf("endpoint hits = (release=%d checksum=%d archive=%d), want (1, 1, 1)", releaseHits.Load(), checksumHits.Load(), archiveHits.Load())
 			}
 
 			after, err := os.ReadFile(target)
@@ -398,16 +397,12 @@ func TestRunUpgradeRejectsTamperedArchiveAndMissingChecksum(t *testing.T) {
 }
 
 func TestRunUpgradeErrorsAndHelp(t *testing.T) {
-	origVersion := Version
-	origHook := configureUpgradeOptions
-	t.Cleanup(func() {
-		Version = origVersion
-		configureUpgradeOptions = origHook
-	})
+	t.Parallel()
 
 	ctx := t.Context()
 
 	t.Run("help flags", func(t *testing.T) {
+		t.Parallel()
 		for _, flagArg := range []string{"-h", "--help"} {
 			var stdout, stderr bytes.Buffer
 			code := runUpgrade(ctx, []string{flagArg}, nil, &stdout, &stderr, nil)
@@ -424,6 +419,7 @@ func TestRunUpgradeErrorsAndHelp(t *testing.T) {
 	})
 
 	t.Run("invalid flag and unexpected arg", func(t *testing.T) {
+		t.Parallel()
 		cases := [][]string{
 			{"--bogus"},
 			{"positional"},
@@ -444,20 +440,23 @@ func TestRunUpgradeErrorsAndHelp(t *testing.T) {
 	})
 
 	t.Run("api error returns exit 1", func(t *testing.T) {
+		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "boom", http.StatusInternalServerError)
 		}))
 		defer srv.Close()
 
-		Version = "v0.1.0"
-		configureUpgradeOptions = func(opts *upgrade.Options) {
-			opts.BaseURL = srv.URL
-			opts.HTTPClient = srv.Client()
-			opts.TargetPath = filepath.Join(t.TempDir(), "cr")
+		deps := &Dependencies{
+			Version: "v0.1.0",
+			ConfigureUpgrade: func(opts *upgrade.Options) {
+				opts.BaseURL = srv.URL
+				opts.HTTPClient = srv.Client()
+				opts.TargetPath = filepath.Join(t.TempDir(), "cr")
+			},
 		}
 
 		var stdout, stderr bytes.Buffer
-		code := runUpgrade(ctx, []string{"--check"}, nil, &stdout, &stderr, nil)
+		code := runUpgrade(ctx, []string{"--check"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitRuntimeError {
 			t.Fatalf("exit code = %d, want %d", code, protocol.ExitRuntimeError)
 		}

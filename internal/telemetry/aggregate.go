@@ -11,7 +11,6 @@ import (
 	"os"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/statefs"
+	"github.com/hryang/code-review/internal/timewindow"
 )
 
 const (
@@ -58,7 +58,7 @@ func Aggregate(root *statefs.RepoRoot, opts StatsOptions) (protocol.StatsEnvelop
 		return protocol.StatsEnvelope{}, fmt.Errorf("last must be non-negative, got %d", opts.Last)
 	}
 
-	sinceTime, hasSince, err := parseSince(opts.Since, now().UTC())
+	sinceTime, hasSince, err := timewindow.ParseSince(opts.Since, now().UTC())
 	if err != nil {
 		return protocol.StatsEnvelope{}, err
 	}
@@ -133,39 +133,6 @@ func validOutcome(o *Outcome) bool {
 
 func validEvent(e *Event) bool {
 	return e.SchemaVersion > 0 && e.SessionID != "" && e.Timestamp != "" && e.EventType.Valid()
-}
-
-func parseSince(raw string, now time.Time) (time.Time, bool, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return time.Time{}, false, nil
-	}
-	if d, err := time.Parse("2006-01-02", s); err == nil {
-		return d.UTC(), true, nil
-	}
-	if ts, err := time.Parse(time.RFC3339, s); err == nil {
-		return ts.UTC(), true, nil
-	}
-	dur, err := parseExtendedDuration(s)
-	if err != nil {
-		return time.Time{}, false, fmt.Errorf("invalid --since value %q: expected duration (e.g. 7d, 24h) or YYYY-MM-DD", s)
-	}
-	if dur < 0 {
-		return time.Time{}, false, fmt.Errorf("invalid --since value %q: duration must be non-negative", s)
-	}
-	return now.Add(-dur), true, nil
-}
-
-func parseExtendedDuration(s string) (time.Duration, error) {
-	if strings.HasSuffix(s, "d") && !strings.ContainsAny(s[:len(s)-1], "hmsu") {
-		daysStr := strings.TrimSuffix(s, "d")
-		days, err := strconv.ParseFloat(daysStr, 64)
-		if err != nil || math.IsNaN(days) || math.IsInf(days, 0) {
-			return 0, fmt.Errorf("invalid day duration %q", s)
-		}
-		return time.Duration(days * float64(24*time.Hour)), nil
-	}
-	return time.ParseDuration(s)
 }
 
 func readJSONLFiles[T any](root *statefs.RepoRoot, backupRel, activeRel string, validate func(*T) bool) (items []T, corrupt int, err error) {

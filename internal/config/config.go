@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -290,6 +291,84 @@ func Load(opts LoadOptions) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// Validate checks schema invariants on c and returns all violation messages.
+func (c *Config) Validate() []string {
+	if c == nil {
+		return []string{"config must not be nil"}
+	}
+	var errs []string
+
+	if c.Version != protocol.SchemaVersion {
+		errs = append(errs, fmt.Sprintf("version must be %d, got %d", protocol.SchemaVersion, c.Version))
+	}
+	errs = append(errs, validateSessionConfig(&c.Session)...)
+	if c.Concurrency <= 0 {
+		errs = append(errs, fmt.Sprintf("concurrency must be > 0, got %d", c.Concurrency))
+	}
+	if strings.TrimSpace(c.LeadReviewer.Runner) == "" {
+		errs = append(errs, "lead_reviewer.runner must not be empty")
+	}
+	if c.LeadReviewer.Timeout.Std() <= 0 {
+		errs = append(errs, fmt.Sprintf("lead_reviewer.timeout must be > 0, got %s", c.LeadReviewer.Timeout.Std()))
+	}
+	if c.Verification.Timeout.Std() <= 0 {
+		errs = append(errs, fmt.Sprintf("verification.timeout must be > 0, got %s", c.Verification.Timeout.Std()))
+	}
+	if c.Telemetry.MaxFileBytes <= 0 {
+		errs = append(errs, fmt.Sprintf("telemetry.max_file_bytes must be > 0, got %d", c.Telemetry.MaxFileBytes))
+	}
+
+	lensIDs := make([]string, 0, len(c.Lenses))
+	for id := range c.Lenses {
+		lensIDs = append(lensIDs, id)
+	}
+	slices.Sort(lensIDs)
+
+	for _, id := range lensIDs {
+		l := c.Lenses[id]
+		errs = append(errs, validateLensConfig(id, &l)...)
+	}
+
+	return errs
+}
+
+func validateSessionConfig(s *SessionConfig) []string {
+	var errs []string
+	if s.MaxRounds <= 0 {
+		errs = append(errs, fmt.Sprintf("session.max_rounds must be > 0, got %d", s.MaxRounds))
+	}
+	if s.HeavyRewriteRatio <= 0 || s.HeavyRewriteRatio > 1 {
+		errs = append(errs, fmt.Sprintf("session.heavy_rewrite_ratio must be in (0, 1], got %g", s.HeavyRewriteRatio))
+	}
+	if s.MaxUntrackedFileBytes <= 0 {
+		errs = append(errs, fmt.Sprintf("session.max_untracked_file_bytes must be > 0, got %d", s.MaxUntrackedFileBytes))
+	}
+	if s.RebuttalRejectLimit <= 0 {
+		errs = append(errs, fmt.Sprintf("session.rebuttal_reject_limit must be > 0, got %d", s.RebuttalRejectLimit))
+	}
+	if s.StalledFixLimit <= 0 {
+		errs = append(errs, fmt.Sprintf("session.stalled_fix_limit must be > 0, got %d", s.StalledFixLimit))
+	}
+	return errs
+}
+
+func validateLensConfig(id string, l *LensConfig) []string {
+	var errs []string
+	if len(l.Command) > 0 && strings.TrimSpace(l.Command[0]) == "" {
+		errs = append(errs, fmt.Sprintf("lenses.%s.command[0] must not be empty", id))
+	}
+	if !l.SandboxMode.Valid() {
+		errs = append(errs, fmt.Sprintf("lenses.%s.sandbox_mode invalid: %q", id, l.SandboxMode))
+	}
+	if l.Timeout.Std() <= 0 {
+		errs = append(errs, fmt.Sprintf("lenses.%s.timeout must be > 0, got %s", id, l.Timeout.Std()))
+	}
+	if l.Enabled && len(l.Command) == 0 && strings.TrimSpace(l.Runner) == "" {
+		errs = append(errs, fmt.Sprintf("lenses.%s.runner must not be empty when command is unset", id))
+	}
+	return errs
 }
 
 func applyFile(cfg *Config, filePath string, required bool) error {

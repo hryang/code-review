@@ -23,6 +23,7 @@ var gatedPackages = []string{
 	"internal/reviewer",
 	"internal/session",
 	"internal/telemetry",
+	"internal/timewindow",
 }
 
 var forbiddenOSFuncs = map[string]bool{

@@ -14,6 +14,7 @@ import (
 	"github.com/hryang/code-review/internal/eval"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/statefs"
+	"github.com/hryang/code-review/internal/upgrade"
 )
 
 // Version, Commit, and BuildDate are populated at build time via -ldflags.
@@ -38,6 +39,8 @@ type Dependencies struct {
 	RunnerFactory     func(name string) (protocol.Runner, error)
 	EvalRunnerFactory eval.RunnerFactory
 	Orchestrator      protocol.ReviewOrchestrator
+	Version           string
+	ConfigureUpgrade  func(opts *upgrade.Options)
 	NoTelemetry       bool
 	Now               func() time.Time
 }

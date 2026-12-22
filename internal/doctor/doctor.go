@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/lens"
@@ -43,7 +42,6 @@ const (
 	CategoryStateAndSandbox = "state_and_sandbox"
 
 	defaultProbeTimeout = 30 * time.Second
-	maxDetailBytes      = 512
 	probeTempPattern    = "cr-doctor-probe-*"
 )
 
@@ -145,7 +143,7 @@ func checkGit(ctx context.Context, report *Report, opts *Options) (statefs.Layou
 			CategoryGit,
 			"git_binary",
 			StatusError,
-			"git binary not found on PATH: "+sanitizeDetail(err.Error()),
+			"git binary not found on PATH: "+runner.SanitizeErrorDetail(err.Error()),
 			"install git and ensure it is available on PATH",
 		)
 		return statefs.Layout{}, false
@@ -169,7 +167,7 @@ func checkGit(ctx context.Context, report *Report, opts *Options) (statefs.Layou
 			CategoryGit,
 			"git_workspace",
 			StatusError,
-			sanitizeDetail(layoutErr.Error()),
+			runner.SanitizeErrorDetail(layoutErr.Error()),
 			"run cr doctor inside a valid Git repository or worktree",
 		)
 		return statefs.Layout{}, false
@@ -190,7 +188,7 @@ func checkConfig(report *Report, opts *Options) (config.Config, bool) {
 			CategoryConfig,
 			"config_load",
 			StatusError,
-			sanitizeDetail(err.Error()),
+			runner.SanitizeErrorDetail(err.Error()),
 			"check --config path, CR_CONFIG, or <CR_HOME>/config.yaml syntax",
 		)
 		return config.Config{}, false
@@ -198,12 +196,12 @@ func checkConfig(report *Report, opts *Options) (config.Config, bool) {
 
 	report.add(CategoryConfig, "config_load", StatusOK, "configuration loaded successfully", "")
 
-	if errs := validateConfig(&cfg); len(errs) > 0 {
+	if errs := cfg.Validate(); len(errs) > 0 {
 		report.add(
 			CategoryConfig,
 			"config_validate",
 			StatusError,
-			sanitizeDetail(strings.Join(errs, "; ")),
+			runner.SanitizeErrorDetail(strings.Join(errs, "; ")),
 			"fix invalid configuration fields in <CR_HOME>/config.yaml or --config file",
 		)
 		return cfg, false
@@ -211,80 +209,6 @@ func checkConfig(report *Report, opts *Options) (config.Config, bool) {
 
 	report.add(CategoryConfig, "config_validate", StatusOK, "all configuration fields are valid", "")
 	return cfg, true
-}
-
-func validateConfig(cfg *config.Config) []string {
-	var errs []string
-
-	if cfg.Version != protocol.SchemaVersion {
-		errs = append(errs, fmt.Sprintf("version must be %d, got %d", protocol.SchemaVersion, cfg.Version))
-	}
-	errs = append(errs, validateSessionConfig(&cfg.Session)...)
-	if cfg.Concurrency <= 0 {
-		errs = append(errs, fmt.Sprintf("concurrency must be > 0, got %d", cfg.Concurrency))
-	}
-	if strings.TrimSpace(cfg.LeadReviewer.Runner) == "" {
-		errs = append(errs, "lead_reviewer.runner must not be empty")
-	}
-	if cfg.LeadReviewer.Timeout.Std() <= 0 {
-		errs = append(errs, fmt.Sprintf("lead_reviewer.timeout must be > 0, got %s", cfg.LeadReviewer.Timeout.Std()))
-	}
-	if cfg.Verification.Timeout.Std() <= 0 {
-		errs = append(errs, fmt.Sprintf("verification.timeout must be > 0, got %s", cfg.Verification.Timeout.Std()))
-	}
-	if cfg.Telemetry.MaxFileBytes <= 0 {
-		errs = append(errs, fmt.Sprintf("telemetry.max_file_bytes must be > 0, got %d", cfg.Telemetry.MaxFileBytes))
-	}
-
-	lensIDs := make([]string, 0, len(cfg.Lenses))
-	for id := range cfg.Lenses {
-		lensIDs = append(lensIDs, id)
-	}
-	slices.Sort(lensIDs)
-
-	for _, id := range lensIDs {
-		l := cfg.Lenses[id]
-		errs = append(errs, validateLensConfig(id, &l)...)
-	}
-
-	return errs
-}
-
-func validateSessionConfig(s *config.SessionConfig) []string {
-	var errs []string
-	if s.MaxRounds <= 0 {
-		errs = append(errs, fmt.Sprintf("session.max_rounds must be > 0, got %d", s.MaxRounds))
-	}
-	if s.HeavyRewriteRatio <= 0 || s.HeavyRewriteRatio > 1 {
-		errs = append(errs, fmt.Sprintf("session.heavy_rewrite_ratio must be in (0, 1], got %g", s.HeavyRewriteRatio))
-	}
-	if s.MaxUntrackedFileBytes <= 0 {
-		errs = append(errs, fmt.Sprintf("session.max_untracked_file_bytes must be > 0, got %d", s.MaxUntrackedFileBytes))
-	}
-	if s.RebuttalRejectLimit <= 0 {
-		errs = append(errs, fmt.Sprintf("session.rebuttal_reject_limit must be > 0, got %d", s.RebuttalRejectLimit))
-	}
-	if s.StalledFixLimit <= 0 {
-		errs = append(errs, fmt.Sprintf("session.stalled_fix_limit must be > 0, got %d", s.StalledFixLimit))
-	}
-	return errs
-}
-
-func validateLensConfig(id string, l *config.LensConfig) []string {
-	var errs []string
-	if len(l.Command) > 0 && strings.TrimSpace(l.Command[0]) == "" {
-		errs = append(errs, fmt.Sprintf("lenses.%s.command[0] must not be empty", id))
-	}
-	if !l.SandboxMode.Valid() {
-		errs = append(errs, fmt.Sprintf("lenses.%s.sandbox_mode invalid: %q", id, l.SandboxMode))
-	}
-	if l.Timeout.Std() <= 0 {
-		errs = append(errs, fmt.Sprintf("lenses.%s.timeout must be > 0, got %s", id, l.Timeout.Std()))
-	}
-	if l.Enabled && len(l.Command) == 0 && strings.TrimSpace(l.Runner) == "" {
-		errs = append(errs, fmt.Sprintf("lenses.%s.runner must not be empty when command is unset", id))
-	}
-	return errs
 }
 
 type runnerSet struct {
@@ -375,7 +299,7 @@ func checkRunners(ctx context.Context, report *Report, cfg *config.Config, opts 
 		}
 		errMsg := "executable not found"
 		if err := lookErrs[name]; err != nil {
-			errMsg = sanitizeDetail(err.Error())
+			errMsg = runner.SanitizeErrorDetail(err.Error())
 		}
 		if rs.isLead[name] || allEnabledMissing {
 			role := "enabled lens"
@@ -417,7 +341,7 @@ func probeRunners(ctx context.Context, report *Report, names []string, resolved 
 			CategoryRunners,
 			"runner_probe",
 			StatusError,
-			"failed to create temp directory for runner probe: "+sanitizeDetail(err.Error()),
+			"failed to create temp directory for runner probe: "+runner.SanitizeErrorDetail(err.Error()),
 			"check TMPDIR / os.TempDir() permissions",
 		)
 		return
@@ -446,7 +370,7 @@ func probeOneRunner(
 			CategoryRunners,
 			checkName,
 			StatusError,
-			fmt.Sprintf("runner %q unavailable for probe: %s", name, sanitizeDetail(err.Error())),
+			fmt.Sprintf("runner %q unavailable for probe: %s", name, runner.SanitizeErrorDetail(err.Error())),
 			fmt.Sprintf("verify runner %q is supported and configured properly", name),
 		)
 		return
@@ -467,7 +391,7 @@ func probeOneRunner(
 			CategoryRunners,
 			checkName,
 			StatusError,
-			fmt.Sprintf("runner %q probe failed: %s", name, sanitizeDetail(runErr.Error())),
+			fmt.Sprintf("runner %q probe failed: %s", name, runner.SanitizeErrorDetail(runErr.Error())),
 			fmt.Sprintf("check %s authentication, API key, and network connectivity", name),
 		)
 		return
@@ -488,7 +412,7 @@ func checkLenses(report *Report, cfg *config.Config, opts *Options) {
 			CategoryLenses,
 			"lenses_resolve",
 			StatusError,
-			sanitizeDetail(err.Error()),
+			runner.SanitizeErrorDetail(err.Error()),
 			"check configured \"skill:\" / \"command:\" paths in <CR_HOME>/config.yaml or remove \"skill:\" to use the built-in vendored baseline",
 		)
 		return
@@ -507,7 +431,7 @@ func checkLenses(report *Report, cfg *config.Config, opts *Options) {
 				CategoryLenses,
 				"lens:"+l.ID+":"+w.Code,
 				StatusWarn,
-				sanitizeDetail(w.Message),
+				runner.SanitizeErrorDetail(w.Message),
 				"runtime <cr_execution_override> mitigates this; remove \"skill:\" in <CR_HOME>/config.yaml (or <CR_HOME>/lenses/<id>.md) to use the built-in vendored baseline",
 			)
 		}
@@ -530,7 +454,7 @@ func checkPrecedents(report *Report, layout *statefs.Layout, hasLayout bool) {
 			CategoryPrecedents,
 			"precedents",
 			StatusError,
-			sanitizeDetail(err.Error()),
+			runner.SanitizeErrorDetail(err.Error()),
 			"check permissions on "+layout.RepoStateDir,
 		)
 		return
@@ -543,7 +467,7 @@ func checkPrecedents(report *Report, layout *statefs.Layout, hasLayout bool) {
 			CategoryPrecedents,
 			"precedents_load",
 			StatusError,
-			sanitizeDetail(loadErr.Error()),
+			runner.SanitizeErrorDetail(loadErr.Error()),
 			"inspect malformed files under "+filepath.Join(layout.RepoStateDir, "precedents"),
 		)
 		return
@@ -554,7 +478,7 @@ func checkPrecedents(report *Report, layout *statefs.Layout, hasLayout bool) {
 		if w.Code == protocol.WarningOrphanPrecedentScope {
 			hint = "run cr learn rm --orphans"
 		}
-		report.add(CategoryPrecedents, w.Code, StatusWarn, sanitizeDetail(w.Message), hint)
+		report.add(CategoryPrecedents, w.Code, StatusWarn, runner.SanitizeErrorDetail(w.Message), hint)
 	}
 
 	if uw := memory.UnpromotedWarning(precedents); uw != nil {
@@ -562,7 +486,7 @@ func checkPrecedents(report *Report, layout *statefs.Layout, hasLayout bool) {
 			CategoryPrecedents,
 			protocol.WarningUnpromotedPrecedents,
 			StatusWarn,
-			sanitizeDetail(uw.Message),
+			runner.SanitizeErrorDetail(uw.Message),
 			"promote into linter/canonical docs, then run cr learn rm <id>",
 		)
 	}
@@ -599,7 +523,7 @@ func checkStateAndSandbox(report *Report, crHome, repoRoot string) {
 				CategoryStateAndSandbox,
 				target.name,
 				StatusError,
-				sanitizeDetail(err.Error()),
+				runner.SanitizeErrorDetail(err.Error()),
 				fmt.Sprintf("ensure %s (or its nearest existing parent) is a writable directory outside the reviewed repository", target.dir),
 			)
 			continue
@@ -610,17 +534,4 @@ func checkStateAndSandbox(report *Report, crHome, repoRoot string) {
 
 func probeDirWritable(dir, crHome, repoRoot string) (string, error) {
 	return statefs.ProbeStateDirWritable(dir, crHome, repoRoot)
-}
-
-func sanitizeDetail(raw string) string {
-	collapsed := strings.Join(strings.Fields(raw), " ")
-	if len(collapsed) <= maxDetailBytes {
-		return collapsed
-	}
-	const ellipsis = "..."
-	cut := maxDetailBytes - len(ellipsis)
-	for cut > 0 && !utf8.RuneStart(collapsed[cut]) {
-		cut--
-	}
-	return strings.TrimRight(collapsed[:cut], " ") + ellipsis
 }

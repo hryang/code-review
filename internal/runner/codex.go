@@ -226,5 +226,5 @@ func extractCodexStdoutError(stdout []byte) string {
 			lastErr = msg
 		}
 	}
-	return sanitizeErrorDetail(lastErr)
+	return SanitizeErrorDetail(lastErr)
 }

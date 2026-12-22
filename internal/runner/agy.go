@@ -296,16 +296,16 @@ func extractAgyStdoutError(stdout []byte) string {
 	}
 
 	if streamResultErr != "" {
-		return sanitizeErrorDetail(streamResultErr)
+		return SanitizeErrorDetail(streamResultErr)
 	}
 	if agyErrLine != "" {
-		return sanitizeErrorDetail(agyErrLine)
+		return SanitizeErrorDetail(agyErrLine)
 	}
 
 	var env agyEnvelope
 	if err := json.Unmarshal(trimmed, &env); err == nil {
 		if msg := extractJSONErrorMessage(env.Error); msg != "" {
-			return sanitizeErrorDetail(msg)
+			return SanitizeErrorDetail(msg)
 		}
 	}
 	return ""

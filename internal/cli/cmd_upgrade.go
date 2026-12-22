@@ -12,11 +12,7 @@ import (
 	"github.com/hryang/code-review/internal/upgrade"
 )
 
-// configureUpgradeOptions is an optional test seam to inject offline server,
-// platform, and target path overrides while exercising the real upgrade.Run path.
-var configureUpgradeOptions func(*upgrade.Options)
-
-func runUpgrade(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, _ *Dependencies) int {
+func runUpgrade(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
@@ -37,15 +33,20 @@ func runUpgrade(ctx context.Context, args []string, _ io.Reader, stdout, stderr 
 		return protocol.ExitRuntimeError
 	}
 
+	currentVersion := Version
+	if deps != nil && strings.TrimSpace(deps.Version) != "" {
+		currentVersion = deps.Version
+	}
+
 	opts := upgrade.Options{
 		Repo:           *repo,
-		CurrentVersion: Version,
+		CurrentVersion: currentVersion,
 		TargetVersion:  *targetVersion,
 		CheckOnly:      *checkOnly,
 		Force:          *force,
 	}
-	if configureUpgradeOptions != nil {
-		configureUpgradeOptions(&opts)
+	if deps != nil && deps.ConfigureUpgrade != nil {
+		deps.ConfigureUpgrade(&opts)
 	}
 
 	res, err := upgrade.Run(ctx, opts)

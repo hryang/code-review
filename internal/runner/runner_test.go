@@ -670,16 +670,16 @@ func TestRunWithSchemaRetry(t *testing.T) {
 }
 
 func TestSanitizeErrorDetail(t *testing.T) {
-	got := sanitizeErrorDetail("  line one\n\t line   two\r\nline three  ")
+	got := SanitizeErrorDetail("  line one\n\t line   two\r\nline three  ")
 	if got != "line one line two line three" {
-		t.Fatalf("sanitizeErrorDetail whitespace = %q", got)
+		t.Fatalf("SanitizeErrorDetail whitespace = %q", got)
 	}
 
 	// Place a 4-byte rune straddling byte 509 to verify UTF-8 boundary safety.
 	raw := strings.Repeat("a", 507) + "🚀" + strings.Repeat("b", 700)
-	truncated := sanitizeErrorDetail(raw)
-	if len(truncated) > maxErrorDetailBytes {
-		t.Fatalf("len(truncated) = %d, want <= %d", len(truncated), maxErrorDetailBytes)
+	truncated := SanitizeErrorDetail(raw)
+	if len(truncated) > MaxErrorDetailBytes {
+		t.Fatalf("len(truncated) = %d, want <= %d", len(truncated), MaxErrorDetailBytes)
 	}
 	if !strings.HasSuffix(truncated, "...") {
 		t.Fatalf("expected ellipsis suffix, got %q", truncated[len(truncated)-10:])
@@ -773,8 +773,8 @@ func TestCodexRunnerStdoutErrorExtraction(t *testing.T) {
 			}
 			if tc.checkCap {
 				detail := extractParenDetail(t, msg)
-				if len(detail) > maxErrorDetailBytes {
-					t.Errorf("detail length = %d, want <= %d", len(detail), maxErrorDetailBytes)
+				if len(detail) > MaxErrorDetailBytes {
+					t.Errorf("detail length = %d, want <= %d", len(detail), MaxErrorDetailBytes)
 				}
 			}
 		})
@@ -862,8 +862,8 @@ func TestAgyRunnerStdoutErrorExtraction(t *testing.T) {
 			}
 			if tc.checkCap {
 				detail := extractParenDetail(t, msg)
-				if len(detail) > maxErrorDetailBytes {
-					t.Errorf("detail length = %d, want <= %d", len(detail), maxErrorDetailBytes)
+				if len(detail) > MaxErrorDetailBytes {
+					t.Errorf("detail length = %d, want <= %d", len(detail), MaxErrorDetailBytes)
 				}
 			}
 		})

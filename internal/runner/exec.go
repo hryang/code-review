@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	defaultWaitDelay    = 2 * time.Second
-	maxStderrErrorSize  = 1024
-	maxErrorDetailBytes = 512
+	defaultWaitDelay   = 2 * time.Second
+	maxStderrErrorSize = 1024
+	// MaxErrorDetailBytes caps sanitized single-line error summaries.
+	MaxErrorDetailBytes = 512
 )
 
 // Sentinel errors returned by runners so callers can classify failures accurately.
@@ -154,16 +155,16 @@ func truncateForError(data []byte, limit int) string {
 	return text[:limit] + "..."
 }
 
-// sanitizeErrorDetail collapses runs of whitespace/newlines into single spaces,
-// trims surrounding whitespace, and truncates to at most maxErrorDetailBytes
+// SanitizeErrorDetail collapses runs of whitespace/newlines into single spaces,
+// trims surrounding whitespace, and truncates to at most MaxErrorDetailBytes
 // bytes on a valid UTF-8 rune boundary.
-func sanitizeErrorDetail(raw string) string {
+func SanitizeErrorDetail(raw string) string {
 	collapsed := strings.Join(strings.Fields(raw), " ")
-	if len(collapsed) <= maxErrorDetailBytes {
+	if len(collapsed) <= MaxErrorDetailBytes {
 		return collapsed
 	}
 	const ellipsis = "..."
-	cut := maxErrorDetailBytes - len(ellipsis)
+	cut := MaxErrorDetailBytes - len(ellipsis)
 	for cut > 0 && !utf8.RuneStart(collapsed[cut]) {
 		cut--
 	}
@@ -171,7 +172,7 @@ func sanitizeErrorDetail(raw string) string {
 }
 
 func formatNonZeroExitError(binary string, err error, detail string) error {
-	cleaned := sanitizeErrorDetail(detail)
+	cleaned := SanitizeErrorDetail(detail)
 	if cleaned == "" {
 		return err
 	}
