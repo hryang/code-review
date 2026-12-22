@@ -114,7 +114,7 @@
 
 #### 支撑 5+ 轮健康迭代的三道护栏
 
-1. **增量复核锁定（Delta Scope Lock，防“挤牙膏”）**：第 2..N 轮由有状态的 **Lead Reviewer** 复核存量未关闭 **Finding**；**仅允许针对 `Round Delta Diff` 新引入或新暴露的问题新增 `Blocking` Finding**，严禁在第一轮已存在且后续未触碰的旧代码行上追加新要求。
+1. **增量复核锁定（Delta Scope Lock，防“挤牙膏”）**：第 2..N 轮由有状态的 **Lead Reviewer** 复核存量未关闭 **Finding**；**仅允许针对 `Round Delta Diff` 新引入或新暴露的改动行（或 `is_downstream_breakage: true` 的直接下游调用点）新增 `blocking` 或符合高价值准入标准的 `advisory` Finding**，严禁在第一轮已存在且后续未触碰的旧代码行上马后炮追加任何新 **Finding**。
 2. **重度改写终审校验**：若多轮累计增量修改行数相对首轮 `Net Diff` 超过显著比例（如 `> 40%`），在所有存量 `Blocking` 项清零准备返回 `APPROVED` 前，自动对最终 `Net Diff` 补跑一次轻量终审校验，防止后期大改漏网。
 3. **单点停滞熔断（Per-Finding Stall Breaker）**：只要每轮未关闭 `Blocking` 项在减少或修复有实质推进，会话可持续运行 5～10 轮以上；一旦**同一条 `Finding`** 满足以下任一条件，立即触发 **Escalation** 移交人类：
    - 连续 **2 次** **Rebuttal** 被 **Lead Reviewer** 驳回；

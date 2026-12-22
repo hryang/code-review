@@ -120,7 +120,7 @@ const (
 	GuardrailMissingVerificationEvidence GuardrailType = "missing_verification_evidence"
 	// GuardrailEmptyRebuttalRejected marks a Rebuttal rejected for empty evidence_refs.
 	GuardrailEmptyRebuttalRejected GuardrailType = "empty_rebuttal_rejected"
-	// GuardrailDeltaScopeLockFiltered marks an out-of-scope blocking Finding filtered by Delta Scope Lock.
+	// GuardrailDeltaScopeLockFiltered marks an out-of-scope Finding filtered by Delta Scope Lock.
 	GuardrailDeltaScopeLockFiltered GuardrailType = "delta_scope_lock_filtered"
 	// GuardrailHeavyRewriteFinalSweep marks a final full-diff pass triggered by heavy rewrite ratio.
 	GuardrailHeavyRewriteFinalSweep GuardrailType = "heavy_rewrite_final_sweep"

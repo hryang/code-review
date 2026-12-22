@@ -556,7 +556,7 @@ func applyDeltaNewFindings(
 		if !severity.Valid() {
 			severity = protocol.SeverityAdvisory
 		}
-		if enforceScopeLock && severity == protocol.SeverityBlocking && !df.IsDownstreamBreakage {
+		if enforceScopeLock && !df.IsDownstreamBreakage {
 			ranges := deltaDiff.RangesForFile(df.File)
 			if !rangesOverlap(df.StartLine, df.EndLine, ranges) {
 				rec.RecordGuardrail(state.SessionID, state.Round, telemetry.GuardrailPayload{

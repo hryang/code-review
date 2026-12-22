@@ -25,7 +25,7 @@
 5. 作为 `cr` 维护者，我希望每一轮 `cr start` 与 `cr reply` 在完成快照构建与上下文/测试拓扑预编译后立即向 `events.jsonl` 追加 `round_lifecycle` 事件（含 `snapshot_ms`、`context_compile_ms`、变更文件数、变更增删行数及跳过的大/二进制文件数），以便快速定位非模型侧的本地性能瓶颈。
 6. 作为 `cr` 维护者，我希望每次外部 `Runner` 调用结束（含成功、跳过、超时、异常、`env_unavailable` 或结构化输出重试）都立即向 `events.jsonl` 追加 `runner_invocation` 事件（含角色标识、来源层级、沙箱模式、目标 `Runner` 与模型名、`duration_ms`、`prompt_bytes`、`output_bytes` 及状态码），以便精确统计各路 **Review Lens** 的延迟与稳定性。
 7. 作为人类开发者，我希望当底层 `agy` 或 `codex` 的结构化 JSON 响应原生携带 Token 消耗字段时，`runner_invocation` 事件自动提取并记录 `input_tokens`、`output_tokens` 与 `cached_tokens`（缺失时留空且绝不额外发请求查询），以便在无额外成本前提下跟踪模型开销。
-8. 作为 `cr` 维护者，我希望每当引擎护栏生效拦截动作（如缺少验证证据拦截 `fix`、空依据拦截 **Rebuttal**、增量复核锁拦截越界新增阻塞项、重度改写超过 `40%` 触发终审补验、单点停滞触发 **Escalation** 或 `spec_source_not_found` 跳过）时，实时写入 `guardrail_triggered` 事件，以便评估各道护栏的实际触发频率。
+8. 作为 `cr` 维护者，我希望每当引擎护栏生效拦截动作（如缺少验证证据拦截 `fix`、空依据拦截 **Rebuttal**、增量复核锁拦截越界新增 **Finding**（含 `blocking` 与 `advisory`）、重度改写超过 `40%` 触发终审补验、单点停滞触发 **Escalation** 或 `spec_source_not_found` 跳过）时，实时写入 `guardrail_triggered` 事件，以便评估各道护栏的实际触发频率。
 9. 作为人类开发者，我希望即便某场 **Review Session** 在运行中途因超时、外部全败（退出码 `1`）或收到中断信号而中止，`events.jsonl` 依然完整保留已发生的事件并追加一条 `session_aborted` 状态记录，以便排障时还原崩溃现场。
 10. 作为人类开发者，我希望每场 **Review Session** 抵达闭环终态（`APPROVED`、`ABORTED` 或经 `cr resolve` 完成全部裁决）时，系统自动向 `outcomes.jsonl` 追加一条去重的终态归因记录（总轮数、总耗时、已知 Token 合计、各 **Finding** 终态归因、**Precedent** 压制命中次数及草拟候选判例数），以便零人工打标积累客观质量数据。
 11. 作为人类开发者，我希望 `events.jsonl` 与 `outcomes.jsonl` 各自受体积上限保护（默认 `20 MiB`，可配置），超限时自动轮转为同名 `.1` 单份历史备份且不删除旧备份前的正常读取能力，以便长期使用的仓库磁盘占用始终有界。

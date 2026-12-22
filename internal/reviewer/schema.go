@@ -165,6 +165,7 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, drop the finding from new_findings and record it in suppressed_by_precedent.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
 	b.WriteString("8. Hard turn budget: rely primarily on <lens_reports> and <net_diff>; use at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output the JSON object immediately.\n")
+	writeAdvisoryQualityBar(&b)
 
 	if allDocs := in.CanonicalDocs.All(); len(allDocs) > 0 {
 		b.WriteString("\n<canonical_docs>\n")
@@ -235,8 +236,9 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	b.WriteString("2. Verify every eligible fix or evidence-backed Rebuttal in author_responses and emit finding_updates[].\n")
 	b.WriteString("3. Only accept a fix when the patch and verification evidence actually resolve the root cause; otherwise mark 'partial' or 'open'.\n")
 	b.WriteString("4. For accepted Rebuttals representing a durable repo convention or exception, populate nominate_precedent.\n")
-	b.WriteString("5. Report only regressions or new bugs introduced in delta_diff (set is_downstream_breakage: true only for broken callers outside delta lines); during final_check=true inspect all of net_diff.\n")
+	b.WriteString("5. When final_check=false, emit delta_new_findings ('blocking' regressions or 'advisory' items passing [ADVISORY QUALITY BAR]) ONLY for lines modified in delta_diff (or broken callers outside delta lines with is_downstream_breakage: true); NEVER emit belated findings on untouched Round 1 lines. When final_check=true, inspect all of net_diff.\n")
 	b.WriteString("6. Respond with ONLY a valid JSON object matching the required Round 2 schema.\n")
+	writeAdvisoryQualityBar(&b)
 
 	if docs != nil {
 		if allDocs := docs.All(); len(allDocs) > 0 {
@@ -287,6 +289,20 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()
+}
+
+func writeAdvisoryQualityBar(b *strings.Builder) {
+	b.WriteString("\n[ADVISORY QUALITY BAR — NO NUMERIC CAP, STRICT HIGH-SIGNAL ONLY]\n")
+	b.WriteString("- Do NOT enforce any numeric cap on 'advisory' findings; emit every qualifying high-value advisory and drop all low-signal noise.\n")
+	b.WriteString("- An 'advisory' finding is admitted ONLY if it demonstrates at least one concrete engineering payoff:\n")
+	b.WriteString("  (a) Latent edge-case or cross-platform behavioral risk (e.g., NaN/overflow/empty-input hazard or architecture-dependent behavior not yet covered by a hard spec/rule);\n")
+	b.WriteString("  (b) Substantive duplication or provably unreachable dead code removable via existing repo helpers or standard library primitives;\n")
+	b.WriteString("  (c) Clear module cohesion or test-seam mismatch against established patterns in the same package, directly realignable with a small change.\n")
+	b.WriteString("- MANDATORY DROP LIST (silently discard; NEVER emit as findings):\n")
+	b.WriteString("  (1) Hypothetical future-proofing commentary (e.g., 'fine for now, consider moving if this spreads later');\n")
+	b.WriteString("  (2) Trivial compatibility forwarding wrappers, existing internal parameter-grouping nits, or subjective naming/style preferences;\n")
+	b.WriteString("  (3) Oscillating trade-off nits that fault a reasonable reuse/decoupling choice for its inherent flip side;\n")
+	b.WriteString("  (4) Vague 'consider...' suggestions lacking a concrete failure trigger or measurable simplification.\n")
 }
 
 func truncateDiffForPrompt(diff string, maxBytes int) string {

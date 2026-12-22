@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -554,7 +555,14 @@ func TestReplyDeltaScopeLockFiltering(t *testing.T) {
 							File:      "code.go",
 							StartLine: 18,
 							EndLine:   19,
-							Title:     "Untouched line nitpick (must be filtered)",
+							Title:     "Untouched line blocking nitpick (must be filtered)",
+						},
+						{
+							Severity:  protocol.SeverityAdvisory,
+							File:      "code.go",
+							StartLine: 15,
+							EndLine:   16,
+							Title:     "Untouched line advisory nitpick (must be filtered)",
 						},
 						{
 							Severity:  protocol.SeverityBlocking,
@@ -562,6 +570,13 @@ func TestReplyDeltaScopeLockFiltering(t *testing.T) {
 							StartLine: 2,
 							EndLine:   2,
 							Title:     "Regression on delta line (must be kept)",
+						},
+						{
+							Severity:  protocol.SeverityAdvisory,
+							File:      "code.go",
+							StartLine: 2,
+							EndLine:   2,
+							Title:     "High-value advisory on delta line (must be kept)",
 						},
 						{
 							Severity:             protocol.SeverityBlocking,
@@ -587,15 +602,40 @@ func TestReplyDeltaScopeLockFiltering(t *testing.T) {
 	if code != protocol.ExitChangesRequested {
 		t.Fatalf("expected exit 10, got %d (stderr=%s)", code, stderr)
 	}
-	if len(env.Findings) != 3 {
-		t.Fatalf("expected 3 findings (original + 2 kept delta findings), got %+v", env.Findings)
+	if len(env.Findings) != 4 {
+		t.Fatalf("expected 4 findings (original + 3 kept delta findings), got %+v", env.Findings)
+	}
+	gotTitles := make([]string, len(env.Findings))
+	for i := range env.Findings {
+		gotTitles[i] = env.Findings[i].Title
+	}
+	for _, want := range []string{
+		"Initial bug",
+		"Regression on delta line (must be kept)",
+		"High-value advisory on delta line (must be kept)",
+		"Downstream caller breakage (must be kept)",
+	} {
+		if !slices.Contains(gotTitles, want) {
+			t.Errorf("expected surviving finding %q, got %v", want, gotTitles)
+		}
+	}
+	for _, forbidden := range []string{
+		"Untouched line blocking nitpick (must be filtered)",
+		"Untouched line advisory nitpick (must be filtered)",
+	} {
+		if slices.Contains(gotTitles, forbidden) {
+			t.Errorf("expected out-of-scope finding %q to be filtered, got %v", forbidden, gotTitles)
+		}
 	}
 	if env.Counts.BlockingOpen != 2 {
 		t.Fatalf("expected 2 open blocking findings, got %+v", env.Counts)
 	}
+	if env.Counts.AdvisoryTotal != 1 {
+		t.Fatalf("expected 1 kept delta advisory finding, got %+v", env.Counts)
+	}
 	events := readTelemetryEvents(t, f)
-	if countGuardrails(events, telemetry.GuardrailDeltaScopeLockFiltered) != 1 {
-		t.Fatalf("expected 1 delta_scope_lock_filtered guardrail event, got %d", countGuardrails(events, telemetry.GuardrailDeltaScopeLockFiltered))
+	if countGuardrails(events, telemetry.GuardrailDeltaScopeLockFiltered) != 2 {
+		t.Fatalf("expected 2 delta_scope_lock_filtered guardrail events, got %d", countGuardrails(events, telemetry.GuardrailDeltaScopeLockFiltered))
 	}
 }
 

@@ -62,7 +62,7 @@
   - **前置响应完整性校验**：`cr reply` 接收的输入必须覆盖当前会话中每一条处于 `open` 或 `partial` 状态的 `blocking` **Finding**，缺失或引用不存在编号时直接返回退出码 `1` 并指明缺失项，不消耗评审推理调用。
   - **前置验证证据门禁**：对带有 `requires_verification: true` 的 `blocking` 项，若响应动作为 `fix`，载荷必须提供非空的验证执行命令与结果摘要（或非空的无法自动化验证原因说明）；若缺失，引擎直接将该项维持在 `partial` 并附上“缺少验证证据”原因，该次提交亦计入该项连续无实质进展次数。
   - **前置抗辩依据门禁**：若响应动作为 `rebut`，载荷中的客观依据引用列表（`evidence_refs`）不得为空；若为空，引擎无需委托 **Lead Reviewer** 即可直接判定抗辩驳回并递增该项的 `rebuttal_reject_count`。
-  - **后置增量复核锁定（Delta Scope Lock）**：在第 2..N 轮中，对评审角色返回的任何新增 `blocking` **Finding**，状态机核对其目标文件路径与行号是否与本轮 `Round Delta Diff` 的变更行区间重叠（或显式标注为受本轮签名变更直接破坏的下游调用点）；凡指向首轮已存在且本轮未触碰区域的新增阻塞项一律由引擎自动拦截（降级为内部过滤记录或 `advisory`），不进入阻塞账本。
+  - **后置增量复核锁定（Delta Scope Lock）**：在第 2..N 轮中，对评审角色返回的任何新增 **Finding**（含 `blocking` 与 `advisory`），状态机核对其目标文件路径与行号是否与本轮 `Round Delta Diff` 的变更行区间重叠（或显式标注为受本轮签名变更直接破坏的下游调用点 `is_downstream_breakage: true`）；凡指向首轮已存在且本轮未触碰区域的新增项一律由引擎自动拦截（记入 `delta_scope_lock_filtered`），不进入账本；而本轮改动行上新引入的真实回归与符合高价值标准的 `advisory` 建议（以及 `> 40%` 重度改写终审扫视全量 `Net Diff` 时的发现）均正常保留。
   - **后置重度改写终审门禁**：引擎累计第 2..N 轮各轮 `Round Delta Diff` 的增删总行数；当累计改写量超过第 1 轮 `Net Diff` 总行数的 `40%` 且尚未执行过终审补验时，在存量 `blocking` 项首次全部清零的当轮，自动以最新 `Net Diff` 请求一次终审复核，确认无新增硬违例后方转为 `APPROVED`。
   - **后置单点停滞熔断器（Per-Finding Stall Breaker）**：每轮复核后逐项检查未关闭的 `blocking` **Finding**：若任一项 `rebuttal_reject_count >= 2`、或连续提交 `fix` 但未取得状态推进（或从已解决倒退重开）累计 `stalled_fix_count >= 3`、或收到显式 `escalate` 动作、或当前总轮数达到 `max_rounds`（默认 `12`），会话立即转入 `ESCALATED`（退出码 `20`）。
 - **与评审执行层的解耦接口边界**：

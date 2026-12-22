@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/hryang/code-review/internal/lens"
+	"github.com/hryang/code-review/internal/protocol"
 )
 
 func TestBuildLensPromptExecutionOverride(t *testing.T) {
@@ -134,5 +135,30 @@ func TestBuildLeadRound1PromptTruncatesLargeDiff(t *testing.T) {
 	}
 	if len(largePrompt) >= len(largeDiff) {
 		t.Fatalf("expected truncated prompt (%d) smaller than raw diff (%d)", len(largePrompt), len(largeDiff))
+	}
+}
+
+func TestBuildLeadPromptsIncludeHighValueAdvisoryQualityBar(t *testing.T) {
+	round1 := BuildLeadRound1Prompt(&LeadRound1PromptInput{
+		BaseRef: "main",
+		NetDiff: "diff --git a/a.go b/a.go\n+ok\n",
+	})
+	round2 := BuildLeadRound2Prompt(&protocol.ReplyRoundRequest{
+		SessionID: "sess_1",
+		Round:     2,
+		BaseRef:   "main",
+		DeltaDiff: "diff --git a/a.go b/a.go\n+ok2\n",
+	}, nil, nil)
+
+	wantMarkers := []string{
+		"[ADVISORY QUALITY BAR",
+		"MANDATORY DROP LIST",
+	}
+	for name, prompt := range map[string]string{"round1": round1, "round2": round2} {
+		for _, marker := range wantMarkers {
+			if !strings.Contains(prompt, marker) {
+				t.Errorf("%s prompt missing section %q", name, marker)
+			}
+		}
 	}
 }
