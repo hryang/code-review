@@ -18,7 +18,7 @@ func TestLensListJSONAndText(t *testing.T) {
 	t.Run("vendored defaults", func(t *testing.T) {
 		repoRoot := t.TempDir()
 		homeDir := t.TempDir()
-		deps := Dependencies{WorkDir: repoRoot, HomeDir: homeDir}
+		deps := Dependencies{WorkDir: repoRoot, HomeDir: homeDir, CRHome: t.TempDir()}
 
 		var stdout, stderr bytes.Buffer
 		code := Execute(ctx, []string{"lens", "list", "--json"}, nil, &stdout, &stderr, deps)
@@ -121,15 +121,16 @@ func TestLensListJSONAndText(t *testing.T) {
 	t.Run("missing external source returns exit 1", func(t *testing.T) {
 		repoRoot := t.TempDir()
 		homeDir := t.TempDir()
-		cfgPath := filepath.Join(repoRoot, ".review", "config.yaml")
-		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o750); err != nil {
+		crHome := t.TempDir()
+		cfgPath := filepath.Join(crHome, "config.yaml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}
 		if err := os.WriteFile(cfgPath, []byte("lenses:\n  correctness:\n    source: external\n"), 0o600); err != nil {
 			t.Fatalf("write config: %v", err)
 		}
 
-		deps := Dependencies{WorkDir: repoRoot, HomeDir: homeDir}
+		deps := Dependencies{WorkDir: repoRoot, HomeDir: homeDir, CRHome: crHome}
 		var stdout, stderr bytes.Buffer
 		code := Execute(ctx, []string{"lens", "list", "--json"}, nil, &stdout, &stderr, deps)
 		if code != protocol.ExitRuntimeError {

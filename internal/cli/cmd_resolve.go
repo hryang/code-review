@@ -7,11 +7,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/session"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 type resolveJSONEnvelope struct {
@@ -132,7 +134,7 @@ func executeNonInteractiveResolve(
 	stderr io.Writer,
 	deps *Dependencies,
 ) (session.ResolveResult, error) {
-	state, err := loadSessionForResolve(repoRoot, opts.sessionID)
+	state, err := loadSessionForResolve(ctx, repoRoot, opts.sessionID, deps)
 	if err != nil {
 		return session.ResolveResult{}, err
 	}
@@ -148,9 +150,16 @@ func executeNonInteractiveResolve(
 		}
 	}
 
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		return session.ResolveResult{}, err
+	}
+
 	return session.Resolve(ctx, &session.ResolveOptions{
 		RepoRoot:       repoRoot,
 		HomeDir:        deps.HomeDir,
+		CRHome:         crHome,
+		ConfigPath:     deps.ConfigPath,
 		SessionID:      state.SessionID,
 		FindingID:      findingID,
 		Action:         opts.action,
@@ -175,7 +184,7 @@ func executeInteractiveResolve(
 		return session.ResolveResult{}, errors.New("--action is required when stdin is not available")
 	}
 
-	state, err := loadSessionForResolve(repoRoot, opts.sessionID)
+	state, err := loadSessionForResolve(ctx, repoRoot, opts.sessionID, deps)
 	if err != nil {
 		return session.ResolveResult{}, err
 	}
@@ -245,9 +254,16 @@ func promptAndResolveFinding(
 		}
 	}
 
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		return session.ResolveResult{}, err
+	}
+
 	return session.Resolve(ctx, &session.ResolveOptions{
 		RepoRoot:       repoRoot,
 		HomeDir:        deps.HomeDir,
+		CRHome:         crHome,
+		ConfigPath:     deps.ConfigPath,
 		SessionID:      sessionID,
 		FindingID:      f.ID,
 		Action:         action,
@@ -318,11 +334,27 @@ func readPromptLine(r *bufio.Reader) (string, error) {
 	return strings.TrimSpace(line), nil
 }
 
-func loadSessionForResolve(repoRoot, sessionID string) (*session.State, error) {
-	if sessionID == "" {
-		return session.LoadLatest(repoRoot)
+func loadSessionForResolve(ctx context.Context, repoRoot, sessionID string, deps *Dependencies) (*session.State, error) {
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		return nil, err
 	}
-	return session.Load(repoRoot, sessionID)
+	layout, err := statefs.ResolveLayout(ctx, crHome, repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	rr, err := statefs.OpenRepoRootReadOnly(layout)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, session.ErrSessionNotFound
+		}
+		return nil, err
+	}
+	defer func() { _ = rr.Close() }()
+	if sessionID == "" {
+		return session.LoadLatest(rr)
+	}
+	return session.Load(rr, sessionID)
 }
 
 func selectSingleEscalatedID(state *session.State) (string, error) {

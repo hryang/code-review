@@ -1,4 +1,4 @@
-// Package config loads layered cr configuration and maintains local .review/.gitignore rules.
+// Package config loads layered cr configuration from --config, CR_CONFIG, or CR_HOME.
 package config
 
 import (
@@ -40,19 +40,7 @@ const (
 	DefaultTelemetryMaxFileBytes = 20971520
 )
 
-const (
-	reviewDirName    = ".review"
-	configFileName   = "config.yaml"
-	gitignoreName    = ".gitignore"
-	userConfigSubdir = ".config/cr"
-)
-
-var defaultGitignoreEntries = []string{
-	"sessions/",
-	"candidates/",
-	"stats/",
-	"*.lock",
-}
+const configFileName = "config.yaml"
 
 // Duration wraps time.Duration with strict YAML duration string parsing (e.g. "90s", "2m").
 type Duration time.Duration
@@ -278,21 +266,35 @@ func Default() Config {
 	}
 }
 
-// Load merges built-in defaults, ~/.config/cr/config.yaml, and <repoRoot>/.review/config.yaml.
-// Missing config files are ignored; malformed YAML returns an error.
-func Load(repoRoot, homeDir string) (Config, error) {
+// LoadOptions controls configuration file selection on top of built-in defaults.
+type LoadOptions struct {
+	CRHome     string
+	ConfigPath string
+}
+
+// Load merges built-in defaults with the first selected configuration source:
+// ConfigPath (--config) -> CR_CONFIG env var -> <CRHome>/config.yaml.
+// An explicitly specified ConfigPath or CR_CONFIG that does not exist returns an error;
+// a missing <CRHome>/config.yaml is ignored.
+func Load(opts LoadOptions) (Config, error) {
 	cfg := Default()
 
-	var paths []string
-	if homeDir != "" {
-		paths = append(paths, filepath.Join(homeDir, userConfigSubdir, configFileName))
-	}
-	if repoRoot != "" {
-		paths = append(paths, filepath.Join(repoRoot, reviewDirName, configFileName))
+	if explicit := strings.TrimSpace(opts.ConfigPath); explicit != "" {
+		if err := applyFile(&cfg, explicit, true); err != nil {
+			return Config{}, err
+		}
+		return cfg, nil
 	}
 
-	for _, p := range paths {
-		if err := applyFile(&cfg, p); err != nil {
+	if envPath := strings.TrimSpace(os.Getenv("CR_CONFIG")); envPath != "" {
+		if err := applyFile(&cfg, envPath, true); err != nil {
+			return Config{}, err
+		}
+		return cfg, nil
+	}
+
+	if crHome := strings.TrimSpace(opts.CRHome); crHome != "" {
+		if err := applyFile(&cfg, filepath.Join(filepath.Clean(crHome), configFileName), false); err != nil {
 			return Config{}, err
 		}
 	}
@@ -300,11 +302,11 @@ func Load(repoRoot, homeDir string) (Config, error) {
 	return cfg, nil
 }
 
-func applyFile(cfg *Config, filePath string) error {
+func applyFile(cfg *Config, filePath string, required bool) error {
 	cleanPath := filepath.Clean(filePath)
-	data, err := os.ReadFile(cleanPath)
+	data, err := os.ReadFile(cleanPath) //nolint:gosec // G703: config path comes from explicit --config, CR_CONFIG, or CR_HOME
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && !required {
 			return nil
 		}
 		return fmt.Errorf("read config %s: %w", cleanPath, err)
@@ -460,83 +462,4 @@ func mergeTelemetry(dst *TelemetryConfig, src *telemetryConfigPatch) {
 	if src.MaxFileBytes != nil {
 		dst.MaxFileBytes = *src.MaxFileBytes
 	}
-}
-
-// EnsureLocalGitignore idempotently ensures <repoRoot>/.review/.gitignore contains
-// entries ignoring local runtime state (sessions/, candidates/, stats/, *.lock).
-func EnsureLocalGitignore(repoRoot string) error {
-	reviewDir := filepath.Clean(filepath.Join(repoRoot, reviewDirName))
-	if err := os.MkdirAll(reviewDir, 0o750); err != nil {
-		return fmt.Errorf("create %s: %w", reviewDir, err)
-	}
-
-	gitignorePath := filepath.Join(reviewDir, gitignoreName)
-	existingBytes, err := os.ReadFile(gitignorePath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read %s: %w", gitignorePath, err)
-	}
-
-	existingContent := string(existingBytes)
-	present := make(map[string]bool)
-	for line := range strings.SplitSeq(existingContent, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" {
-			present[trimmed] = true
-		}
-	}
-
-	var missing []string
-	for _, entry := range defaultGitignoreEntries {
-		if !present[entry] {
-			missing = append(missing, entry)
-		}
-	}
-
-	if len(missing) == 0 && err == nil {
-		return nil
-	}
-
-	var b strings.Builder
-	b.WriteString(existingContent)
-	if existingContent != "" && !strings.HasSuffix(existingContent, "\n") {
-		b.WriteByte('\n')
-	}
-	for _, entry := range missing {
-		b.WriteString(entry)
-		b.WriteByte('\n')
-	}
-
-	return writeFileAtomic(gitignorePath, []byte(b.String()))
-}
-
-func writeFileAtomic(destPath string, data []byte) error {
-	dir := filepath.Dir(destPath)
-	tmp, err := os.CreateTemp(dir, ".gitignore.tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file %s: %w", tmpName, err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, destPath); err != nil {
-		return fmt.Errorf("rename %s to %s: %w", tmpName, destPath, err)
-	}
-	cleanup = false
-	return nil
 }

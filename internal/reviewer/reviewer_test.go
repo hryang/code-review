@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/runner"
 	"github.com/hryang/code-review/internal/telemetry"
@@ -121,26 +122,22 @@ func TestOrchestratorTailoredContextReadOnlyDirsAndNoLensJSONSchema(t *testing.T
 	f.WriteFile(".golangci.yml", []byte("version: '2'\n"))
 	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nUse stdlib.\n"))
 	f.WriteFile("rfcs/auth-design.md", []byte("# Auth Design\nAdd token check.\n"))
-	f.WriteFile(".review/precedents/allow-auth-log.md", []byte(`---
-id: allow-auth-log
-kind: exemption
-scope:
-  - auth/**
-source: human
-created_at: 2026-12-22
----
-Structured auth audit logging is explicitly permitted here.
-`))
-	f.WriteFile(".review/precedents/strict-ctx.md", []byte(`---
-id: strict-ctx
-kind: rule
-scope:
-  - auth/**
-source: human
-created_at: 2026-12-22
----
-Always propagate context.Context.
-`))
+	f.WritePrecedent(memory.Precedent{
+		ID:        "allow-auth-log",
+		Kind:      protocol.PrecedentKindExemption,
+		Scope:     []string{"auth/**"},
+		Source:    "human",
+		CreatedAt: "2026-12-22",
+		Body:      "Structured auth audit logging is explicitly permitted here.",
+	})
+	f.WritePrecedent(memory.Precedent{
+		ID:        "strict-ctx",
+		Kind:      protocol.PrecedentKindRule,
+		Scope:     []string{"auth/**"},
+		Source:    "human",
+		CreatedAt: "2026-12-22",
+		Body:      "Always propagate context.Context.",
+	})
 	f.WriteFile("auth/handler.go", []byte("package auth\nfunc Check() bool { return true }\n"))
 	f.WriteFile("go.mod", []byte("module example.com/demo\n\ngo 1.27\n"))
 	f.CommitAll("add auth handler and deps")
@@ -162,7 +159,8 @@ diff --git a/go.mod b/go.mod
 +
 +require github.com/pkg/errors v0.9.1
 `
-	sessionDir := filepath.Join(f.RepoDir, ".review", "sessions", "sess_test_01")
+	layout := f.Layout()
+	sessionDir := filepath.Join(layout.WorktreeStateDir, "sessions", "sess_test_01")
 	if err := os.MkdirAll(sessionDir, 0o750); err != nil {
 		t.Fatalf("mkdir session dir: %v", err)
 	}
@@ -206,6 +204,7 @@ diff --git a/go.mod b/go.mod
 
 	orch := NewOrchestrator(&OrchestratorOptions{
 		HomeDir: f.HomeDir,
+		CRHome:  f.CRHome,
 		RunnerFactory: func(string) (protocol.Runner, error) {
 			return sr, nil
 		},
@@ -316,6 +315,7 @@ func TestOrchestratorSkipsAbsentSpecAndSecurityOnDocChange(t *testing.T) {
 
 	orch := NewOrchestrator(&OrchestratorOptions{
 		HomeDir: f.HomeDir,
+		CRHome:  f.CRHome,
 		RunnerFactory: func(string) (protocol.Runner, error) {
 			return sr, nil
 		},
@@ -364,7 +364,7 @@ func TestOrchestratorSkipsAbsentSpecAndSecurityOnDocChange(t *testing.T) {
 	}
 
 	// Ensure telemetry recorded spec_source_not_found guardrail.
-	evData, err := os.ReadFile(filepath.Join(f.RepoDir, ".review", "stats", telemetry.EventsFileName))
+	evData, err := os.ReadFile(filepath.Join(f.RepoStateDir(), "stats", telemetry.EventsFileName))
 	if err != nil {
 		t.Fatalf("read events.jsonl: %v", err)
 	}
@@ -389,6 +389,7 @@ func TestOrchestratorPartialTimeoutAndAllFailed(t *testing.T) {
 
 		orch := NewOrchestrator(&OrchestratorOptions{
 			HomeDir:       f.HomeDir,
+			CRHome:        f.CRHome,
 			RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
 			CacheRoot:     filepath.Join(t.TempDir(), "cache"),
 		})
@@ -419,6 +420,7 @@ func TestOrchestratorPartialTimeoutAndAllFailed(t *testing.T) {
 
 		orch := NewOrchestrator(&OrchestratorOptions{
 			HomeDir:       f.HomeDir,
+			CRHome:        f.CRHome,
 			RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
 			CacheRoot:     filepath.Join(t.TempDir(), "cache"),
 		})
@@ -468,6 +470,7 @@ func TestOrchestratorLeadSchemaRetryAndRound2ResumeToken(t *testing.T) {
 
 	orch := NewOrchestrator(&OrchestratorOptions{
 		HomeDir:       f.HomeDir,
+		CRHome:        f.CRHome,
 		Config:        &cfg,
 		RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
 		CacheRoot:     filepath.Join(t.TempDir(), "cache"),
@@ -523,7 +526,7 @@ func TestOrchestratorLeadSchemaRetryAndRound2ResumeToken(t *testing.T) {
 	}
 
 	// Verify schema_retry_ok was recorded in events.jsonl.
-	evRaw, err := os.ReadFile(filepath.Join(f.RepoDir, ".review", "stats", telemetry.EventsFileName))
+	evRaw, err := os.ReadFile(filepath.Join(f.RepoStateDir(), "stats", telemetry.EventsFileName))
 	if err != nil {
 		t.Fatalf("read events.jsonl: %v", err)
 	}
@@ -568,6 +571,7 @@ func TestOrchestratorVerificationEnvUnavailable(t *testing.T) {
 
 	orch := NewOrchestrator(&OrchestratorOptions{
 		HomeDir:            f.HomeDir,
+		CRHome:             f.CRHome,
 		RunnerFactory:      func(string) (protocol.Runner, error) { return sr, nil },
 		VerificationRunner: verifyExec,
 		CacheRoot:          filepath.Join(t.TempDir(), "cache"),
@@ -607,6 +611,7 @@ func TestOrchestratorVerificationSkippedWhenNilOrFlagged(t *testing.T) {
 
 	orch := NewOrchestrator(&OrchestratorOptions{
 		HomeDir:       f.HomeDir,
+		CRHome:        f.CRHome,
 		RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
 		CacheRoot:     filepath.Join(t.TempDir(), "cache"),
 	})
@@ -634,6 +639,7 @@ func TestOrchestratorVerificationSkippedWhenNilOrFlagged(t *testing.T) {
 	verifyExec := &fakeVerificationExecutor{outcome: VerificationOutcome{Report: "ok"}}
 	orch2 := NewOrchestrator(&OrchestratorOptions{
 		HomeDir:            f.HomeDir,
+		CRHome:             f.CRHome,
 		RunnerFactory:      func(string) (protocol.Runner, error) { return sr, nil },
 		VerificationRunner: verifyExec,
 		CacheRoot:          filepath.Join(t.TempDir(), "cache"),

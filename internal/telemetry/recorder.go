@@ -6,50 +6,42 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
-// Recorder appends whitelist-only telemetry records to .review/stats/.
+// Recorder appends whitelist-only telemetry records under CR_HOME stats/.
 // All writes are best-effort and never return errors or panic.
 type Recorder struct {
-	mu               sync.Mutex
-	repoRoot         string
-	statsDir         string
-	enabled          bool
-	maxFileBytes     int64
-	stderr           io.Writer
-	now              func() time.Time
-	gitignoreEnsured bool
-	warned           bool
+	mu           sync.Mutex
+	root         *statefs.RepoRoot
+	enabled      bool
+	maxFileBytes int64
+	stderr       io.Writer
+	now          func() time.Time
+	warned       bool
 }
 
-// NewRecorder creates a local JSONL telemetry Recorder.
-// When cfg.Enabled is false, noTelemetry is true, or repoRoot is empty,
+// NewRecorder creates a local JSONL telemetry Recorder backed by statefs.RepoRoot.
+// When cfg.Enabled is false, noTelemetry is true, or root is nil,
 // all Record* calls are immediate no-ops.
-func NewRecorder(repoRoot string, cfg config.TelemetryConfig, noTelemetry bool, stderr io.Writer, now func() time.Time) *Recorder {
+func NewRecorder(root *statefs.RepoRoot, cfg config.TelemetryConfig, noTelemetry bool, stderr io.Writer, now func() time.Time) *Recorder {
 	if now == nil {
 		now = time.Now
-	}
-	cleanRoot := ""
-	statsDir := ""
-	if repoRoot != "" {
-		cleanRoot = filepath.Clean(repoRoot)
-		statsDir = filepath.Join(cleanRoot, reviewDirName, statsDirName)
 	}
 	maxBytes := cfg.MaxFileBytes
 	if maxBytes <= 0 {
 		maxBytes = config.DefaultTelemetryMaxFileBytes
 	}
 	return &Recorder{
-		repoRoot:     cleanRoot,
-		statsDir:     statsDir,
-		enabled:      cfg.Enabled && !noTelemetry && cleanRoot != "",
+		root:         root,
+		enabled:      cfg.Enabled && !noTelemetry && root != nil,
 		maxFileBytes: maxBytes,
 		stderr:       stderr,
 		now:          now,
@@ -147,60 +139,52 @@ func (r *Recorder) writeRecord(fileName string, record any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if !r.gitignoreEnsured {
-		if err := config.EnsureLocalGitignore(r.repoRoot); err != nil {
-			r.warnLocked(err)
-			return
-		}
-		r.gitignoreEnsured = true
-	}
-
-	if err := os.MkdirAll(r.statsDir, 0o750); err != nil {
+	if err := r.root.MkdirAll(statsDirName, 0o700); err != nil {
 		r.warnLocked(err)
 		return
 	}
 
-	destPath := filepath.Join(r.statsDir, fileName)
-	if err := r.rotateIfNeeded(destPath); err != nil {
+	destRel := path.Join(statsDirName, fileName)
+	if err := r.rotateIfNeeded(destRel); err != nil {
 		r.warnLocked(err)
 		return
 	}
 
-	if err := appendLine(destPath, data); err != nil {
+	if err := r.appendLine(destRel, data); err != nil {
 		r.warnLocked(err)
 	}
 }
 
-func (r *Recorder) rotateIfNeeded(destPath string) error {
-	info, err := os.Stat(destPath)
+func (r *Recorder) rotateIfNeeded(destRel string) error {
+	info, err := r.root.Stat(destRel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("stat %s: %w", filepath.Base(destPath), err)
+		return fmt.Errorf("stat %s: %w", path.Base(destRel), err)
 	}
 	if info.Size() < r.maxFileBytes {
 		return nil
 	}
-	backupPath := destPath + BackupSuffix
-	if err := os.Rename(destPath, backupPath); err != nil {
-		return fmt.Errorf("rotate %s: %w", filepath.Base(destPath), err)
+	backupRel := destRel + BackupSuffix
+	if err := r.root.Rename(destRel, backupRel); err != nil {
+		return fmt.Errorf("rotate %s: %w", path.Base(destRel), err)
 	}
 	return nil
 }
 
-func appendLine(destPath string, line []byte) error {
-	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+func (r *Recorder) appendLine(destRel string, line []byte) error {
+	f, err := r.root.OpenAppend(destRel, 0o600)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", filepath.Base(destPath), err)
+		return fmt.Errorf("open %s: %w", path.Base(destRel), err)
 	}
 	_, writeErr := f.Write(line)
 	closeErr := f.Close()
 	if writeErr != nil {
-		return fmt.Errorf("write %s: %w", filepath.Base(destPath), writeErr)
+		return fmt.Errorf("write %s: %w", path.Base(destRel), writeErr)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("close %s: %w", filepath.Base(destPath), closeErr)
+		return fmt.Errorf("close %s: %w", path.Base(destRel), closeErr)
 	}
 	return nil
 }

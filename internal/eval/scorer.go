@@ -16,6 +16,7 @@ import (
 	"github.com/hryang/code-review/internal/cli"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 // RunnerFactory creates a protocol.Runner for a given evaluation Case and variant.
@@ -129,7 +130,7 @@ func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
 		return res
 	}
 	defer func() {
-		_ = os.RemoveAll(workspace.rootDir)
+		_ = statefs.RemoveTempDir(workspace.rootDir)
 	}()
 
 	var injected protocol.Runner
@@ -139,6 +140,7 @@ func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
 	deps := cli.Dependencies{
 		WorkDir: workspace.repoDir,
 		HomeDir: workspace.homeDir,
+		CRHome:  workspace.crHome,
 		Runner:  injected,
 		Now:     time.Now,
 	}
@@ -348,7 +350,7 @@ func runSingleVariant(
 		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
 	}
 	defer func() {
-		_ = os.RemoveAll(ws.rootDir)
+		_ = statefs.RemoveTempDir(ws.rootDir)
 	}()
 
 	var injected protocol.Runner
@@ -358,6 +360,7 @@ func runSingleVariant(
 	deps := cli.Dependencies{
 		WorkDir: ws.repoDir,
 		HomeDir: ws.homeDir,
+		CRHome:  ws.crHome,
 		Runner:  injected,
 		Now:     time.Now,
 	}
@@ -666,28 +669,35 @@ type caseWorkspace struct {
 	rootDir            string
 	repoDir            string
 	homeDir            string
+	crHome             string
 	env                []string
 	hasCommittedBranch bool
 }
 
 func materializeCaseWorkspace(ctx context.Context, c *Case, includePrecedent bool) (*caseWorkspace, error) {
-	rootDir, err := os.MkdirTemp("", "cr-eval-*")
+	rootDir, err := statefs.NewTempDir("cr-eval-*")
 	if err != nil {
 		return nil, fmt.Errorf("create eval temp dir: %w", err)
 	}
+	dirRoot, err := statefs.OpenDirRoot(rootDir)
+	if err != nil {
+		_ = statefs.RemoveTempDir(rootDir)
+		return nil, err
+	}
+	defer func() { _ = dirRoot.Close() }()
+
 	repoDir := filepath.Join(rootDir, "repo")
 	homeDir := filepath.Join(rootDir, "home")
+	crHome := filepath.Join(rootDir, "cr-home")
 	gitConfig := filepath.Join(rootDir, "gitconfig")
-	if err = os.MkdirAll(repoDir, 0o750); err != nil {
-		_ = os.RemoveAll(rootDir)
-		return nil, err
+	for _, sub := range []string{"repo", "home", "cr-home"} {
+		if err = dirRoot.MkdirAll(sub, 0o750); err != nil {
+			_ = statefs.RemoveTempDir(rootDir)
+			return nil, err
+		}
 	}
-	if err = os.MkdirAll(homeDir, 0o750); err != nil {
-		_ = os.RemoveAll(rootDir)
-		return nil, err
-	}
-	if err = os.WriteFile(gitConfig, nil, 0o600); err != nil {
-		_ = os.RemoveAll(rootDir)
+	if err = statefs.WriteDirFile(dirRoot, "gitconfig", nil, 0o600); err != nil {
+		_ = statefs.RemoveTempDir(rootDir)
 		return nil, err
 	}
 
@@ -695,6 +705,7 @@ func materializeCaseWorkspace(ctx context.Context, c *Case, includePrecedent boo
 		rootDir: rootDir,
 		repoDir: repoDir,
 		homeDir: homeDir,
+		crHome:  crHome,
 		env:     isolatedGitEnv(homeDir, gitConfig),
 	}
 
@@ -707,44 +718,44 @@ func materializeCaseWorkspace(ctx context.Context, c *Case, includePrecedent boo
 	}
 	for _, args := range initSteps {
 		if err = runGit(ctx, ws.repoDir, ws.env, args...); err != nil {
-			_ = os.RemoveAll(rootDir)
+			_ = statefs.RemoveTempDir(rootDir)
 			return nil, err
 		}
 	}
 
 	if err = writeFiles(ws.repoDir, c.BaseFiles); err != nil {
-		_ = os.RemoveAll(rootDir)
+		_ = statefs.RemoveTempDir(rootDir)
 		return nil, err
 	}
 	if err = writeFiles(ws.repoDir, c.CanonicalDocs); err != nil {
-		_ = os.RemoveAll(rootDir)
+		_ = statefs.RemoveTempDir(rootDir)
 		return nil, err
 	}
 	if len(c.BaseFiles) == 0 && len(c.CanonicalDocs) == 0 {
 		if err = writeRepoFile(ws.repoDir, "README.md", "# Eval Repo\n"); err != nil {
-			_ = os.RemoveAll(rootDir)
+			_ = statefs.RemoveTempDir(rootDir)
 			return nil, err
 		}
 	}
 	if includePrecedent && c.Precedent != nil {
-		if err = writePrecedentFile(ws.repoDir, c.Precedent); err != nil {
-			_ = os.RemoveAll(rootDir)
+		if err = writePrecedentFile(ctx, ws.crHome, ws.repoDir, c.Precedent); err != nil {
+			_ = statefs.RemoveTempDir(rootDir)
 			return nil, err
 		}
 	}
 
 	if err = runGit(ctx, ws.repoDir, ws.env, "add", "-A"); err != nil {
-		_ = os.RemoveAll(rootDir)
+		_ = statefs.RemoveTempDir(rootDir)
 		return nil, err
 	}
 	if err = runGit(ctx, ws.repoDir, ws.env, "commit", "-m", "eval base"); err != nil {
-		_ = os.RemoveAll(rootDir)
+		_ = statefs.RemoveTempDir(rootDir)
 		return nil, err
 	}
 
 	hasCommitted, err := applyInitialChanges(ctx, ws, c.Changes)
 	if err != nil {
-		_ = os.RemoveAll(rootDir)
+		_ = statefs.RemoveTempDir(rootDir)
 		return nil, err
 	}
 	ws.hasCommittedBranch = hasCommitted
@@ -809,7 +820,7 @@ func applyFileUpdates(ctx context.Context, repoDir string, env []string, updates
 	return nil
 }
 
-func writePrecedentFile(repoDir string, p *PrecedentSpec) error {
+func writePrecedentFile(ctx context.Context, crHome, repoDir string, p *PrecedentSpec) error {
 	memPrec := memory.Precedent{
 		ID:        p.ID,
 		Kind:      p.Kind,
@@ -822,7 +833,16 @@ func writePrecedentFile(repoDir string, p *PrecedentSpec) error {
 	if err != nil {
 		return err
 	}
-	return writeRepoFile(repoDir, filepath.Join(".review", "precedents", p.ID+".md"), string(data))
+	layout, err := statefs.ResolveLayout(ctx, crHome, repoDir)
+	if err != nil {
+		return err
+	}
+	rr, err := statefs.OpenRepoRoot(layout)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rr.Close() }()
+	return rr.WriteFileAtomic(filepath.Join("precedents", p.ID+".md"), data, 0o600)
 }
 
 func writeFiles(repoDir string, files []FileSpec) error {
@@ -835,15 +855,12 @@ func writeFiles(repoDir string, files []FileSpec) error {
 }
 
 func writeRepoFile(repoDir, relPath, content string) error {
-	cleanRel := filepath.Clean(filepath.FromSlash(relPath))
-	if filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
-		return fmt.Errorf("unsafe relative path %q", relPath)
-	}
-	fullPath := filepath.Join(repoDir, cleanRel)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o750); err != nil {
+	root, err := statefs.OpenDirRoot(repoDir)
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(fullPath, []byte(content), 0o600)
+	defer func() { _ = root.Close() }()
+	return statefs.WriteDirFile(root, relPath, []byte(content), 0o600)
 }
 
 func isolatedGitEnv(homeDir, gitConfig string) []string {

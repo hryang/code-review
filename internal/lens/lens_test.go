@@ -115,7 +115,7 @@ func TestVendoredBaselineIntegrity(t *testing.T) {
 
 func TestMaterializeVendoredAssets(t *testing.T) {
 	cfg := config.Default()
-	lenses, err := ResolveAll(t.TempDir(), t.TempDir(), &cfg)
+	lenses, err := ResolveAll(t.TempDir(), t.TempDir(), t.TempDir(), &cfg)
 	if err != nil {
 		t.Fatalf("ResolveAll() error = %v", err)
 	}
@@ -187,6 +187,7 @@ func TestMaterializeVendoredAssets(t *testing.T) {
 func TestThreeTierResolutionAndCompanions(t *testing.T) {
 	repoRoot := t.TempDir()
 	homeDir := t.TempDir()
+	crHome := t.TempDir()
 
 	// Tier 2: external skills in ~/.agents/skills/ including companion dir.
 	writeTestFile(t, filepath.Join(homeDir, ".agents", "skills", "interrogate", "SKILL.md"),
@@ -202,8 +203,8 @@ func TestThreeTierResolutionAndCompanions(t *testing.T) {
 	writeTestFile(t, filepath.Join(repoRoot, ".agents", "skills", "ponytail", "SKILL.md"),
 		"---\nname: ponytail\n---\nCompanion ponytail.\n")
 
-	// Tier 1a: custom .review/lenses/*.md with frontmatter.
-	writeTestFile(t, filepath.Join(repoRoot, ".review", "lenses", "payments.md"), `---
+	// Tier 1a: custom <CR_HOME>/lenses/*.md with frontmatter.
+	writeTestFile(t, filepath.Join(crHome, "lenses", "payments.md"), `---
 name: payments
 paths:
   - "internal/payments/**"
@@ -222,7 +223,7 @@ Verify idempotency keys on every charge mutation.
 		Command: []string{"codex", "review"},
 	}
 
-	lenses, err := ResolveAll(repoRoot, homeDir, &cfg)
+	lenses, err := ResolveAll(repoRoot, homeDir, crHome, &cfg)
 	if err != nil {
 		t.Fatalf("ResolveAll() error = %v", err)
 	}
@@ -275,10 +276,10 @@ Verify idempotency keys on every charge mutation.
 		t.Errorf("simplification CompanionDirs = %v, want %s", simp.CompanionDirs, wantPonytail)
 	}
 
-	// Custom .review/lenses/payments.md
+	// Custom <CR_HOME>/lenses/payments.md
 	pay := byID["payments"]
-	if pay.ResolvedSource != protocol.LensResolvedRepo {
-		t.Errorf("payments source = %q, want repo", pay.ResolvedSource)
+	if pay.ResolvedSource != protocol.LensResolvedExternal {
+		t.Errorf("payments source = %q, want external", pay.ResolvedSource)
 	}
 	if pay.Always {
 		t.Errorf("payments Always = true, want false when paths are set")
@@ -311,7 +312,7 @@ func TestSourceVendoredLockbackAndExternalMissing(t *testing.T) {
 	corrCfg.Source = protocol.LensSourceVendored
 	cfg.Lenses["correctness"] = corrCfg
 
-	lenses, err := ResolveAll(repoRoot, homeDir, &cfg)
+	lenses, err := ResolveAll(repoRoot, homeDir, t.TempDir(), &cfg)
 	if err != nil {
 		t.Fatalf("ResolveAll() error = %v", err)
 	}
@@ -328,7 +329,7 @@ func TestSourceVendoredLockbackAndExternalMissing(t *testing.T) {
 	secCfg.Source = protocol.LensSourceExternal
 	cfg.Lenses["security"] = secCfg
 
-	_, err = ResolveAll(repoRoot, homeDir, &cfg)
+	_, err = ResolveAll(repoRoot, homeDir, t.TempDir(), &cfg)
 	if err == nil {
 		t.Fatalf("expected error when source: external skill is missing")
 	}
@@ -339,7 +340,7 @@ func TestSourceVendoredLockbackAndExternalMissing(t *testing.T) {
 
 func TestShouldActivate(t *testing.T) {
 	cfg := config.Default()
-	lenses, err := ResolveAll(t.TempDir(), t.TempDir(), &cfg)
+	lenses, err := ResolveAll(t.TempDir(), t.TempDir(), t.TempDir(), &cfg)
 	if err != nil {
 		t.Fatalf("ResolveAll() error = %v", err)
 	}

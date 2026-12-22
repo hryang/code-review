@@ -9,7 +9,7 @@ import (
 	"github.com/hryang/code-review/internal/protocol"
 )
 
-// Frontmatter captures YAML metadata supported in .review/lenses/*.md files.
+// Frontmatter captures YAML metadata supported in <CR_HOME>/lenses/*.md files.
 type Frontmatter struct {
 	Name        string               `yaml:"name"`
 	Paths       []string             `yaml:"paths"`

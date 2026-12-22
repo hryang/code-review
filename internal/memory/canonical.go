@@ -1,5 +1,5 @@
 // Package memory discovers canonical repository documentation and manages
-// scoped Precedents and human-gated candidate drafts under .review/.
+// scoped Precedents and human-gated candidate drafts under CR_HOME statefs.
 package memory
 
 import (

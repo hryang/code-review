@@ -54,6 +54,7 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 		code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
 			WorkDir: f.RepoDir,
 			HomeDir: f.HomeDir,
+			CRHome:  f.CRHome,
 			Runner:  sr,
 		})
 		if code != protocol.ExitApproved {
@@ -94,6 +95,7 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 		code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
 			WorkDir: f.RepoDir,
 			HomeDir: f.HomeDir,
+			CRHome:  f.CRHome,
 			Runner:  sr,
 		})
 		if code != protocol.ExitApproved {
@@ -136,6 +138,7 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 		code := Execute(t.Context(), []string{"start", "--no-exec-verify", "--json"}, nil, &stdout, &stderr, Dependencies{
 			WorkDir: f.RepoDir,
 			HomeDir: f.HomeDir,
+			CRHome:  f.CRHome,
 			Runner:  sr,
 		})
 		if code != protocol.ExitApproved {

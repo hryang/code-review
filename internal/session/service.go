@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/snapshot"
+	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
 )
 
@@ -27,6 +29,8 @@ const (
 type StartOptions struct {
 	RepoRoot     string
 	HomeDir      string
+	CRHome       string
+	ConfigPath   string
 	BaseRef      string
 	SpecPath     string
 	NoExecVerify bool
@@ -36,9 +40,64 @@ type StartOptions struct {
 	Now          func() time.Time
 }
 
+type lockedSessionEnv struct {
+	stateRoot *statefs.RepoRoot
+	lock      *Lock
+	cfg       config.Config
+	rec       *telemetry.Recorder
+}
+
+func openLockedSessionEnv(
+	ctx context.Context,
+	repoRoot, crHomeArg, homeDir, configPath string,
+	noTelemetry bool,
+	stderr io.Writer,
+	nowFn func() time.Time,
+) (lockedSessionEnv, error) {
+	crHome, err := statefs.ResolveCRHome(crHomeArg, homeDir)
+	if err != nil {
+		return lockedSessionEnv{}, err
+	}
+	layout, err := statefs.ResolveLayout(ctx, crHome, repoRoot)
+	if err != nil {
+		return lockedSessionEnv{}, err
+	}
+	stateRoot, err := statefs.OpenRepoRoot(layout)
+	if err != nil {
+		return lockedSessionEnv{}, err
+	}
+	lock, err := AcquireLock(stateRoot)
+	if err != nil {
+		_ = stateRoot.Close()
+		return lockedSessionEnv{}, err
+	}
+	cfg, err := config.Load(config.LoadOptions{CRHome: crHome, ConfigPath: configPath})
+	if err != nil {
+		_ = lock.Release()
+		_ = stateRoot.Close()
+		return lockedSessionEnv{}, err
+	}
+	rec := telemetry.NewRecorder(stateRoot, cfg.Telemetry, noTelemetry, stderr, nowFn)
+	return lockedSessionEnv{
+		stateRoot: stateRoot,
+		lock:      lock,
+		cfg:       cfg,
+		rec:       rec,
+	}, nil
+}
+
+func (e *lockedSessionEnv) close() {
+	if e.lock != nil {
+		_ = e.lock.Release()
+	}
+	if e.stateRoot != nil {
+		_ = e.stateRoot.Close()
+	}
+}
+
 // Start acquires workspace.lock, captures a zero-intrusion Round 1 snapshot,
 // short-circuits empty diffs, runs Round 1 orchestration, assigns stable Finding IDs,
-// and atomically persists session.json.
+// and atomically persists session.json under CR_HOME.
 func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelope, err error) {
 	if opts == nil || opts.RepoRoot == "" {
 		return protocol.SessionEnvelope{}, errors.New("repo root is required")
@@ -49,19 +108,12 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 		nowFn = time.Now
 	}
 
-	lock, err := AcquireLock(root)
+	senv, err := openLockedSessionEnv(ctx, root, opts.CRHome, opts.HomeDir, opts.ConfigPath, opts.NoTelemetry, opts.Stderr, nowFn)
 	if err != nil {
 		return protocol.SessionEnvelope{}, err
 	}
-	defer func() {
-		_ = lock.Release()
-	}()
-
-	cfg, err := config.Load(root, opts.HomeDir)
-	if err != nil {
-		return protocol.SessionEnvelope{}, err
-	}
-	rec := telemetry.NewRecorder(root, cfg.Telemetry, opts.NoTelemetry, opts.Stderr, nowFn)
+	defer senv.close()
+	stateRoot, cfg, rec := senv.stateRoot, senv.cfg, senv.rec
 
 	baseRef, baseTreeSHA, err := snapshot.ResolveBaseRef(ctx, root, opts.BaseRef)
 	if err != nil {
@@ -69,16 +121,17 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 	}
 
 	now := nowFn().UTC()
-	sessionID, err := NewSessionID(root, now)
+	sessionID, err := NewSessionID(stateRoot, now)
 	if err != nil {
 		return protocol.SessionEnvelope{}, err
 	}
-	sessionDir := Dir(root, sessionID)
+	sessRel := Rel(stateRoot, sessionID)
+	sessionDir := Dir(stateRoot, sessionID)
 	removeDir := true
 	abortClass := ""
 	defer func() {
 		if removeDir {
-			_ = os.RemoveAll(sessionDir)
+			_ = stateRoot.RemoveAll(sessRel)
 		}
 		if err != nil && abortClass != "" {
 			rec.RecordSessionAborted(sessionID, 1, telemetry.SessionAbortedPayload{
@@ -108,7 +161,9 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 
 	warnings := buildSkippedWarnings(snap.SkippedFiles)
 	if diff.Empty {
-		return emptyDiffEnvelope(baseRef, snap.TreeSHA, warnings), nil
+		emptyEnv := emptyDiffEnvelope(baseRef, snap.TreeSHA, warnings)
+		emptyEnv.Warnings = withLiveUnpromotedWarning(stateRoot, root, emptyEnv.Warnings)
+		return emptyEnv, nil
 	}
 
 	if opts.Orchestrator == nil {
@@ -116,7 +171,7 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 		return protocol.SessionEnvelope{}, errors.New("review orchestrator not configured")
 	}
 
-	if _, _, err = WritePatch(root, sessionID, 1, diff.Patch, ""); err != nil {
+	if _, _, err = WritePatch(stateRoot, sessionID, 1, diff.Patch, ""); err != nil {
 		abortClass = abortPatchWriteFailed
 		return protocol.SessionEnvelope{}, err
 	}
@@ -172,14 +227,16 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 		UpdatedAt:             endedAt,
 	}
 
-	if err := Save(root, state); err != nil {
+	if err := Save(stateRoot, state); err != nil {
 		abortClass = abortStateSaveFailed
 		return protocol.SessionEnvelope{}, err
 	}
 	removeDir = false
 
 	recordStartTelemetry(rec, state, &diff, len(snap.SkippedFiles), snapshotMs, res.Warnings, endedAt)
-	return ToEnvelope(state), nil
+	out := ToEnvelope(state)
+	out.Warnings = withLiveUnpromotedWarning(stateRoot, root, out.Warnings)
+	return out, nil
 }
 
 func recordStartTelemetry(
@@ -215,26 +272,62 @@ func recordStartTelemetry(
 }
 
 // Status loads the specified session (or the latest session if sessionID is empty)
-// and returns its wire SessionEnvelope.
-func Status(repoRoot, sessionID string) (protocol.SessionEnvelope, error) {
+// and returns its wire SessionEnvelope with a live unpromoted_precedents warning if applicable.
+func Status(ctx context.Context, repoRoot, crHome, sessionID string) (protocol.SessionEnvelope, error) {
 	if repoRoot == "" {
 		return protocol.SessionEnvelope{}, errors.New("repo root is required")
 	}
 	root := filepath.Clean(repoRoot)
+	resolvedHome, err := statefs.ResolveCRHome(crHome, "")
+	if err != nil {
+		return protocol.SessionEnvelope{}, err
+	}
+	layout, err := statefs.ResolveLayout(ctx, resolvedHome, root)
+	if err != nil {
+		return protocol.SessionEnvelope{}, err
+	}
+	stateRoot, err := statefs.OpenRepoRootReadOnly(layout)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return protocol.SessionEnvelope{}, ErrSessionNotFound
+		}
+		return protocol.SessionEnvelope{}, err
+	}
+	defer func() { _ = stateRoot.Close() }()
 
-	var (
-		state *State
-		err   error
-	)
+	var state *State
 	if sessionID == "" {
-		state, err = LoadLatest(root)
+		state, err = LoadLatest(stateRoot)
 	} else {
-		state, err = Load(root, sessionID)
+		state, err = Load(stateRoot, sessionID)
 	}
 	if err != nil {
 		return protocol.SessionEnvelope{}, err
 	}
-	return ToEnvelope(state), nil
+	out := ToEnvelope(state)
+	out.Warnings = withLiveUnpromotedWarning(stateRoot, root, out.Warnings)
+	return out, nil
+}
+
+func withLiveUnpromotedWarning(stateRoot *statefs.RepoRoot, repoRoot string, existing []protocol.Warning) []protocol.Warning {
+	out := make([]protocol.Warning, 0, len(existing)+1)
+	for _, w := range existing {
+		if w.Code == protocol.WarningUnpromotedPrecedents {
+			continue
+		}
+		out = append(out, w)
+	}
+	if stateRoot == nil {
+		return out
+	}
+	precedents, _, err := memory.LoadPrecedents(stateRoot, repoRoot)
+	if err != nil {
+		return out
+	}
+	if warn := memory.UnpromotedWarning(precedents); warn != nil {
+		out = append(out, *warn)
+	}
+	return out
 }
 
 func assignRound1Findings(raw []protocol.LeadNewFinding) (findings []protocol.Finding, nextSeq int) {

@@ -22,8 +22,8 @@ func TestRepoFixtureSnapshotAndUntouched(t *testing.T) {
 
 	// Unstaged write must not disturb .git/index or HEAD.
 	f.WriteFile("scratch.txt", []byte("unstaged content\n"))
-	f.AssertWorkspaceUntouched()
-	f.AssertWorkspaceUntouched(snap)
+	f.AssertGitIndexAndHeadUntouched()
+	f.AssertGitIndexAndHeadUntouched(snap)
 
 	f.AddBranch("feat/demo")
 	f.WriteFile("feat.go", []byte("package feat\n"))
@@ -37,7 +37,7 @@ func TestRepoFixtureSnapshotAndUntouched(t *testing.T) {
 	}
 
 	f.RemoveFile("scratch.txt")
-	f.AssertWorkspaceUntouched(after)
+	f.AssertGitIndexAndHeadUntouched(after)
 }
 
 func TestScriptedRunnerMatchingAndConcurrency(t *testing.T) {

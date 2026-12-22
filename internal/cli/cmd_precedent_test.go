@@ -20,14 +20,18 @@ func TestPrecedentCLIListAcceptRejectAndGitHygiene(t *testing.T) {
 	fix.WriteFile("src/hot-path/batch.go", []byte("package hotpath\n"))
 	fix.WriteFile("src/legacy/old.go", []byte("package legacy\n"))
 	fix.CommitAll("add sample packages")
+	snap := fix.SnapshotRealGitState()
 
 	deps := Dependencies{
 		WorkDir: fix.RepoDir,
 		HomeDir: fix.HomeDir,
+		CRHome:  fix.CRHome,
 	}
 
+	rr := fix.OpenRepoRoot()
+
 	// Draft two candidates: one to accept with overrides, one to reject.
-	if _, err := memory.DraftCandidate(fix.RepoDir, memory.Precedent{
+	if _, err := memory.DraftCandidate(rr, memory.Precedent{
 		ID:        "hot-path-sql",
 		Kind:      protocol.PrecedentKindRule,
 		Scope:     []string{"src/legacy/**"},
@@ -37,7 +41,7 @@ func TestPrecedentCLIListAcceptRejectAndGitHygiene(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("DraftCandidate hot-path-sql: %v", err)
 	}
-	if _, err := memory.DraftCandidate(fix.RepoDir, memory.Precedent{
+	if _, err := memory.DraftCandidate(rr, memory.Precedent{
 		ID:        "drop-me",
 		Kind:      protocol.PrecedentKindExemption,
 		Scope:     []string{"src/legacy/**"},
@@ -49,7 +53,7 @@ func TestPrecedentCLIListAcceptRejectAndGitHygiene(t *testing.T) {
 	}
 
 	// Before acceptance, neither candidate leaks into active precedents or MatchPrecedents.
-	activeBefore, warningsBefore, err := memory.LoadPrecedents(fix.RepoDir)
+	activeBefore, warningsBefore, err := memory.LoadPrecedents(rr, fix.RepoDir)
 	if err != nil {
 		t.Fatalf("LoadPrecedents before accept: %v", err)
 	}
@@ -97,7 +101,7 @@ func TestPrecedentCLIListAcceptRejectAndGitHygiene(t *testing.T) {
 	}
 
 	// Now MatchPrecedents hits hot-path-sql for src/hot-path/batch.go.
-	activeAfter, _, err := memory.LoadPrecedents(fix.RepoDir)
+	activeAfter, _, err := memory.LoadPrecedents(rr, fix.RepoDir)
 	if err != nil {
 		t.Fatalf("LoadPrecedents after accept: %v", err)
 	}
@@ -107,7 +111,7 @@ func TestPrecedentCLIListAcceptRejectAndGitHygiene(t *testing.T) {
 	}
 
 	// Duplicate ID accept must fail with exit 1.
-	if _, err := memory.DraftCandidate(fix.RepoDir, memory.Precedent{
+	if _, err := memory.DraftCandidate(rr, memory.Precedent{
 		ID:        "hot-path-sql",
 		Kind:      protocol.PrecedentKindRule,
 		Scope:     []string{"src/hot-path/**"},
@@ -141,21 +145,10 @@ func TestPrecedentCLIListAcceptRejectAndGitHygiene(t *testing.T) {
 		t.Fatalf("unexpected reject envelope: %+v", rejectEnv)
 	}
 
-	// Git hygiene: .review/candidates/ is ignored; .review/precedents/hot-path-sql.md is visible.
-	gitStatus := fix.RunGit("status", "--porcelain")
-	if strings.Contains(gitStatus, "candidates") {
-		t.Fatalf("git status leaked candidates directory:\n%s", gitStatus)
-	}
-	if !strings.Contains(gitStatus, ".review/precedents/hot-path-sql.md") &&
-		!strings.Contains(gitStatus, ".review/") {
-		t.Fatalf("expected .review/precedents/hot-path-sql.md to be visible in git status:\n%s", gitStatus)
-	}
-	untracked := fix.RunGit("ls-files", "--others", "--exclude-standard")
-	if strings.Contains(untracked, "candidates") {
-		t.Fatalf("ls-files leaked ignored candidates:\n%s", untracked)
-	}
-	if !strings.Contains(untracked, ".review/precedents/hot-path-sql.md") {
-		t.Fatalf("ls-files missing accepted precedent:\n%s", untracked)
+	// Zero-write repo hygiene: RepoDir is completely untouched and no .review/ exists.
+	fix.AssertWorkspaceUntouched(snap)
+	if _, err := os.Stat(filepath.Join(fix.RepoStateDir(), "precedents", "hot-path-sql.md")); err != nil {
+		t.Fatalf("expected accepted precedent in CR_HOME: %v", err)
 	}
 }
 
@@ -168,9 +161,11 @@ func TestPrecedentCLIOrphanWarningAndRepoWideHint(t *testing.T) {
 	deps := Dependencies{
 		WorkDir: fix.RepoDir,
 		HomeDir: fix.HomeDir,
+		CRHome:  fix.CRHome,
 	}
 
-	if _, err := memory.DraftCandidate(fix.RepoDir, memory.Precedent{
+	rr := fix.OpenRepoRoot()
+	if _, err := memory.DraftCandidate(rr, memory.Precedent{
 		ID:        "legacy-only",
 		Kind:      protocol.PrecedentKindExemption,
 		Scope:     []string{"src/legacy/**"},
@@ -179,7 +174,7 @@ func TestPrecedentCLIOrphanWarningAndRepoWideHint(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("DraftCandidate legacy-only: %v", err)
 	}
-	if _, err := memory.DraftCandidate(fix.RepoDir, memory.Precedent{
+	if _, err := memory.DraftCandidate(rr, memory.Precedent{
 		ID:        "repo-wide",
 		Kind:      protocol.PrecedentKindRule,
 		Scope:     []string{"**"},
@@ -254,7 +249,7 @@ func TestPrecedentCLIOrphanWarningAndRepoWideHint(t *testing.T) {
 func TestPrecedentCLIErrorCases(t *testing.T) {
 	ctx := t.Context()
 	fix := testutil.NewRepoFixture(t)
-	deps := Dependencies{WorkDir: fix.RepoDir, HomeDir: fix.HomeDir}
+	deps := Dependencies{WorkDir: fix.RepoDir, HomeDir: fix.HomeDir, CRHome: fix.CRHome}
 
 	cases := [][]string{
 		{"precedent"},

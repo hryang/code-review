@@ -19,7 +19,8 @@ import (
 
 func seedEscalatedSession(
 	t *testing.T,
-	repoDir, sessionID string,
+	f *testutil.RepoFixture,
+	sessionID string,
 	status protocol.SessionStatus,
 	findings []protocol.Finding,
 	suppressed []protocol.SuppressedFinding,
@@ -56,7 +57,7 @@ func seedEscalatedSession(
 		CreatedAt:             now.Add(-2 * time.Minute),
 		UpdatedAt:             now,
 	}
-	if err := session.Save(repoDir, state); err != nil {
+	if err := session.Save(f.OpenRepoRoot(), state); err != nil {
 		t.Fatalf("save session %s: %v", sessionID, err)
 	}
 }
@@ -64,9 +65,9 @@ func seedEscalatedSession(
 func TestResolveRejectsNonEscalatedSession(t *testing.T) {
 	ctx := t.Context()
 	f := testutil.NewRepoFixture(t)
-	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir}
+	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome}
 
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_01", protocol.SessionStatusActive, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_01", protocol.SessionStatusActive, []protocol.Finding{
 		{
 			ID:       "F-001",
 			Severity: protocol.SeverityBlocking,
@@ -86,7 +87,7 @@ func TestResolveRejectsNonEscalatedSession(t *testing.T) {
 		t.Errorf("stderr = %q, want mention of current status ACTIVE", stderr.String())
 	}
 
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_02", protocol.SessionStatusApproved, nil, nil)
+	seedEscalatedSession(t, f, "sess_20261222_02", protocol.SessionStatusApproved, nil, nil)
 	stdout.Reset()
 	stderr.Reset()
 	code = Execute(ctx, []string{"resolve", "sess_20261222_02", "--action", "exempt"}, nil, &stdout, &stderr, deps)
@@ -173,13 +174,13 @@ func TestResolveUpholdResetsStallAndReplyConverges(t *testing.T) {
 	}
 
 	// Bump stalled_fix_count directly to verify uphold resets both counters.
-	st, err := session.Load(f.RepoDir, startEnv.SessionID)
+	st, err := session.Load(f.OpenRepoRoot(), startEnv.SessionID)
 	if err != nil {
 		t.Fatalf("load session: %v", err)
 	}
 	st.Findings[0].StalledFixCount = 3
 	st.Findings[0].RebuttalRejectCount = 2
-	if err := session.Save(f.RepoDir, st); err != nil {
+	if err := session.Save(f.OpenRepoRoot(), st); err != nil {
 		t.Fatalf("save session: %v", err)
 	}
 
@@ -191,7 +192,7 @@ func TestResolveUpholdResetsStallAndReplyConverges(t *testing.T) {
 		"--note", "Add sync.RWMutex around map writes",
 		"--json",
 		startEnv.SessionID,
-	}, nil, &stdout, &stderr, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Now: now})
+	}, nil, &stdout, &stderr, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Now: now})
 	if code != protocol.ExitChangesRequested {
 		t.Fatalf("resolve uphold exit = %d, want %d (stderr=%s)", code, protocol.ExitChangesRequested, stderr.String())
 	}
@@ -219,6 +220,7 @@ func TestResolveUpholdResetsStallAndReplyConverges(t *testing.T) {
 
 	// Subsequent cr reply converges cleanly to APPROVED.
 	f.WriteFile("app.txt", []byte("line 1 fixed\nline 2 updated\nline 3\n"))
+	roundState := f.SnapshotRealGitState()
 	fixPayload := &protocol.ReplyPayload{
 		Responses: []protocol.FindingResponse{fixedFix("F-001")},
 	}
@@ -226,8 +228,9 @@ func TestResolveUpholdResetsStallAndReplyConverges(t *testing.T) {
 	if code != protocol.ExitApproved || finalEnv.SessionStatus != protocol.SessionStatusApproved {
 		t.Fatalf("final reply exit=%d status=%s stderr=%s", code, finalEnv.SessionStatus, stderrText)
 	}
+	f.AssertWorkspaceUntouched(roundState)
 
-	outcomes := readTelemetryOutcomes(t, f.RepoDir)
+	outcomes := readTelemetryOutcomes(t, f)
 	if len(outcomes) != 1 || outcomes[0].FinalStatus != protocol.SessionStatusApproved {
 		t.Fatalf("unexpected outcomes: %+v", outcomes)
 	}
@@ -235,7 +238,7 @@ func TestResolveUpholdResetsStallAndReplyConverges(t *testing.T) {
 		t.Errorf("finding resolution = %+v, want upheld_then_fixed", outcomes[0].Findings)
 	}
 
-	f.AssertWorkspaceUntouched(realState)
+	f.AssertGitIndexAndHeadUntouched(realState)
 }
 
 func TestResolveOverruleWithOptionalDraft(t *testing.T) {
@@ -243,10 +246,10 @@ func TestResolveOverruleWithOptionalDraft(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	f.WriteFile("src/api/handler.go", []byte("package api\n"))
 	f.CommitAll("add handler")
-	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir}
+	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome}
 
 	// Overrule without --draft-precedent should NOT draft any candidate.
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
 		{
 			ID:       "F-001",
 			Severity: protocol.SeverityBlocking,
@@ -262,7 +265,7 @@ func TestResolveOverruleWithOptionalDraft(t *testing.T) {
 	if code != protocol.ExitApproved {
 		t.Fatalf("overrule exit = %d, stderr=%s", code, stderr.String())
 	}
-	cands, err := memory.LoadCandidates(f.RepoDir)
+	cands, err := memory.LoadCandidates(f.OpenRepoRoot())
 	if err != nil {
 		t.Fatalf("LoadCandidates: %v", err)
 	}
@@ -271,7 +274,7 @@ func TestResolveOverruleWithOptionalDraft(t *testing.T) {
 	}
 
 	// Overrule WITH --draft-precedent drafts a candidate.
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_02", protocol.SessionStatusEscalated, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_02", protocol.SessionStatusEscalated, []protocol.Finding{
 		{
 			ID:       "F-002",
 			Severity: protocol.SeverityBlocking,
@@ -301,7 +304,7 @@ func TestResolveOverruleWithOptionalDraft(t *testing.T) {
 	if len(env.CandidatePrecedents) != 1 {
 		t.Fatalf("expected 1 candidate precedent, got %+v", env.CandidatePrecedents)
 	}
-	cands, err = memory.LoadCandidates(f.RepoDir)
+	cands, err = memory.LoadCandidates(f.OpenRepoRoot())
 	if err != nil {
 		t.Fatalf("LoadCandidates: %v", err)
 	}
@@ -316,9 +319,9 @@ func TestResolveExemptAutoDraftsAcceptsAndKeepsGitClean(t *testing.T) {
 	f.WriteFile("src/hot-path/batch.go", []byte("package hotpath\n"))
 	f.CommitAll("add hot path package")
 	now := func() time.Time { return time.Date(2026, 12, 22, 14, 0, 0, 0, time.UTC) }
-	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Now: now}
+	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Now: now}
 
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
 		{
 			ID:            "F-001",
 			Severity:      protocol.SeverityBlocking,
@@ -376,7 +379,7 @@ func TestResolveExemptAutoDraftsAcceptsAndKeepsGitClean(t *testing.T) {
 	}
 
 	// Verify round_lifecycle (phase: resolve) and outcomes.jsonl were recorded.
-	events := readTelemetryEvents(t, f.RepoDir)
+	events := readTelemetryEvents(t, f)
 	foundResolvePhase := false
 	for i := range events {
 		if events[i].EventType == telemetry.EventTypeRoundLifecycle &&
@@ -389,7 +392,7 @@ func TestResolveExemptAutoDraftsAcceptsAndKeepsGitClean(t *testing.T) {
 		t.Errorf("expected round_lifecycle event with phase=resolve, got %+v", events)
 	}
 
-	outcomes := readTelemetryOutcomes(t, f.RepoDir)
+	outcomes := readTelemetryOutcomes(t, f)
 	if len(outcomes) != 1 || outcomes[0].Findings[0].Resolution != telemetry.ResolutionExempted {
 		t.Fatalf("unexpected outcomes: %+v", outcomes)
 	}
@@ -405,31 +408,21 @@ func TestResolveExemptAutoDraftsAcceptsAndKeepsGitClean(t *testing.T) {
 		t.Fatalf("precedent accept exit = %d, stderr=%s", code, stderr.String())
 	}
 
-	// Verify git hygiene: only the accepted precedent (and .review/.gitignore) is untracked;
-	// sessions, candidates, and stats are ignored.
-	untracked := f.RunGit("ls-files", "--others", "--exclude-standard")
-	for _, forbidden := range []string{"sessions", "candidates", "stats", "outcomes.jsonl", "events.jsonl"} {
-		if strings.Contains(untracked, forbidden) {
-			t.Errorf("git untracked leaked %q:\n%s", forbidden, untracked)
-		}
+	// Verify zero repo writes and promoted precedent in CR_HOME.
+	if _, err := os.Stat(filepath.Join(f.RepoDir, ".review")); !os.IsNotExist(err) {
+		t.Errorf("unexpected .review directory in RepoDir: err=%v", err)
 	}
-	if !strings.Contains(untracked, ".review/precedents/"+wantID+".md") {
-		t.Errorf("expected accepted precedent in git untracked:\n%s", untracked)
-	}
-	gitStatus := f.RunGit("status", "--porcelain")
-	for _, forbidden := range []string{"sessions", "candidates", "stats"} {
-		if strings.Contains(gitStatus, forbidden) {
-			t.Errorf("git status leaked %q:\n%s", forbidden, gitStatus)
-		}
+	if _, err := os.Stat(filepath.Join(f.RepoStateDir(), "precedents", wantID+".md")); err != nil {
+		t.Errorf("expected accepted precedent in CR_HOME: %v", err)
 	}
 }
 
 func TestResolveRepoWideScopeEmitsPromotionHint(t *testing.T) {
 	ctx := t.Context()
 	f := testutil.NewRepoFixture(t)
-	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir}
+	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome}
 
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
 		{
 			ID:       "F-001",
 			Severity: protocol.SeverityBlocking,
@@ -455,7 +448,7 @@ func TestResolveRepoWideScopeEmitsPromotionHint(t *testing.T) {
 	}
 
 	// JSON mode also includes promotion_hints.
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_02", protocol.SessionStatusEscalated, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_02", protocol.SessionStatusEscalated, []protocol.Finding{
 		{
 			ID:       "F-001",
 			Severity: protocol.SeverityBlocking,
@@ -488,9 +481,9 @@ func TestResolveRepoWideScopeEmitsPromotionHint(t *testing.T) {
 func TestResolvePartialMultiEscalatedStaysEscalated(t *testing.T) {
 	ctx := t.Context()
 	f := testutil.NewRepoFixture(t)
-	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir}
+	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome}
 
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
 		{
 			ID:       "F-001",
 			Severity: protocol.SeverityBlocking,
@@ -553,9 +546,9 @@ func TestResolvePartialMultiEscalatedStaysEscalated(t *testing.T) {
 func TestResolveInteractiveStdin(t *testing.T) {
 	ctx := t.Context()
 	f := testutil.NewRepoFixture(t)
-	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir}
+	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome}
 
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
 		{
 			ID:                  "F-001",
 			Severity:            protocol.SeverityBlocking,
@@ -584,7 +577,7 @@ func TestResolveInteractiveStdin(t *testing.T) {
 	}
 
 	// Interactive exempt with custom scope and --json purity (prompts go to stderr).
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_02", protocol.SessionStatusEscalated, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_02", protocol.SessionStatusEscalated, []protocol.Finding{
 		{
 			ID:       "F-001",
 			Severity: protocol.SeverityBlocking,
@@ -615,7 +608,7 @@ func TestResolveInteractiveStdin(t *testing.T) {
 
 func TestDraftCandidateFromNomination(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
-	cand, err := session.DraftCandidateFromNomination(f.RepoDir, protocol.LeadPrecedentNomination{
+	cand, err := session.DraftCandidateFromNomination(f.OpenRepoRoot(), protocol.LeadPrecedentNomination{
 		SuggestedID:    "Hot_Path SQL!",
 		Kind:           protocol.PrecedentKindExemption,
 		SuggestedScope: []string{"src/hot-path/**"},
@@ -630,13 +623,13 @@ func TestDraftCandidateFromNomination(t *testing.T) {
 	if cand.Source != "rebuttal:sess_20261222_05/F-003" {
 		t.Errorf("source = %q, want rebuttal:sess_20261222_05/F-003", cand.Source)
 	}
-	candPath := filepath.Join(f.RepoDir, ".review", "candidates", cand.ID+".md")
+	candPath := filepath.Join(f.RepoStateDir(), "candidates", cand.ID+".md")
 	if _, err = os.Stat(candPath); err != nil {
 		t.Fatalf("expected candidate draft file %s: %v", candPath, err)
 	}
 
 	// Empty suggested ID falls back to safe session/finding-derived ID.
-	cand2, err := session.DraftCandidateFromNomination(f.RepoDir, protocol.LeadPrecedentNomination{
+	cand2, err := session.DraftCandidateFromNomination(f.OpenRepoRoot(), protocol.LeadPrecedentNomination{
 		SuggestedScope: []string{"pkg/auth/**"},
 		Rationale:      "Keep auth error opaque.",
 	}, "F-004", "sess_20261222_05")
@@ -651,9 +644,9 @@ func TestDraftCandidateFromNomination(t *testing.T) {
 func TestResolveHelpAndErrorCases(t *testing.T) {
 	ctx := t.Context()
 	f := testutil.NewRepoFixture(t)
-	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir}
+	deps := Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome}
 
-	seedEscalatedSession(t, f.RepoDir, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
+	seedEscalatedSession(t, f, "sess_20261222_01", protocol.SessionStatusEscalated, []protocol.Finding{
 		{ID: "F-001", Severity: protocol.SeverityBlocking, Status: protocol.FindingStatusOpen, File: "a.go", Title: "Open"},
 		{ID: "F-002", Severity: protocol.SeverityBlocking, Status: protocol.FindingStatusEscalated, File: "a.go", Title: "Escalated"},
 	}, nil)

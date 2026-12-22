@@ -12,6 +12,7 @@ import (
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
 )
 
@@ -19,6 +20,8 @@ import (
 type ResolveOptions struct {
 	RepoRoot       string
 	HomeDir        string
+	CRHome         string
+	ConfigPath     string
 	SessionID      string
 	FindingID      string
 	Action         protocol.ResolveAction
@@ -56,7 +59,21 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 		nowFn = time.Now
 	}
 
-	lock, err := AcquireLock(root)
+	crHome, err := statefs.ResolveCRHome(opts.CRHome, opts.HomeDir)
+	if err != nil {
+		return ResolveResult{}, err
+	}
+	layout, err := statefs.ResolveLayout(ctx, crHome, root)
+	if err != nil {
+		return ResolveResult{}, err
+	}
+	stateRoot, err := statefs.OpenRepoRoot(layout)
+	if err != nil {
+		return ResolveResult{}, err
+	}
+	defer func() { _ = stateRoot.Close() }()
+
+	lock, err := AcquireLock(stateRoot)
 	if err != nil {
 		return ResolveResult{}, err
 	}
@@ -64,13 +81,13 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 		_ = lock.Release()
 	}()
 
-	cfg, err := config.Load(root, opts.HomeDir)
+	cfg, err := config.Load(config.LoadOptions{CRHome: crHome, ConfigPath: opts.ConfigPath})
 	if err != nil {
 		return ResolveResult{}, err
 	}
-	rec := telemetry.NewRecorder(root, cfg.Telemetry, opts.NoTelemetry, opts.Stderr, nowFn)
+	rec := telemetry.NewRecorder(stateRoot, cfg.Telemetry, opts.NoTelemetry, opts.Stderr, nowFn)
 
-	state, err := loadTargetSession(root, opts.SessionID)
+	state, err := loadTargetSession(stateRoot, opts.SessionID)
 	if err != nil {
 		return ResolveResult{}, err
 	}
@@ -84,7 +101,7 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 	}
 
 	now := nowFn().UTC()
-	hints, err := applyResolveAction(root, state, finding, opts, now)
+	hints, err := applyResolveAction(stateRoot, state, finding, opts, now)
 	if err != nil {
 		return ResolveResult{}, err
 	}
@@ -92,7 +109,7 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 	finalizeResolveState(state)
 	state.UpdatedAt = now
 
-	if err := Save(root, state); err != nil {
+	if err := Save(stateRoot, state); err != nil {
 		return ResolveResult{}, err
 	}
 
@@ -110,9 +127,9 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 	}, nil
 }
 
-// DraftCandidateFromNomination drafts a candidate Precedent in .review/candidates/
+// DraftCandidateFromNomination drafts a candidate Precedent under CR_HOME candidates/
 // from a Lead Reviewer nomination for later human acceptance or rejection.
-func DraftCandidateFromNomination(repoRoot string, nom protocol.LeadPrecedentNomination, findingID, sessionID string) (protocol.CandidatePrecedent, error) {
+func DraftCandidateFromNomination(stateRoot *statefs.RepoRoot, nom protocol.LeadPrecedentNomination, findingID, sessionID string) (protocol.CandidatePrecedent, error) {
 	id := sanitizeNominationID(nom.SuggestedID)
 	if id == "" {
 		id = sanitizeEscalationID(fmt.Sprintf("nom-%s-%s", sessionID, findingID))
@@ -132,7 +149,7 @@ func DraftCandidateFromNomination(repoRoot string, nom protocol.LeadPrecedentNom
 		CreatedAt: time.Now().UTC().Format(time.DateOnly),
 		Body:      strings.TrimSpace(nom.Rationale),
 	}
-	if _, err := memory.DraftCandidate(repoRoot, p); err != nil {
+	if _, err := memory.DraftCandidate(stateRoot, p); err != nil {
 		return protocol.CandidatePrecedent{}, err
 	}
 	return protocol.CandidatePrecedent{
@@ -143,11 +160,11 @@ func DraftCandidateFromNomination(repoRoot string, nom protocol.LeadPrecedentNom
 	}, nil
 }
 
-func loadTargetSession(repoRoot, sessionID string) (*State, error) {
+func loadTargetSession(stateRoot *statefs.RepoRoot, sessionID string) (*State, error) {
 	if strings.TrimSpace(sessionID) == "" {
-		return LoadLatest(repoRoot)
+		return LoadLatest(stateRoot)
 	}
-	return Load(repoRoot, strings.TrimSpace(sessionID))
+	return Load(stateRoot, strings.TrimSpace(sessionID))
 }
 
 func findEscalatedFinding(state *State, findingID string) (*protocol.Finding, error) {
@@ -168,7 +185,7 @@ func findEscalatedFinding(state *State, findingID string) (*protocol.Finding, er
 }
 
 func applyResolveAction(
-	repoRoot string,
+	stateRoot *statefs.RepoRoot,
 	state *State,
 	f *protocol.Finding,
 	opts *ResolveOptions,
@@ -188,18 +205,18 @@ func applyResolveAction(
 		if !opts.DraftPrecedent {
 			return nil, nil
 		}
-		return draftEscalationCandidate(repoRoot, state, f, opts.Action, opts.Scopes, note, now)
+		return draftEscalationCandidate(stateRoot, state, f, opts.Action, opts.Scopes, note, now)
 	case protocol.ResolveActionExempt:
 		f.Status = protocol.FindingStatusExempted
 		f.HumanGuidance = &note
-		return draftEscalationCandidate(repoRoot, state, f, opts.Action, opts.Scopes, note, now)
+		return draftEscalationCandidate(stateRoot, state, f, opts.Action, opts.Scopes, note, now)
 	default:
 		return nil, fmt.Errorf("invalid resolve action %q (must be uphold, overrule, or exempt)", opts.Action)
 	}
 }
 
 func draftEscalationCandidate(
-	repoRoot string,
+	stateRoot *statefs.RepoRoot,
 	state *State,
 	f *protocol.Finding,
 	action protocol.ResolveAction,
@@ -221,7 +238,7 @@ func draftEscalationCandidate(
 		CreatedAt: now.UTC().Format(time.DateOnly),
 		Body:      buildEscalationCandidateBody(state.SessionID, f, action, note),
 	}
-	if _, err := memory.DraftCandidate(repoRoot, p); err != nil {
+	if _, err := memory.DraftCandidate(stateRoot, p); err != nil {
 		return nil, err
 	}
 

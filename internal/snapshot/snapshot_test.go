@@ -107,7 +107,7 @@ func TestCaptureSixRoundsMixedStateZeroIntrusion(t *testing.T) {
 		t.Fatalf("expected main, got %s", baseRef)
 	}
 
-	sessionDir := filepath.Join(f.RepoDir, ".review", "sessions", "test-6-rounds")
+	sessionDir := filepath.Join(f.CRHome, "sessions", "test-6-rounds")
 	var (
 		prevTree     string
 		untrackedBuf strings.Builder
@@ -152,7 +152,7 @@ func TestCaptureSixRoundsMixedStateZeroIntrusion(t *testing.T) {
 			assertRoundDelta(t, round, deltaDiff)
 		}
 		prevTree = snap.TreeSHA
-		f.AssertWorkspaceUntouched(realState)
+		f.AssertGitIndexAndHeadUntouched(realState)
 	}
 }
 

@@ -92,6 +92,17 @@ func TestEnumValidation(t *testing.T) {
 			t.Errorf("PrecedentKind %q invalid", k)
 		}
 	}
+	for _, h := range []EnforcementHint{EnforcementMechanicalCheck, EnforcementJudgmentRule, EnforcementADRDecision} {
+		if !h.Valid() {
+			t.Errorf("EnforcementHint %q invalid", h)
+		}
+	}
+	if EnforcementHint("unknown").Valid() {
+		t.Errorf("unexpectedly accepted invalid EnforcementHint")
+	}
+	if WarningUnpromotedPrecedents != "unpromoted_precedents" {
+		t.Errorf("WarningUnpromotedPrecedents = %q", WarningUnpromotedPrecedents)
+	}
 	for _, c := range []LensSourceConfig{LensSourceAuto, LensSourceExternal, LensSourceVendored} {
 		if !c.Valid() {
 			t.Errorf("LensSourceConfig %q invalid", c)

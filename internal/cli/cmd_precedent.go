@@ -6,10 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 type precedentListEnvelope struct {
@@ -46,7 +48,7 @@ func (f *stringSliceFlag) Set(value string) error {
 	return nil
 }
 
-func runPrecedent(_ context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
+func runPrecedent(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
 	if len(args) == 0 {
 		_, _ = fmt.Fprintf(stderr, "precedent: missing subcommand (expected list, accept, or reject)\n")
 		return protocol.ExitRuntimeError
@@ -60,18 +62,18 @@ func runPrecedent(_ context.Context, args []string, _ io.Reader, stdout, stderr 
 		printPrecedentHelp(stdout)
 		return protocol.ExitApproved
 	case "list":
-		return runPrecedentList(subArgs, stdout, stderr, deps)
+		return runPrecedentList(ctx, subArgs, stdout, stderr, deps)
 	case "accept":
-		return runPrecedentAccept(subArgs, stdout, stderr, deps)
+		return runPrecedentAccept(ctx, subArgs, stdout, stderr, deps)
 	case "reject":
-		return runPrecedentReject(subArgs, stdout, stderr, deps)
+		return runPrecedentReject(ctx, subArgs, stdout, stderr, deps)
 	default:
 		_, _ = fmt.Fprintf(stderr, "precedent: unknown subcommand %q (expected list, accept, or reject)\n", sub)
 		return protocol.ExitRuntimeError
 	}
 }
 
-func runPrecedentList(args []string, stdout, stderr io.Writer, deps *Dependencies) int {
+func runPrecedentList(ctx context.Context, args []string, stdout, stderr io.Writer, deps *Dependencies) int {
 	fs := flag.NewFlagSet("precedent list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	onlyCandidates := fs.Bool("candidates", false, "show only pending candidate drafts")
@@ -91,6 +93,25 @@ func runPrecedentList(args []string, stdout, stderr io.Writer, deps *Dependencie
 		return protocol.ExitRuntimeError
 	}
 
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "precedent list: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	layout, err := statefs.ResolveLayout(ctx, crHome, repoRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "precedent list: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	stateRoot, openErr := statefs.OpenRepoRootReadOnly(layout)
+	if openErr != nil && !errors.Is(openErr, os.ErrNotExist) {
+		_, _ = fmt.Fprintf(stderr, "precedent list: %v\n", openErr)
+		return protocol.ExitRuntimeError
+	}
+	if stateRoot != nil {
+		defer func() { _ = stateRoot.Close() }()
+	}
+
 	showActive := *onlyActive || (!*onlyCandidates && !*onlyActive)
 	showCandidates := *onlyCandidates || (!*onlyCandidates && !*onlyActive)
 
@@ -102,7 +123,7 @@ func runPrecedentList(args []string, stdout, stderr io.Writer, deps *Dependencie
 	}
 
 	if showActive {
-		precedents, warnings, err := memory.LoadPrecedents(repoRoot)
+		precedents, warnings, err := memory.LoadPrecedents(stateRoot, repoRoot)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "precedent list: %v\n", err)
 			return protocol.ExitRuntimeError
@@ -111,7 +132,7 @@ func runPrecedentList(args []string, stdout, stderr io.Writer, deps *Dependencie
 		env.Warnings = warnings
 	}
 	if showCandidates {
-		candidates, err := memory.LoadCandidates(repoRoot)
+		candidates, err := memory.LoadCandidates(stateRoot)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "precedent list: %v\n", err)
 			return protocol.ExitRuntimeError
@@ -131,7 +152,7 @@ func runPrecedentList(args []string, stdout, stderr io.Writer, deps *Dependencie
 	return protocol.ExitApproved
 }
 
-func runPrecedentAccept(args []string, stdout, stderr io.Writer, deps *Dependencies) int {
+func runPrecedentAccept(ctx context.Context, args []string, stdout, stderr io.Writer, deps *Dependencies) int {
 	reordered := reorderFlagsBeforePositionals(args, map[string]bool{
 		"--kind":  true,
 		"--scope": true,
@@ -166,8 +187,25 @@ func runPrecedentAccept(args []string, stdout, stderr io.Writer, deps *Dependenc
 		return protocol.ExitRuntimeError
 	}
 
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "precedent accept: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	layout, err := statefs.ResolveLayout(ctx, crHome, repoRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "precedent accept: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	stateRoot, err := statefs.OpenRepoRoot(layout)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "precedent accept: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	defer func() { _ = stateRoot.Close() }()
+
 	id := fs.Arg(0)
-	accepted, err := memory.AcceptCandidate(repoRoot, id, overrideKind, scopes)
+	accepted, err := memory.AcceptCandidate(stateRoot, repoRoot, id, overrideKind, scopes)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "precedent accept: %v\n", err)
 		return protocol.ExitRuntimeError
@@ -195,7 +233,7 @@ func runPrecedentAccept(args []string, stdout, stderr io.Writer, deps *Dependenc
 	return protocol.ExitApproved
 }
 
-func runPrecedentReject(args []string, stdout, stderr io.Writer, deps *Dependencies) int {
+func runPrecedentReject(ctx context.Context, args []string, stdout, stderr io.Writer, deps *Dependencies) int {
 	reordered := reorderFlagsBeforePositionals(args, nil)
 
 	fs := flag.NewFlagSet("precedent reject", flag.ContinueOnError)
@@ -215,8 +253,25 @@ func runPrecedentReject(args []string, stdout, stderr io.Writer, deps *Dependenc
 		return protocol.ExitRuntimeError
 	}
 
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "precedent reject: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	layout, err := statefs.ResolveLayout(ctx, crHome, repoRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "precedent reject: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	stateRoot, err := statefs.OpenRepoRoot(layout)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "precedent reject: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	defer func() { _ = stateRoot.Close() }()
+
 	id := fs.Arg(0)
-	if err := memory.RejectCandidate(repoRoot, id); err != nil {
+	if err := memory.RejectCandidate(stateRoot, id); err != nil {
 		_, _ = fmt.Fprintf(stderr, "precedent reject: %v\n", err)
 		return protocol.ExitRuntimeError
 	}

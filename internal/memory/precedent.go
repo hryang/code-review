@@ -16,16 +16,16 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/pathglob"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 const (
-	reviewDirName     = ".review"
 	precedentsSubdir  = "precedents"
 	candidatesSubdir  = "candidates"
 	repoWideScopeGlob = "**"
+	maxUnpromotedIDs  = 5
 )
 
 var (
@@ -35,31 +35,51 @@ var (
 	ErrInvalidFrontmatter = errors.New("invalid precedent frontmatter")
 	// ErrPrecedentExists indicates an accepted Precedent with the same ID already exists.
 	ErrPrecedentExists = errors.New("precedent already exists")
+	// ErrPrecedentNotFound indicates the requested active Precedent does not exist.
+	ErrPrecedentNotFound = errors.New("precedent not found")
 	// ErrCandidateNotFound indicates the requested candidate draft does not exist.
 	ErrCandidateNotFound = errors.New("candidate precedent not found")
 )
 
 var validIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
-// Precedent represents a scoped rule or exemption stored in .review/precedents/
-// or drafted as a candidate in .review/candidates/.
+// Precedent represents a scoped rule or exemption stored under CR_HOME precedents/
+// or drafted as a candidate under candidates/.
 type Precedent struct {
-	ID        string                 `json:"id"`
-	Kind      protocol.PrecedentKind `json:"kind"`
-	Scope     []string               `json:"scope"`
-	Source    string                 `json:"source"`
-	CreatedAt string                 `json:"created_at"`
-	Body      string                 `json:"body"`
-	FilePath  string                 `json:"file_path"`
-	Orphan    bool                   `json:"orphan"`
+	ID              string                   `json:"id"`
+	Kind            protocol.PrecedentKind   `json:"kind"`
+	Scope           []string                 `json:"scope"`
+	Source          string                   `json:"source"`
+	CreatedAt       string                   `json:"created_at"`
+	EnforcementHint protocol.EnforcementHint `json:"enforcement_hint,omitempty"`
+	GoodExample     string                   `json:"good_example,omitempty"`
+	Body            string                   `json:"body"`
+	FilePath        string                   `json:"file_path"`
+	Orphan          bool                     `json:"orphan"`
+}
+
+// RemoveOptions controls active Precedent deletion via RemovePrecedents.
+// ID, Orphans, and All are mutually exclusive and at least one must be set.
+type RemoveOptions struct {
+	ID      string
+	Orphans bool
+	All     bool
+	DryRun  bool
+}
+
+// RemoveResult reports active Precedent IDs removed (or previewed in DryRun) and missing.
+type RemoveResult struct {
+	RemovedIDs []string `json:"removed_ids"`
+	MissingIDs []string `json:"missing_ids"`
 }
 
 type precedentFrontmatter struct {
-	ID        string                 `yaml:"id"`
-	Kind      protocol.PrecedentKind `yaml:"kind"`
-	Scope     []string               `yaml:"scope"`
-	Source    string                 `yaml:"source"`
-	CreatedAt string                 `yaml:"created_at"`
+	ID              string                   `yaml:"id"`
+	Kind            protocol.PrecedentKind   `yaml:"kind"`
+	Scope           []string                 `yaml:"scope"`
+	Source          string                   `yaml:"source"`
+	CreatedAt       string                   `yaml:"created_at"`
+	EnforcementHint protocol.EnforcementHint `yaml:"enforcement_hint,omitempty"`
 }
 
 // ValidateID checks that id matches [a-z0-9][a-z0-9_-]* to prevent path traversal.
@@ -88,14 +108,17 @@ func ParsePrecedent(data []byte, filePath string) (Precedent, error) {
 		return Precedent{}, fmt.Errorf("%s: %w: unexpected trailing YAML document", filePath, ErrInvalidFrontmatter)
 	}
 
+	trimmedBody := strings.TrimSpace(body)
 	p := Precedent{
-		ID:        strings.TrimSpace(fm.ID),
-		Kind:      fm.Kind,
-		Scope:     normalizeScopes(fm.Scope),
-		Source:    strings.TrimSpace(fm.Source),
-		CreatedAt: strings.TrimSpace(fm.CreatedAt),
-		Body:      strings.TrimSpace(body),
-		FilePath:  filePath,
+		ID:              strings.TrimSpace(fm.ID),
+		Kind:            fm.Kind,
+		Scope:           normalizeScopes(fm.Scope),
+		Source:          strings.TrimSpace(fm.Source),
+		CreatedAt:       strings.TrimSpace(fm.CreatedAt),
+		EnforcementHint: fm.EnforcementHint,
+		GoodExample:     extractGoodExample(trimmedBody),
+		Body:            trimmedBody,
+		FilePath:        filePath,
 	}
 	if err := validatePrecedent(&p); err != nil {
 		return Precedent{}, fmt.Errorf("%s: %w", filePath, err)
@@ -113,18 +136,26 @@ func FormatPrecedent(p *Precedent) ([]byte, error) {
 	normalized.Scope = normalizeScopes(normalized.Scope)
 	normalized.Source = strings.TrimSpace(normalized.Source)
 	normalized.CreatedAt = strings.TrimSpace(normalized.CreatedAt)
+	normalized.GoodExample = strings.TrimSpace(normalized.GoodExample)
 	normalized.Body = strings.TrimSpace(normalized.Body)
+	if normalized.GoodExample != "" && !strings.Contains(normalized.Body, "## Good Example") {
+		if normalized.Body != "" {
+			normalized.Body += "\n\n"
+		}
+		normalized.Body += "## Good Example\n\n" + normalized.GoodExample
+	}
 
 	if err := validatePrecedent(&normalized); err != nil {
 		return nil, err
 	}
 
 	fm := precedentFrontmatter{
-		ID:        normalized.ID,
-		Kind:      normalized.Kind,
-		Scope:     normalized.Scope,
-		Source:    normalized.Source,
-		CreatedAt: normalized.CreatedAt,
+		ID:              normalized.ID,
+		Kind:            normalized.Kind,
+		Scope:           normalized.Scope,
+		Source:          normalized.Source,
+		CreatedAt:       normalized.CreatedAt,
+		EnforcementHint: normalized.EnforcementHint,
 	}
 	var buf bytes.Buffer
 	buf.WriteString("---\n")
@@ -146,20 +177,22 @@ func FormatPrecedent(p *Precedent) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// LoadPrecedents reads only accepted Precedents from <repoRoot>/.review/precedents/*.md,
-// strictly ignoring .review/candidates/. It flags any Precedent whose scope static
+// LoadPrecedents reads only accepted Precedents from <repo_state_dir>/precedents/*.md,
+// strictly ignoring candidates/. It flags any Precedent whose scope static
 // prefixes are all missing from repoRoot as Orphan and emits orphan_precedent_scope warnings.
-func LoadPrecedents(repoRoot string) ([]Precedent, []protocol.Warning, error) {
-	dir := filepath.Join(filepath.Clean(repoRoot), reviewDirName, precedentsSubdir)
-	precedents, err := loadPrecedentsFromDir(dir)
+func LoadPrecedents(root *statefs.RepoRoot, repoRoot string) ([]Precedent, []protocol.Warning, error) {
+	if root == nil {
+		return make([]Precedent, 0), make([]protocol.Warning, 0), nil
+	}
+	precedents, err := loadPrecedentsFromDir(root, precedentsSubdir)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	warnings := make([]protocol.Warning, 0)
-	root := filepath.Clean(repoRoot)
+	cleanRepo := filepath.Clean(repoRoot)
 	for i := range precedents {
-		if hasExistingStaticPrefix(root, precedents[i].Scope) {
+		if hasExistingStaticPrefix(cleanRepo, precedents[i].Scope) {
 			continue
 		}
 		precedents[i].Orphan = true
@@ -172,10 +205,36 @@ func LoadPrecedents(repoRoot string) ([]Precedent, []protocol.Warning, error) {
 	return precedents, warnings, nil
 }
 
-// LoadCandidates reads drafted candidate Precedents from <repoRoot>/.review/candidates/*.md.
-func LoadCandidates(repoRoot string) ([]Precedent, error) {
-	dir := filepath.Join(filepath.Clean(repoRoot), reviewDirName, candidatesSubdir)
-	return loadPrecedentsFromDir(dir)
+// LoadCandidates reads drafted candidate Precedents from <repo_state_dir>/candidates/*.md.
+func LoadCandidates(root *statefs.RepoRoot) ([]Precedent, error) {
+	if root == nil {
+		return make([]Precedent, 0), nil
+	}
+	return loadPrecedentsFromDir(root, candidatesSubdir)
+}
+
+// UnpromotedWarning returns a non-blocking warning when one or more local
+// Precedents remain active in precedents/ awaiting promotion to canonical docs or linters.
+func UnpromotedWarning(precedents []Precedent) *protocol.Warning {
+	if len(precedents) == 0 {
+		return nil
+	}
+	limit := min(len(precedents), maxUnpromotedIDs)
+	ids := make([]string, 0, limit)
+	for i := range limit {
+		ids = append(ids, precedents[i].ID)
+	}
+	idList := strings.Join(ids, ", ")
+	if len(precedents) > maxUnpromotedIDs {
+		idList += fmt.Sprintf(", ... (+%d more)", len(precedents)-maxUnpromotedIDs)
+	}
+	return &protocol.Warning{
+		Code: protocol.WarningUnpromotedPrecedents,
+		Message: fmt.Sprintf(
+			"%d active local precedent(s) pending promotion (%s); codify mechanical rules into linters/tests and semantic rules/exemptions into CODING_STANDARDS.md, GLOSSARY.md, or docs/adr/, then clear with 'cr learn rm <id>'",
+			len(precedents), idList,
+		),
+	}
 }
 
 // MatchPrecedents returns deduplicated Precedents where at least one changedFile
@@ -199,12 +258,10 @@ func MatchPrecedents(precedents []Precedent, changedFiles []string) []Precedent 
 	return matched
 }
 
-// DraftCandidate ensures .review/.gitignore exists and atomically writes p to
-// <repoRoot>/.review/candidates/<id>.md.
-func DraftCandidate(repoRoot string, p Precedent) (string, error) { //nolint:gocritic // value param matches requested public API signature
-	root := filepath.Clean(repoRoot)
-	if err := config.EnsureLocalGitignore(root); err != nil {
-		return "", err
+// DraftCandidate atomically writes p to <repo_state_dir>/candidates/<id>.md.
+func DraftCandidate(root *statefs.RepoRoot, p Precedent) (string, error) { //nolint:gocritic // value param matches requested public API signature
+	if root == nil {
+		return "", errors.New("statefs repo root is required")
 	}
 	if err := ValidateID(strings.TrimSpace(p.ID)); err != nil {
 		return "", err
@@ -218,41 +275,35 @@ func DraftCandidate(repoRoot string, p Precedent) (string, error) { //nolint:goc
 		return "", err
 	}
 
-	candDir := filepath.Join(root, reviewDirName, candidatesSubdir)
-	if err := os.MkdirAll(candDir, 0o750); err != nil {
-		return "", fmt.Errorf("create candidates dir %s: %w", candDir, err)
+	relPath := path.Join(candidatesSubdir, strings.TrimSpace(p.ID)+".md")
+	if err := root.WriteFileAtomic(relPath, data, 0o600); err != nil {
+		return "", fmt.Errorf("write candidate %s: %w", relPath, err)
 	}
-
-	destPath := filepath.Join(candDir, strings.TrimSpace(p.ID)+".md")
-	if err := writeFileAtomic(destPath, data); err != nil {
-		return "", err
-	}
-	return destPath, nil
+	return filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(relPath)), nil
 }
 
 // AcceptCandidate validates candidate id, checks ID uniqueness against accepted
 // Precedents, applies optional kind/scope overrides, and atomically promotes the
-// candidate into <repoRoot>/.review/precedents/<id>.md.
-func AcceptCandidate(repoRoot, id string, overrideKind protocol.PrecedentKind, overrideScope []string) (Precedent, error) {
+// candidate into <repo_state_dir>/precedents/<id>.md.
+func AcceptCandidate(root *statefs.RepoRoot, repoRoot, id string, overrideKind protocol.PrecedentKind, overrideScope []string) (Precedent, error) {
+	if root == nil {
+		return Precedent{}, errors.New("statefs repo root is required")
+	}
 	if err := ValidateID(id); err != nil {
 		return Precedent{}, err
 	}
 
-	root := filepath.Clean(repoRoot)
-	if err := config.EnsureLocalGitignore(root); err != nil {
-		return Precedent{}, err
-	}
-
-	candPath := filepath.Clean(filepath.Join(root, reviewDirName, candidatesSubdir, id+".md"))
-	raw, err := os.ReadFile(candPath)
+	candRel := path.Join(candidatesSubdir, id+".md")
+	candAbs := filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(candRel))
+	raw, err := root.ReadFile(candRel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return Precedent{}, fmt.Errorf("%w: %s", ErrCandidateNotFound, id)
 		}
-		return Precedent{}, fmt.Errorf("read candidate %s: %w", candPath, err)
+		return Precedent{}, fmt.Errorf("read candidate %s: %w", candAbs, err)
 	}
 
-	cand, err := ParsePrecedent(raw, candPath)
+	cand, err := ParsePrecedent(raw, candAbs)
 	if err != nil {
 		return Precedent{}, err
 	}
@@ -263,9 +314,8 @@ func AcceptCandidate(repoRoot, id string, overrideKind protocol.PrecedentKind, o
 		cand.Scope = normalizeScopes(overrideScope)
 	}
 
-	precDir := filepath.Join(root, reviewDirName, precedentsSubdir)
-	destPath := filepath.Join(precDir, id+".md")
-	if uniqErr := ensurePrecedentIDUnique(precDir, id, cand.ID, destPath); uniqErr != nil {
+	destRel := path.Join(precedentsSubdir, id+".md")
+	if uniqErr := ensurePrecedentIDUnique(root, id, cand.ID, destRel); uniqErr != nil {
 		return Precedent{}, uniqErr
 	}
 
@@ -273,35 +323,121 @@ func AcceptCandidate(repoRoot, id string, overrideKind protocol.PrecedentKind, o
 	if err != nil {
 		return Precedent{}, err
 	}
-	if err := os.MkdirAll(precDir, 0o750); err != nil {
-		return Precedent{}, fmt.Errorf("create precedents dir %s: %w", precDir, err)
+	if err := root.WriteFileAtomic(destRel, data, 0o600); err != nil {
+		return Precedent{}, fmt.Errorf("write precedent %s: %w", destRel, err)
 	}
-	if err := writeFileAtomic(destPath, data); err != nil {
-		return Precedent{}, err
-	}
-	if err := os.Remove(candPath); err != nil {
-		return Precedent{}, fmt.Errorf("remove accepted candidate %s: %w", candPath, err)
+	if err := root.Remove(candRel); err != nil {
+		return Precedent{}, fmt.Errorf("remove accepted candidate %s: %w", candAbs, err)
 	}
 
-	cand.FilePath = destPath
-	cand.Orphan = !hasExistingStaticPrefix(root, cand.Scope)
+	cand.FilePath = filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(destRel))
+	cand.Orphan = !hasExistingStaticPrefix(filepath.Clean(repoRoot), cand.Scope)
 	return cand, nil
 }
 
-// RejectCandidate removes <repoRoot>/.review/candidates/<id>.md after validating id.
-func RejectCandidate(repoRoot, id string) error {
+// RejectCandidate removes <repo_state_dir>/candidates/<id>.md after validating id.
+func RejectCandidate(root *statefs.RepoRoot, id string) error {
+	if root == nil {
+		return errors.New("statefs repo root is required")
+	}
 	if err := ValidateID(id); err != nil {
 		return err
 	}
 
-	candPath := filepath.Clean(filepath.Join(filepath.Clean(repoRoot), reviewDirName, candidatesSubdir, id+".md"))
-	if err := os.Remove(candPath); err != nil {
+	candRel := path.Join(candidatesSubdir, id+".md")
+	if err := root.Remove(candRel); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("%w: %s", ErrCandidateNotFound, id)
 		}
-		return fmt.Errorf("remove candidate %s: %w", candPath, err)
+		return fmt.Errorf("remove candidate %s: %w", candRel, err)
 	}
 	return nil
+}
+
+// RemovePrecedents removes active Precedents by exact ID, orphan status, or all.
+// When opts.DryRun is true, matching IDs are reported without deleting files.
+func RemovePrecedents(root *statefs.RepoRoot, repoRoot string, opts RemoveOptions) (RemoveResult, error) {
+	res := RemoveResult{
+		RemovedIDs: make([]string, 0),
+		MissingIDs: make([]string, 0),
+	}
+	modes := 0
+	if strings.TrimSpace(opts.ID) != "" {
+		modes++
+	}
+	if opts.Orphans {
+		modes++
+	}
+	if opts.All {
+		modes++
+	}
+	if modes != 1 {
+		return res, errors.New("specify exactly one of <id>, --orphans, or --all")
+	}
+	if root == nil {
+		if id := strings.TrimSpace(opts.ID); id != "" {
+			res.MissingIDs = append(res.MissingIDs, id)
+			return res, fmt.Errorf("%w: %s", ErrPrecedentNotFound, id)
+		}
+		return res, nil
+	}
+
+	if id := strings.TrimSpace(opts.ID); id != "" {
+		return removeOnePrecedent(root, id, opts.DryRun)
+	}
+
+	precedents, _, err := LoadPrecedents(root, repoRoot)
+	if err != nil {
+		return res, err
+	}
+	for i := range precedents {
+		p := &precedents[i]
+		if opts.Orphans && !p.Orphan {
+			continue
+		}
+		if !opts.DryRun {
+			if err := root.Remove(path.Join(precedentsSubdir, filepath.Base(p.FilePath))); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					res.MissingIDs = append(res.MissingIDs, p.ID)
+					continue
+				}
+				return res, fmt.Errorf("remove precedent %s: %w", p.ID, err)
+			}
+		}
+		res.RemovedIDs = append(res.RemovedIDs, p.ID)
+	}
+	return res, nil
+}
+
+func removeOnePrecedent(root *statefs.RepoRoot, id string, dryRun bool) (RemoveResult, error) {
+	res := RemoveResult{
+		RemovedIDs: make([]string, 0),
+		MissingIDs: make([]string, 0),
+	}
+	if err := ValidateID(id); err != nil {
+		return res, err
+	}
+	rel := path.Join(precedentsSubdir, id+".md")
+	if dryRun {
+		if _, err := root.Stat(rel); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				res.MissingIDs = append(res.MissingIDs, id)
+				return res, fmt.Errorf("%w: %s", ErrPrecedentNotFound, id)
+			}
+			return res, fmt.Errorf("stat precedent %s: %w", id, err)
+		}
+		res.RemovedIDs = append(res.RemovedIDs, id)
+		return res, nil
+	}
+	if err := root.Remove(rel); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			res.MissingIDs = append(res.MissingIDs, id)
+			return res, fmt.Errorf("%w: %s", ErrPrecedentNotFound, id)
+		}
+		return res, fmt.Errorf("remove precedent %s: %w", id, err)
+	}
+	res.RemovedIDs = append(res.RemovedIDs, id)
+	return res, nil
 }
 
 // SuggestScope derives a directory glob (<dir>/**) for a nested file path,
@@ -345,18 +481,18 @@ func PromotionHint(p *Precedent) string {
 		return ""
 	}
 	return fmt.Sprintf(
-		"precedent %q uses repo-wide scope %q; consider promoting it into GLOSSARY.md, CODING_STANDARDS.md, or docs/adr/ and removing .review/precedents/%s.md once promoted",
+		"precedent %q uses repo-wide scope %q; consider promoting it into GLOSSARY.md, CODING_STANDARDS.md, or docs/adr/ and clearing it with 'cr learn rm %s'",
 		p.ID, repoWideScopeGlob, p.ID,
 	)
 }
 
-func loadPrecedentsFromDir(dir string) ([]Precedent, error) {
-	entries, err := os.ReadDir(dir)
+func loadPrecedentsFromDir(root *statefs.RepoRoot, subdir string) ([]Precedent, error) {
+	entries, err := root.ReadDir(subdir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return make([]Precedent, 0), nil
 		}
-		return nil, fmt.Errorf("read directory %s: %w", dir, err)
+		return nil, fmt.Errorf("read directory %s: %w", subdir, err)
 	}
 
 	out := make([]Precedent, 0, len(entries))
@@ -365,19 +501,20 @@ func loadPrecedentsFromDir(dir string) ([]Precedent, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			continue
 		}
-		fullPath := filepath.Clean(filepath.Join(dir, entry.Name()))
-		raw, err := os.ReadFile(fullPath)
+		relPath := path.Join(subdir, entry.Name())
+		absPath := filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(relPath))
+		raw, err := root.ReadFile(relPath)
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", fullPath, err)
+			return nil, fmt.Errorf("read %s: %w", absPath, err)
 		}
-		p, err := ParsePrecedent(raw, fullPath)
+		p, err := ParsePrecedent(raw, absPath)
 		if err != nil {
 			return nil, err
 		}
 		if prev, dup := seenIDs[p.ID]; dup {
-			return nil, fmt.Errorf("%w: duplicate id %q in %s and %s", ErrPrecedentExists, p.ID, prev, fullPath)
+			return nil, fmt.Errorf("%w: duplicate id %q in %s and %s", ErrPrecedentExists, p.ID, prev, absPath)
 		}
-		seenIDs[p.ID] = fullPath
+		seenIDs[p.ID] = absPath
 		out = append(out, p)
 	}
 
@@ -387,14 +524,14 @@ func loadPrecedentsFromDir(dir string) ([]Precedent, error) {
 	return out, nil
 }
 
-func ensurePrecedentIDUnique(precDir, fileID, frontmatterID, destPath string) error {
-	if _, err := os.Stat(destPath); err == nil {
+func ensurePrecedentIDUnique(root *statefs.RepoRoot, fileID, frontmatterID, destRel string) error {
+	if _, err := root.Stat(destRel); err == nil {
 		return fmt.Errorf("%w: %s", ErrPrecedentExists, fileID)
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat %s: %w", destPath, err)
+		return fmt.Errorf("stat %s: %w", destRel, err)
 	}
 
-	existing, err := loadPrecedentsFromDir(precDir)
+	existing, err := loadPrecedentsFromDir(root, precedentsSubdir)
 	if err != nil {
 		return err
 	}
@@ -460,7 +597,22 @@ func validatePrecedent(p *Precedent) error {
 	if !isValidCreatedAt(p.CreatedAt) {
 		return fmt.Errorf("%w: invalid created_at %q (expected YYYY-MM-DD or RFC3339)", ErrInvalidFrontmatter, p.CreatedAt)
 	}
+	if p.EnforcementHint != "" && !p.EnforcementHint.Valid() {
+		return fmt.Errorf("%w: invalid enforcement_hint %q", ErrInvalidFrontmatter, p.EnforcementHint)
+	}
 	return nil
+}
+
+func extractGoodExample(body string) string {
+	const header = "## Good Example"
+	_, rest, found := strings.Cut(body, header)
+	if !found {
+		return ""
+	}
+	if nextSec, _, hasNext := strings.Cut(rest, "\n## "); hasNext {
+		rest = nextSec
+	}
+	return strings.TrimSpace(rest)
 }
 
 func isValidCreatedAt(value string) bool {
@@ -510,36 +662,4 @@ func hasExistingStaticPrefix(repoRoot string, scope []string) bool {
 		}
 	}
 	return false
-}
-
-func writeFileAtomic(destPath string, data []byte) error {
-	dir := filepath.Dir(destPath)
-	tmp, err := os.CreateTemp(dir, ".precedent.tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file %s: %w", tmpName, err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, destPath); err != nil {
-		return fmt.Errorf("rename %s to %s: %w", tmpName, destPath, err)
-	}
-	cleanup = false
-	return nil
 }

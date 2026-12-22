@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 const (
@@ -45,10 +46,10 @@ type parsedEvent struct {
 }
 
 // Aggregate reads local JSONL telemetry files (including .1 backups) under
-// <repoRoot>/.review/stats/ and computes a read-only protocol.StatsEnvelope.
-// Missing files return an empty envelope with nil error; corrupt lines are
+// <repo_state_dir>/stats/ and computes a read-only protocol.StatsEnvelope.
+// Nil root or missing files return an empty envelope with nil error; corrupt lines are
 // counted and surfaced in Warnings.
-func Aggregate(repoRoot string, opts StatsOptions) (protocol.StatsEnvelope, error) {
+func Aggregate(root *statefs.RepoRoot, opts StatsOptions) (protocol.StatsEnvelope, error) {
 	now := opts.Now
 	if now == nil {
 		now = time.Now
@@ -77,19 +78,23 @@ func Aggregate(repoRoot string, opts StatsOptions) (protocol.StatsEnvelope, erro
 		Lenses:     []protocol.LensStats{},
 		Precedents: []protocol.PrecedentStats{},
 	}
+	if root == nil {
+		return env, nil
+	}
 
-	statsDir := filepath.Clean(filepath.Join(repoRoot, reviewDirName, statsDirName))
 	rawOutcomes, outcomeCorrupt, err := readJSONLFiles[Outcome](
-		filepath.Join(statsDir, OutcomesFileName+BackupSuffix),
-		filepath.Join(statsDir, OutcomesFileName),
+		root,
+		path.Join(statsDirName, OutcomesFileName+BackupSuffix),
+		path.Join(statsDirName, OutcomesFileName),
 		validOutcome,
 	)
 	if err != nil {
 		return protocol.StatsEnvelope{}, err
 	}
 	rawEvents, eventCorrupt, err := readJSONLFiles[Event](
-		filepath.Join(statsDir, EventsFileName+BackupSuffix),
-		filepath.Join(statsDir, EventsFileName),
+		root,
+		path.Join(statsDirName, EventsFileName+BackupSuffix),
+		path.Join(statsDirName, EventsFileName),
 		validEvent,
 	)
 	if err != nil {
@@ -117,7 +122,7 @@ func Aggregate(repoRoot string, opts StatsOptions) (protocol.StatsEnvelope, erro
 	env.Sessions = computeSessions(outcomes, events)
 	env.Latency = computeLatency(events, lensFilter)
 	env.Lenses = computeLenses(outcomes, lensFilter)
-	env.Precedents = computePrecedents(repoRoot, outcomes)
+	env.Precedents = computePrecedents(root, outcomes)
 
 	return env, nil
 }
@@ -163,9 +168,9 @@ func parseExtendedDuration(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
-func readJSONLFiles[T any](backupPath, activePath string, validate func(*T) bool) (items []T, corrupt int, err error) {
-	for _, p := range []string{backupPath, activePath} {
-		fileItems, fileCorrupt, readErr := readSingleJSONL(p, validate)
+func readJSONLFiles[T any](root *statefs.RepoRoot, backupRel, activeRel string, validate func(*T) bool) (items []T, corrupt int, err error) {
+	for _, p := range []string{backupRel, activeRel} {
+		fileItems, fileCorrupt, readErr := readSingleJSONL(root, p, validate)
 		if readErr != nil {
 			return nil, corrupt, readErr
 		}
@@ -175,14 +180,13 @@ func readJSONLFiles[T any](backupPath, activePath string, validate func(*T) bool
 	return items, corrupt, nil
 }
 
-func readSingleJSONL[T any](filePath string, validate func(*T) bool) (items []T, corrupt int, err error) {
-	cleanPath := filepath.Clean(filePath)
-	f, openErr := os.Open(cleanPath)
+func readSingleJSONL[T any](root *statefs.RepoRoot, relPath string, validate func(*T) bool) (items []T, corrupt int, err error) {
+	f, openErr := root.Open(relPath)
 	if openErr != nil {
 		if errors.Is(openErr, os.ErrNotExist) {
 			return nil, 0, nil
 		}
-		return nil, 0, fmt.Errorf("open telemetry file %s: %w", filepath.Base(cleanPath), openErr)
+		return nil, 0, fmt.Errorf("open telemetry file %s: %w", path.Base(relPath), openErr)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -560,7 +564,7 @@ type precedentFrontmatter struct {
 	Kind protocol.PrecedentKind `yaml:"kind"`
 }
 
-func computePrecedents(repoRoot string, outcomes []parsedOutcome) []protocol.PrecedentStats {
+func computePrecedents(root *statefs.RepoRoot, outcomes []parsedOutcome) []protocol.PrecedentStats {
 	hits := make(map[string]int)
 	for i := range outcomes {
 		for id, count := range outcomes[i].outcome.PrecedentHits {
@@ -568,7 +572,7 @@ func computePrecedents(repoRoot string, outcomes []parsedOutcome) []protocol.Pre
 		}
 	}
 
-	activeKinds := loadActivePrecedentKinds(filepath.Clean(filepath.Join(repoRoot, reviewDirName, precedentsDir)))
+	activeKinds := loadActivePrecedentKinds(root)
 	merged := make(map[string]protocol.PrecedentStats, len(activeKinds)+len(hits))
 
 	for id, kind := range activeKinds {
@@ -601,8 +605,8 @@ func computePrecedents(repoRoot string, outcomes []parsedOutcome) []protocol.Pre
 	return out
 }
 
-func loadActivePrecedentKinds(dir string) map[string]protocol.PrecedentKind {
-	entries, err := os.ReadDir(dir)
+func loadActivePrecedentKinds(root *statefs.RepoRoot) map[string]protocol.PrecedentKind {
+	entries, err := root.ReadDir(precedentsDir)
 	if err != nil {
 		return nil
 	}
@@ -611,8 +615,7 @@ func loadActivePrecedentKinds(dir string) map[string]protocol.PrecedentKind {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			continue
 		}
-		fullPath := filepath.Join(dir, entry.Name())
-		data, err := os.ReadFile(fullPath)
+		data, err := root.ReadFile(path.Join(precedentsDir, entry.Name()))
 		if err != nil {
 			continue
 		}

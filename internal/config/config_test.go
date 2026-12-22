@@ -1,10 +1,8 @@
 package config
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -60,11 +58,12 @@ func TestDefaultConfig(t *testing.T) {
 	}
 }
 
-func TestLoadLayering(t *testing.T) {
-	homeDir := t.TempDir()
-	repoRoot := t.TempDir()
+func TestLoadPrecedence(t *testing.T) {
+	crHome := t.TempDir()
+	envCfg := filepath.Join(t.TempDir(), "env-cr.yaml")
+	explicitCfg := filepath.Join(t.TempDir(), "explicit-cr.yaml")
 
-	writeTestFile(t, filepath.Join(homeDir, ".config", "cr", "config.yaml"), `
+	writeTestFile(t, filepath.Join(crHome, "config.yaml"), `
 session:
   max_rounds: 16
   stalled_fix_limit: 4
@@ -80,7 +79,13 @@ telemetry:
   enabled: false
 `)
 
-	writeTestFile(t, filepath.Join(repoRoot, ".review", "config.yaml"), `
+	writeTestFile(t, envCfg, `
+session:
+  max_rounds: 18
+concurrency: 3
+`)
+
+	writeTestFile(t, explicitCfg, `
 session:
   max_rounds: 20
 concurrency: 2
@@ -99,45 +104,45 @@ verification:
   timeout: 45s
 `)
 
-	cfg, err := Load(repoRoot, homeDir)
+	t.Setenv("CR_CONFIG", "")
+	cfg, err := Load(LoadOptions{CRHome: crHome})
 	if err != nil {
-		t.Fatalf("Load failed: %v", err)
+		t.Fatalf("Load from CR_HOME failed: %v", err)
 	}
-
-	if cfg.Session.MaxRounds != 20 {
-		t.Errorf("MaxRounds = %d, want 20 (repo override)", cfg.Session.MaxRounds)
-	}
-	if cfg.Session.StalledFixLimit != 4 {
-		t.Errorf("StalledFixLimit = %d, want 4 (user override)", cfg.Session.StalledFixLimit)
-	}
-	if cfg.Session.RebuttalRejectLimit != 2 {
-		t.Errorf("RebuttalRejectLimit = %d, want 2 (default preserved)", cfg.Session.RebuttalRejectLimit)
-	}
-	if cfg.Concurrency != 2 {
-		t.Errorf("Concurrency = %d, want 2", cfg.Concurrency)
+	if cfg.Session.MaxRounds != 16 || cfg.Session.StalledFixLimit != 4 || cfg.Concurrency != DefaultConcurrency {
+		t.Fatalf("CR_HOME config mismatch: %+v", cfg)
 	}
 	if cfg.LeadReviewer.Runner != "codex" || cfg.LeadReviewer.Model != "o3" || cfg.LeadReviewer.Timeout.Std() != 3*time.Minute {
 		t.Errorf("LeadReviewer mismatch: %+v", cfg.LeadReviewer)
 	}
 	if cfg.Telemetry.Enabled {
-		t.Errorf("Telemetry.Enabled = true, want false from user config")
+		t.Errorf("Telemetry.Enabled = true, want false from CR_HOME config")
 	}
 
-	// Partial lens patch must preserve unrelated defaults and earlier layer overrides.
+	t.Setenv("CR_CONFIG", envCfg)
+	cfg, err = Load(LoadOptions{CRHome: crHome})
+	if err != nil {
+		t.Fatalf("Load from CR_CONFIG failed: %v", err)
+	}
+	if cfg.Session.MaxRounds != 18 || cfg.Concurrency != 3 {
+		t.Fatalf("CR_CONFIG mismatch: max_rounds=%d concurrency=%d", cfg.Session.MaxRounds, cfg.Concurrency)
+	}
+
+	// Explicit ConfigPath overrides CR_CONFIG and CR_HOME.
+	cfg, err = Load(LoadOptions{CRHome: crHome, ConfigPath: explicitCfg})
+	if err != nil {
+		t.Fatalf("Load from explicit ConfigPath failed: %v", err)
+	}
+	if cfg.Session.MaxRounds != 20 || cfg.Concurrency != 2 {
+		t.Errorf("explicit ConfigPath mismatch: max_rounds=%d concurrency=%d", cfg.Session.MaxRounds, cfg.Concurrency)
+	}
+	if cfg.Session.RebuttalRejectLimit != 2 {
+		t.Errorf("default RebuttalRejectLimit lost: %d", cfg.Session.RebuttalRejectLimit)
+	}
 	spec := cfg.Lenses["spec"]
-	if spec.Enabled {
-		t.Errorf("spec.Enabled = true, want false")
+	if spec.Enabled || spec.Skill != "code-review" || spec.AxisFocus != "spec" {
+		t.Errorf("spec partial merge mismatch: %+v", spec)
 	}
-	if spec.Source != protocol.LensSourceVendored {
-		t.Errorf("spec.Source = %q, want vendored", spec.Source)
-	}
-	if spec.Timeout.Std() != 60*time.Second {
-		t.Errorf("spec.Timeout = %v, want 60s", spec.Timeout.Std())
-	}
-	if spec.Skill != "code-review" || spec.AxisFocus != "spec" {
-		t.Errorf("spec defaults lost during partial merge: %+v", spec)
-	}
-
 	native := cfg.Lenses["native_codex"]
 	if !native.Enabled || len(native.Command) != 2 || native.Command[0] != "codex" {
 		t.Errorf("native_codex lens mismatch: %+v", native)
@@ -147,25 +152,26 @@ verification:
 	}
 }
 
-func TestLoadInvalidYAMLAndDuration(t *testing.T) {
+func TestLoadInvalidYAMLDurationAndMissingExplicit(t *testing.T) {
 	t.Run("invalid yaml", func(t *testing.T) {
-		repoRoot := t.TempDir()
-		writeTestFile(t, filepath.Join(repoRoot, ".review", "config.yaml"), "session: [unclosed")
-		if _, err := Load(repoRoot, t.TempDir()); err == nil {
+		crHome := t.TempDir()
+		writeTestFile(t, filepath.Join(crHome, "config.yaml"), "session: [unclosed")
+		if _, err := Load(LoadOptions{CRHome: crHome}); err == nil {
 			t.Fatalf("expected error for invalid YAML")
 		}
 	})
 
 	t.Run("invalid duration", func(t *testing.T) {
-		repoRoot := t.TempDir()
-		writeTestFile(t, filepath.Join(repoRoot, ".review", "config.yaml"), "lead_reviewer:\n  timeout: not-a-duration\n")
-		if _, err := Load(repoRoot, t.TempDir()); err == nil {
+		crHome := t.TempDir()
+		writeTestFile(t, filepath.Join(crHome, "config.yaml"), "lead_reviewer:\n  timeout: not-a-duration\n")
+		if _, err := Load(LoadOptions{CRHome: crHome}); err == nil {
 			t.Fatalf("expected error for invalid duration")
 		}
 	})
 
-	t.Run("missing files return defaults", func(t *testing.T) {
-		cfg, err := Load(t.TempDir(), t.TempDir())
+	t.Run("missing CR_HOME config returns defaults", func(t *testing.T) {
+		t.Setenv("CR_CONFIG", "")
+		cfg, err := Load(LoadOptions{CRHome: t.TempDir()})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -173,54 +179,19 @@ func TestLoadInvalidYAMLAndDuration(t *testing.T) {
 			t.Fatalf("MaxRounds = %d, want %d", cfg.Session.MaxRounds, DefaultMaxRounds)
 		}
 	})
-}
 
-func TestEnsureLocalGitignoreIdempotent(t *testing.T) {
-	repoRoot := t.TempDir()
-
-	if err := EnsureLocalGitignore(repoRoot); err != nil {
-		t.Fatalf("first EnsureLocalGitignore failed: %v", err)
-	}
-
-	path := filepath.Join(repoRoot, ".review", ".gitignore")
-	first, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read .review/.gitignore: %v", err)
-	}
-	for _, entry := range []string{"sessions/", "candidates/", "stats/", "*.lock"} {
-		if !strings.Contains(string(first), entry) {
-			t.Errorf(".review/.gitignore missing entry %q:\n%s", entry, string(first))
+	t.Run("missing explicit ConfigPath returns error", func(t *testing.T) {
+		if _, err := Load(LoadOptions{CRHome: t.TempDir(), ConfigPath: filepath.Join(t.TempDir(), "missing.yaml")}); err == nil {
+			t.Fatalf("expected error for missing explicit ConfigPath")
 		}
-	}
+	})
 
-	// Preserve custom user lines without duplicating existing entries.
-	custom := "# custom comment\nsessions/\nlocal.tmp"
-	writeTestFile(t, path, custom)
-
-	if err = EnsureLocalGitignore(repoRoot); err != nil {
-		t.Fatalf("second EnsureLocalGitignore failed: %v", err)
-	}
-	second, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read updated .review/.gitignore: %v", err)
-	}
-	if strings.Count(string(second), "sessions/") != 1 {
-		t.Errorf("sessions/ duplicated:\n%s", string(second))
-	}
-	if !strings.Contains(string(second), "# custom comment") || !strings.Contains(string(second), "local.tmp") {
-		t.Errorf("custom lines lost:\n%s", string(second))
-	}
-
-	if err = EnsureLocalGitignore(repoRoot); err != nil {
-		t.Fatalf("third EnsureLocalGitignore failed: %v", err)
-	}
-	third, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read third .review/.gitignore: %v", err)
-	}
-	if !bytes.Equal(third, second) {
-		t.Errorf("EnsureLocalGitignore is not idempotent:\nfirst:  %q\nsecond: %q", string(second), string(third))
-	}
+	t.Run("missing CR_CONFIG returns error", func(t *testing.T) {
+		t.Setenv("CR_CONFIG", filepath.Join(t.TempDir(), "missing-env.yaml"))
+		if _, err := Load(LoadOptions{CRHome: t.TempDir()}); err == nil {
+			t.Fatalf("expected error for missing CR_CONFIG")
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {

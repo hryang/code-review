@@ -41,9 +41,17 @@ func runStart(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 		}
 	}
 
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "start: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+
 	env, err := session.Start(ctx, &session.StartOptions{
 		RepoRoot:     repoRoot,
 		HomeDir:      deps.HomeDir,
+		CRHome:       crHome,
+		ConfigPath:   deps.ConfigPath,
 		BaseRef:      *baseRef,
 		SpecPath:     *specPath,
 		NoExecVerify: *noExecVerify,

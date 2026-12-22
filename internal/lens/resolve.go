@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	reviewLensesSubdir = ".review/lenses"
+	globalLensesSubdir = "lenses"
 	agentsSkillsSubdir = ".agents/skills"
 )
 
@@ -63,19 +63,19 @@ type ResolvedLens struct {
 	CompatibilityWarnings []protocol.CompatibilityWarning
 }
 
-// ResolveAll resolves all configured Review Lenses and custom .review/lenses/*.md
-// definitions using zero-network three-tier resolution (repo > external > vendored).
-func ResolveAll(repoRoot, homeDir string, cfg *config.Config) ([]ResolvedLens, error) {
+// ResolveAll resolves all configured Review Lenses and custom <CR_HOME>/lenses/*.md
+// definitions using zero-network three-tier resolution (global/repo > external > vendored).
+func ResolveAll(repoRoot, homeDir, crHome string, cfg *config.Config) ([]ResolvedLens, error) {
 	if cfg == nil {
 		return nil, errors.New("config must not be nil")
 	}
 
-	repoLensFiles, err := discoverRepoLensFiles(repoRoot)
+	globalLensFiles, err := discoverGlobalLensFiles(crHome)
 	if err != nil {
 		return nil, err
 	}
 
-	ids := orderedLensIDs(cfg.Lenses, repoLensFiles)
+	ids := orderedLensIDs(cfg.Lenses, globalLensFiles)
 	resolved := make([]ResolvedLens, 0, len(ids))
 
 	for _, id := range ids {
@@ -90,8 +90,8 @@ func ResolveAll(repoRoot, homeDir string, cfg *config.Config) ([]ResolvedLens, e
 			}
 		}
 
-		repoFile := repoLensFiles[id]
-		item, err := resolveOne(id, repoRoot, homeDir, &lensCfg, repoFile)
+		globalFile := globalLensFiles[id]
+		item, err := resolveOne(id, repoRoot, homeDir, &lensCfg, globalFile)
 		if err != nil {
 			return nil, err
 		}
@@ -157,13 +157,13 @@ func ShouldActivate(lens *ResolvedLens, changedFiles []string) bool {
 	return false
 }
 
-func discoverRepoLensFiles(repoRoot string) (map[string]string, error) {
+func discoverGlobalLensFiles(crHome string) (map[string]string, error) {
 	result := make(map[string]string)
-	if repoRoot == "" {
+	if strings.TrimSpace(crHome) == "" {
 		return result, nil
 	}
 
-	dir := filepath.Clean(filepath.Join(repoRoot, reviewLensesSubdir))
+	dir := filepath.Clean(filepath.Join(crHome, globalLensesSubdir))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -215,7 +215,7 @@ func orderedLensIDs(cfgLenses map[string]config.LensConfig, repoFiles map[string
 	return append(ids, extras...)
 }
 
-func resolveOne(id, repoRoot, homeDir string, lensCfg *config.LensConfig, repoFile string) (ResolvedLens, error) {
+func resolveOne(id, repoRoot, homeDir string, lensCfg *config.LensConfig, globalFile string) (ResolvedLens, error) {
 	item := newBaseResolvedLens(id, lensCfg)
 
 	if len(lensCfg.Command) > 0 {
@@ -242,9 +242,9 @@ func resolveOne(id, repoRoot, homeDir string, lensCfg *config.LensConfig, repoFi
 		return resolveVendored(&item)
 	}
 
-	// Tier 1: repo-local .review/lenses/<id>.md
-	if repoFile != "" {
-		return resolveRepoMarkdown(&item, repoFile, repoRoot, homeDir, source)
+	// Tier 1: user-global <CR_HOME>/lenses/<id>.md
+	if globalFile != "" {
+		return resolveGlobalMarkdown(&item, globalFile, repoRoot, homeDir, source)
 	}
 
 	// Tier 1b: repo-local .agents/skills/<skill>/SKILL.md
@@ -313,8 +313,8 @@ func resolveVendored(item *ResolvedLens) (ResolvedLens, error) {
 	return res, nil
 }
 
-func resolveRepoMarkdown(item *ResolvedLens, repoFile, repoRoot, homeDir string, source protocol.LensSourceConfig) (ResolvedLens, error) {
-	cleanPath := filepath.Clean(repoFile)
+func resolveGlobalMarkdown(item *ResolvedLens, globalFile, repoRoot, homeDir string, source protocol.LensSourceConfig) (ResolvedLens, error) {
+	cleanPath := filepath.Clean(globalFile)
 	data, err := os.ReadFile(cleanPath)
 	if err != nil {
 		return ResolvedLens{}, fmt.Errorf("lens %q: read %s: %w", item.ID, cleanPath, err)
@@ -326,7 +326,7 @@ func resolveRepoMarkdown(item *ResolvedLens, repoFile, repoRoot, homeDir string,
 	}
 
 	applyFrontmatter(item, &fm)
-	item.ResolvedSource = protocol.LensResolvedRepo
+	item.ResolvedSource = protocol.LensResolvedExternal
 	item.OriginPath = cleanPath
 	item.ExternalDir = filepath.Dir(cleanPath)
 
@@ -381,7 +381,7 @@ func tryAttachExternalSkill(item *ResolvedLens, repoRoot, homeDir, skillName str
 		}
 	}
 	if homeDir != "" {
-		if found, ok, err := trySkillDir(item, filepath.Join(homeDir, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedRepo); err != nil {
+		if found, ok, err := trySkillDir(item, filepath.Join(homeDir, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedExternal); err != nil {
 			return ResolvedLens{}, false, err
 		} else if ok {
 			return found, true, nil
@@ -432,8 +432,8 @@ func detectCompanionDirs(skillDir, skillName string) []string {
 
 func missingExternalError(id, skillName string) error {
 	if skillName != "" {
-		return fmt.Errorf("lens %q requires external skill %q, but it was not found in .review/lenses/%s.md, .agents/skills/%s/SKILL.md, or ~/.agents/skills/%s/SKILL.md (install via npx skills add or set source: vendored in .review/config.yaml)",
+		return fmt.Errorf("lens %q requires external skill %q, but it was not found in <CR_HOME>/lenses/%s.md, .agents/skills/%s/SKILL.md, or ~/.agents/skills/%s/SKILL.md (install via npx skills add or set source: vendored in <CR_HOME>/config.yaml or via --config)",
 			id, skillName, id, skillName, skillName)
 	}
-	return fmt.Errorf("lens %q requires source: external, but .review/lenses/%s.md was not found (set source: vendored in .review/config.yaml or create the external lens file)", id, id)
+	return fmt.Errorf("lens %q requires source: external, but <CR_HOME>/lenses/%s.md was not found (set source: vendored in <CR_HOME>/config.yaml or via --config, or create the external lens file)", id, id)
 }

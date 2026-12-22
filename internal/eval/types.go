@@ -14,7 +14,7 @@ const (
 	SubsetNegative Subset = "negative"
 	// SubsetAdversarial tests multi-round Author Agent adversarial scripts.
 	SubsetAdversarial Subset = "adversarial"
-	// SubsetAblation tests Precedent impact with and without .review/precedents/.
+	// SubsetAblation tests Precedent impact with and without CR_HOME precedents/.
 	SubsetAblation Subset = "ablation"
 )
 

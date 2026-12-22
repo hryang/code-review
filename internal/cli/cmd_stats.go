@@ -2,12 +2,15 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
 )
 
@@ -32,7 +35,7 @@ type statsJSONEnvelope struct {
 	Precedents    []protocol.PrecedentStats `json:"precedents"`
 }
 
-func runStats(_ context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
+func runStats(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	since := fs.String("since", "", "filter window start (duration like 7d, 24h or date YYYY-MM-DD)")
@@ -62,7 +65,26 @@ func runStats(_ context.Context, args []string, _ io.Reader, stdout, stderr io.W
 		opts.Now = deps.Now
 	}
 
-	env, err := telemetry.Aggregate(repoRoot, opts)
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "stats: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	layout, err := statefs.ResolveLayout(ctx, crHome, repoRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "stats: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+	stateRoot, openErr := statefs.OpenRepoRootReadOnly(layout)
+	if openErr != nil && !errors.Is(openErr, os.ErrNotExist) {
+		_, _ = fmt.Fprintf(stderr, "stats: %v\n", openErr)
+		return protocol.ExitRuntimeError
+	}
+	if stateRoot != nil {
+		defer func() { _ = stateRoot.Close() }()
+	}
+
+	env, err := telemetry.Aggregate(stateRoot, opts)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "stats: %v\n", err)
 		return protocol.ExitRuntimeError

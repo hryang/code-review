@@ -15,6 +15,7 @@ import (
 
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/session"
+	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
 	"github.com/hryang/code-review/internal/testutil"
 )
@@ -42,17 +43,17 @@ func (s *scriptedReplyOrchestrator) ReplyRound(_ context.Context, req protocol.R
 	return protocol.ReplyRoundResult{}, nil
 }
 
-func readTelemetryEvents(t *testing.T, repoDir string) []telemetry.Event {
+func readTelemetryEvents(t *testing.T, f *testutil.RepoFixture) []telemetry.Event {
 	t.Helper()
-	path := filepath.Join(repoDir, ".review", "stats", telemetry.EventsFileName)
-	f, err := os.Open(path)
+	path := filepath.Join(f.RepoStateDir(), "stats", telemetry.EventsFileName)
+	file, err := os.Open(path)
 	if err != nil {
 		t.Fatalf("open events.jsonl: %v", err)
 	}
-	defer func() { _ = f.Close() }()
+	defer func() { _ = file.Close() }()
 
 	var events []telemetry.Event
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(file)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -70,17 +71,17 @@ func readTelemetryEvents(t *testing.T, repoDir string) []telemetry.Event {
 	return events
 }
 
-func readTelemetryOutcomes(t *testing.T, repoDir string) []telemetry.Outcome {
+func readTelemetryOutcomes(t *testing.T, f *testutil.RepoFixture) []telemetry.Outcome {
 	t.Helper()
-	path := filepath.Join(repoDir, ".review", "stats", telemetry.OutcomesFileName)
-	f, err := os.Open(path)
+	path := filepath.Join(f.RepoStateDir(), "stats", telemetry.OutcomesFileName)
+	file, err := os.Open(path)
 	if err != nil {
 		t.Fatalf("open outcomes.jsonl: %v", err)
 	}
-	defer func() { _ = f.Close() }()
+	defer func() { _ = file.Close() }()
 
 	var outcomes []telemetry.Outcome
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(file)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -135,6 +136,7 @@ func mustReplyJSON(t *testing.T, f *testutil.RepoFixture, orch protocol.ReviewOr
 	code = Execute(t.Context(), fullArgs, stdin, &stdout, &stderr, Dependencies{
 		WorkDir:      f.RepoDir,
 		HomeDir:      f.HomeDir,
+		CRHome:       f.CRHome,
 		Orchestrator: orch,
 		Now:          now,
 	})
@@ -153,6 +155,7 @@ func mustStartJSON(t *testing.T, f *testutil.RepoFixture, orch protocol.ReviewOr
 	code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir:      f.RepoDir,
 		HomeDir:      f.HomeDir,
+		CRHome:       f.CRHome,
 		Orchestrator: orch,
 		Now:          now,
 	})
@@ -294,12 +297,14 @@ func TestReplySixRoundGradualConvergence(t *testing.T) {
 		// Modify 1 line per round so delta patches are real but total rewrite stays under 40%.
 		content := strings.Replace(base.String(), "line 01\n", fmt.Sprintf("line 01 round %d\n", r.round), 1)
 		f.WriteFile("app.txt", []byte(content))
+		roundState := f.SnapshotRealGitState()
 
 		resps := make([]protocol.FindingResponse, 0, len(r.ids))
 		for _, id := range r.ids {
 			resps = append(resps, fixedFix(id))
 		}
 		gotCode, env, stderr := mustReplyJSON(t, f, orch, now, []string{sid}, &protocol.ReplyPayload{Responses: resps}, r.useStdin)
+		f.AssertWorkspaceUntouched(roundState)
 		wantCode := protocol.ExitChangesRequested
 		if r.round == 6 {
 			wantCode = protocol.ExitApproved
@@ -318,7 +323,7 @@ func TestReplySixRoundGradualConvergence(t *testing.T) {
 	}
 
 	// Verify advisory item stayed open and untouched.
-	finalState, err := session.Load(f.RepoDir, sid)
+	finalState, err := session.Load(f.OpenRepoRoot(), sid)
 	if err != nil {
 		t.Fatalf("load final state: %v", err)
 	}
@@ -327,7 +332,7 @@ func TestReplySixRoundGradualConvergence(t *testing.T) {
 	}
 
 	// Verify telemetry lifecycle events (1 start + 5 replies) and 1 outcome.
-	events := readTelemetryEvents(t, f.RepoDir)
+	events := readTelemetryEvents(t, f)
 	lifecycleCount := 0
 	for i := range events {
 		if events[i].EventType == telemetry.EventTypeRoundLifecycle {
@@ -337,7 +342,7 @@ func TestReplySixRoundGradualConvergence(t *testing.T) {
 	if lifecycleCount != 6 {
 		t.Fatalf("expected 6 round_lifecycle events, got %d", lifecycleCount)
 	}
-	outcomes := readTelemetryOutcomes(t, f.RepoDir)
+	outcomes := readTelemetryOutcomes(t, f)
 	if len(outcomes) != 1 || outcomes[0].FinalStatus != protocol.SessionStatusApproved || outcomes[0].TotalRounds != 6 {
 		t.Fatalf("unexpected outcomes: %+v", outcomes)
 	}
@@ -351,7 +356,7 @@ func TestReplySixRoundGradualConvergence(t *testing.T) {
 		t.Fatalf("expected exit 1 on APPROVED session reply, got %d stderr=%q", badCode, stderr)
 	}
 
-	f.AssertWorkspaceUntouched(realState)
+	f.AssertGitIndexAndHeadUntouched(realState)
 }
 
 func TestReplyPreflightCompletenessRejections(t *testing.T) {
@@ -454,7 +459,7 @@ func TestReplyPreflightVerificationAndEmptyRebuttalGates(t *testing.T) {
 		t.Fatalf("unexpected F-002 after empty rebuttal gate: %+v", f2)
 	}
 
-	events := readTelemetryEvents(t, f.RepoDir)
+	events := readTelemetryEvents(t, f)
 	if countGuardrails(events, telemetry.GuardrailMissingVerificationEvidence) != 1 {
 		t.Fatalf("expected missing_verification_evidence guardrail event")
 	}
@@ -485,6 +490,7 @@ func TestReplyPreflightVerificationAndEmptyRebuttalGates(t *testing.T) {
 	finalEnv, err := session.Reply(t.Context(), &session.ReplyOptions{
 		RepoRoot:     f.RepoDir,
 		HomeDir:      f.HomeDir,
+		CRHome:       f.CRHome,
 		SessionID:    sid,
 		Orchestrator: orch,
 		Payload: protocol.ReplyPayload{
@@ -503,7 +509,7 @@ func TestReplyPreflightVerificationAndEmptyRebuttalGates(t *testing.T) {
 				},
 			},
 		},
-		DraftCandidateFn: func(_ string, nom protocol.LeadPrecedentNomination, findingID, sessionID string) (protocol.CandidatePrecedent, error) {
+		DraftCandidateFn: func(_ *statefs.RepoRoot, nom protocol.LeadPrecedentNomination, findingID, sessionID string) (protocol.CandidatePrecedent, error) {
 			return protocol.CandidatePrecedent{
 				ID:     nom.SuggestedID,
 				Kind:   nom.Kind,
@@ -587,7 +593,7 @@ func TestReplyDeltaScopeLockFiltering(t *testing.T) {
 	if env.Counts.BlockingOpen != 2 {
 		t.Fatalf("expected 2 open blocking findings, got %+v", env.Counts)
 	}
-	events := readTelemetryEvents(t, f.RepoDir)
+	events := readTelemetryEvents(t, f)
 	if countGuardrails(events, telemetry.GuardrailDeltaScopeLockFiltered) != 1 {
 		t.Fatalf("expected 1 delta_scope_lock_filtered guardrail event, got %d", countGuardrails(events, telemetry.GuardrailDeltaScopeLockFiltered))
 	}
@@ -658,7 +664,7 @@ func TestReplyHeavyRewriteFinalSweepRunsOnce(t *testing.T) {
 		t.Fatalf("expected exit 0 with single final check, got code=%d finalChecks=%d env=%+v stderr=%s", code, finalChecks, env, stderr)
 	}
 
-	events := readTelemetryEvents(t, f.RepoDir)
+	events := readTelemetryEvents(t, f)
 	if countGuardrails(events, telemetry.GuardrailHeavyRewriteFinalSweep) != 1 {
 		t.Fatalf("expected 1 heavy_rewrite_final_sweep event")
 	}
@@ -700,7 +706,7 @@ func TestReplyStallBreakersAndMaxRounds(t *testing.T) {
 		if code != protocol.ExitEscalated || env.SessionStatus != protocol.SessionStatusEscalated {
 			t.Fatalf("expected exit 20 after 2nd reject, got %d env=%+v", code, env)
 		}
-		if countGuardrails(readTelemetryEvents(t, f.RepoDir), telemetry.GuardrailStallRebuttalEscalated) != 1 {
+		if countGuardrails(readTelemetryEvents(t, f), telemetry.GuardrailStallRebuttalEscalated) != 1 {
 			t.Fatalf("expected stall_rebuttal_escalated event")
 		}
 	})
@@ -738,7 +744,7 @@ func TestReplyStallBreakersAndMaxRounds(t *testing.T) {
 		if code != protocol.ExitEscalated || env.SessionStatus != protocol.SessionStatusEscalated {
 			t.Fatalf("expected exit 20 on 3rd stalled fix, got %d env=%+v", code, env)
 		}
-		if countGuardrails(readTelemetryEvents(t, f.RepoDir), telemetry.GuardrailStallFixEscalated) != 1 {
+		if countGuardrails(readTelemetryEvents(t, f), telemetry.GuardrailStallFixEscalated) != 1 {
 			t.Fatalf("expected stall_fix_escalated event")
 		}
 	})
@@ -807,7 +813,7 @@ func TestReplyStallBreakersAndMaxRounds(t *testing.T) {
 				t.Fatalf("round 12 expected exit 20, got %d env=%+v stderr=%s", code, env, stderr)
 			}
 		}
-		if countGuardrails(readTelemetryEvents(t, f.RepoDir), telemetry.GuardrailMaxRoundsEscalated) != 1 {
+		if countGuardrails(readTelemetryEvents(t, f), telemetry.GuardrailMaxRoundsEscalated) != 1 {
 			t.Fatalf("expected max_rounds_escalated event")
 		}
 	})
@@ -829,11 +835,11 @@ func TestStartTelemetryHooksAndAbort(t *testing.T) {
 		if code != protocol.ExitApproved || env.SessionStatus != protocol.SessionStatusApproved {
 			t.Fatalf("expected exit 0 approved, got %d env=%+v", code, env)
 		}
-		events := readTelemetryEvents(t, f.RepoDir)
+		events := readTelemetryEvents(t, f)
 		if countGuardrails(events, telemetry.GuardrailSpecSourceNotFound) != 1 {
 			t.Fatalf("expected spec_source_not_found guardrail event")
 		}
-		outcomes := readTelemetryOutcomes(t, f.RepoDir)
+		outcomes := readTelemetryOutcomes(t, f)
 		if len(outcomes) != 1 || outcomes[0].SessionID != env.SessionID || outcomes[0].FinalStatus != protocol.SessionStatusApproved {
 			t.Fatalf("unexpected outcomes: %+v", outcomes)
 		}
@@ -847,12 +853,13 @@ func TestStartTelemetryHooksAndAbort(t *testing.T) {
 		code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
 			WorkDir:      f.RepoDir,
 			HomeDir:      f.HomeDir,
+			CRHome:       f.CRHome,
 			Orchestrator: orch,
 		})
 		if code != protocol.ExitRuntimeError {
 			t.Fatalf("expected exit 1, got %d", code)
 		}
-		events := readTelemetryEvents(t, f.RepoDir)
+		events := readTelemetryEvents(t, f)
 		aborted := false
 		for i := range events {
 			if events[i].EventType == telemetry.EventTypeSessionAborted && events[i].SessionAborted != nil {
@@ -874,13 +881,14 @@ func TestStartTelemetryHooksAndAbort(t *testing.T) {
 		code := Execute(t.Context(), []string{"--no-telemetry", "start", "--json"}, nil, &stdout, &stderr, Dependencies{
 			WorkDir:      f.RepoDir,
 			HomeDir:      f.HomeDir,
+			CRHome:       f.CRHome,
 			Orchestrator: orch,
 		})
 		if code != protocol.ExitApproved {
 			t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
 		}
-		if _, err := os.Stat(filepath.Join(f.RepoDir, ".review", "stats")); !os.IsNotExist(err) {
-			t.Fatalf("expected no .review/stats directory when --no-telemetry is set, err=%v", err)
+		if _, err := os.Stat(filepath.Join(f.RepoStateDir(), "stats")); !os.IsNotExist(err) {
+			t.Fatalf("expected no stats directory when --no-telemetry is set, err=%v", err)
 		}
 	})
 }
@@ -911,7 +919,7 @@ func TestReplyArgsBeforeAndAfterSessionIDAndHelp(t *testing.T) {
 
 	// Help flag returns exit 0.
 	var stdout, stderr bytes.Buffer
-	if code := Execute(t.Context(), []string{"reply", "--help"}, nil, &stdout, &stderr, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir}); code != protocol.ExitApproved {
+	if code := Execute(t.Context(), []string{"reply", "--help"}, nil, &stdout, &stderr, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome}); code != protocol.ExitApproved {
 		t.Fatalf("reply --help expected exit 0, got %d", code)
 	}
 
@@ -927,6 +935,7 @@ func TestReplyArgsBeforeAndAfterSessionIDAndHelp(t *testing.T) {
 	code := Execute(t.Context(), []string{"reply", "--input", payloadPath, startEnv.SessionID}, nil, &stdout, &stderr, Dependencies{
 		WorkDir:      f.RepoDir,
 		HomeDir:      f.HomeDir,
+		CRHome:       f.CRHome,
 		Orchestrator: orch,
 	})
 	if code != protocol.ExitApproved {

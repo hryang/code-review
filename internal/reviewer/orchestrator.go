@@ -18,11 +18,11 @@ import (
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/runner"
+	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
 )
 
 const (
-	reviewDirName      = ".review"
 	sessionsDirName    = "sessions"
 	leadRoleName       = "lead_reviewer"
 	lensIDSpec         = "spec"
@@ -69,6 +69,8 @@ type VerificationExecutor interface {
 // OrchestratorOptions configures an Orchestrator instance.
 type OrchestratorOptions struct {
 	HomeDir            string
+	CRHome             string
+	ConfigPath         string
 	Config             *config.Config
 	RunnerFactory      func(name string) (protocol.Runner, error)
 	VerificationRunner VerificationExecutor
@@ -83,6 +85,8 @@ type OrchestratorOptions struct {
 // bounded concurrent fan-out, and a schema-validated Lead Reviewer.
 type Orchestrator struct {
 	homeDir            string
+	crHome             string
+	configPath         string
 	cfg                *config.Config
 	runnerFactory      func(name string) (protocol.Runner, error)
 	verificationRunner VerificationExecutor
@@ -97,6 +101,8 @@ func NewOrchestrator(opts *OrchestratorOptions) *Orchestrator {
 	var o Orchestrator
 	if opts != nil {
 		o.homeDir = opts.HomeDir
+		o.crHome = opts.CRHome
+		o.configPath = opts.ConfigPath
 		if opts.Config != nil {
 			copied := *opts.Config
 			o.cfg = &copied
@@ -112,8 +118,8 @@ func NewOrchestrator(opts *OrchestratorOptions) *Orchestrator {
 		o.runnerFactory = runner.NewByName
 	}
 	if o.cacheRoot == "" {
-		if o.homeDir != "" {
-			o.cacheRoot = filepath.Join(o.homeDir, ".cache", "cr", "lenses")
+		if resolved, err := statefs.ResolveCRHome(o.crHome, o.homeDir); err == nil {
+			o.cacheRoot = filepath.Join(resolved, "cache", "lenses")
 		} else {
 			o.cacheRoot = filepath.Join(os.TempDir(), "cr-lenses")
 		}
@@ -126,6 +132,8 @@ func NewOrchestrator(opts *OrchestratorOptions) *Orchestrator {
 
 type round1Prep struct {
 	repoRoot          string
+	layout            statefs.Layout
+	stateRoot         *statefs.RepoRoot
 	cfg               config.Config
 	rec               *telemetry.Recorder
 	sessionDir        string
@@ -150,6 +158,7 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	if err != nil {
 		return protocol.Round1Result{}, err
 	}
+	defer func() { _ = prep.stateRoot.Close() }()
 
 	reports, runSummaries, runWarnings := o.executeLenses(ctx, &req, prep)
 	warnings := slices.Concat(prep.warnings, runWarnings)
@@ -180,21 +189,28 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 		return protocol.ReplyRoundResult{}, errors.New("repo root is required")
 	}
 	repoRoot := filepath.Clean(req.RepoRoot)
-	cfg, err := o.effectiveConfig(repoRoot)
+	crHome, stateRoot, err := o.openStateRoot(ctx, repoRoot)
 	if err != nil {
 		return protocol.ReplyRoundResult{}, err
 	}
-	rec := telemetry.NewRecorder(repoRoot, cfg.Telemetry, o.noTelemetry, o.stderr, o.now)
+	defer func() { _ = stateRoot.Close() }()
+
+	cfg, err := o.effectiveConfig(crHome)
+	if err != nil {
+		return protocol.ReplyRoundResult{}, err
+	}
+	rec := telemetry.NewRecorder(stateRoot, cfg.Telemetry, o.noTelemetry, o.stderr, o.now)
 
 	docs := memory.DiscoverCanonicalDocs(repoRoot)
-	allPrecedents, _, precErr := memory.LoadPrecedents(repoRoot)
+	allPrecedents, _, precErr := memory.LoadPrecedents(stateRoot, repoRoot)
 	if precErr != nil {
 		return protocol.ReplyRoundResult{}, precErr
 	}
 	matchedPrecedents := matchPrecedentsForFindings(allPrecedents, req.Findings)
 
 	prompt := BuildLeadRound2Prompt(&req, &docs, matchedPrecedents)
-	readOnlyDirs := existingSessionDirs(repoRoot, req.SessionID)
+	layout := stateRoot.Layout()
+	readOnlyDirs := existingSessionDirs(&layout, req.SessionID)
 
 	leadRunnerName := defaultIfEmpty(cfg.LeadReviewer.Runner, config.DefaultRunner)
 	leadRunner, err := o.runnerFactory(leadRunnerName)
@@ -243,19 +259,30 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 
 func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Request) (*round1Prep, error) {
 	repoRoot := filepath.Clean(req.RepoRoot)
-	cfg, err := o.effectiveConfig(repoRoot)
+	crHome, stateRoot, err := o.openStateRoot(ctx, repoRoot)
 	if err != nil {
 		return nil, err
 	}
-	rec := telemetry.NewRecorder(repoRoot, cfg.Telemetry, o.noTelemetry, o.stderr, o.now)
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			_ = stateRoot.Close()
+		}
+	}()
 
-	lenses, err := lens.ResolveAll(repoRoot, o.homeDir, &cfg)
+	cfg, err := o.effectiveConfig(crHome)
+	if err != nil {
+		return nil, err
+	}
+	rec := telemetry.NewRecorder(stateRoot, cfg.Telemetry, o.noTelemetry, o.stderr, o.now)
+
+	lenses, err := lens.ResolveAll(repoRoot, o.homeDir, crHome, &cfg)
 	if err != nil {
 		return nil, err
 	}
 
 	docs := memory.DiscoverCanonicalDocs(repoRoot)
-	allPrecedents, precWarnings, err := memory.LoadPrecedents(repoRoot)
+	allPrecedents, precWarnings, err := memory.LoadPrecedents(stateRoot, repoRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -272,11 +299,12 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 		})
 	}
 
+	layout := stateRoot.Layout()
 	manifest := BuildDiffManifest(req.NetDiff, req.ChangedFiles)
-	sessionDir := filepath.Join(repoRoot, reviewDirName, sessionsDirName, req.SessionID)
+	sessionDir := filepath.Join(layout.WorktreeStateDir, sessionsDirName, req.SessionID)
 	patchPath := ""
 	if req.SessionID != "" {
-		patchPath = filepath.ToSlash(filepath.Join(reviewDirName, sessionsDirName, req.SessionID, "round-1.patch"))
+		patchPath = filepath.Join(sessionDir, "round-1.patch")
 	}
 
 	repoCtx := RepoContextSummary{
@@ -292,8 +320,11 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 	}
 
 	runnable, skipped := o.partitionLenses(rec, req, lenses, specDisc.Found)
+	closeOnErr = false
 	return &round1Prep{
 		repoRoot:          repoRoot,
+		layout:            layout,
+		stateRoot:         stateRoot,
 		cfg:               cfg,
 		rec:               rec,
 		sessionDir:        sessionDir,
@@ -760,7 +791,7 @@ func (o *Orchestrator) runLeadRound1(
 		leadTimeout = config.DefaultLeadTimeout
 	}
 
-	readOnlyDirs := existingSessionDirs(prep.repoRoot, req.SessionID)
+	readOnlyDirs := existingSessionDirs(&prep.layout, req.SessionID)
 	schemaRes, err := runner.RunWithSchemaRetry(ctx, leadRunner, protocol.RunRequest{
 		Role:         leadRoleName,
 		WorkDir:      prep.repoRoot,
@@ -828,11 +859,27 @@ func (*Orchestrator) recordLeadTelemetry(
 	})
 }
 
-func (o *Orchestrator) effectiveConfig(repoRoot string) (config.Config, error) {
+func (o *Orchestrator) openStateRoot(ctx context.Context, repoRoot string) (string, *statefs.RepoRoot, error) {
+	crHome, err := statefs.ResolveCRHome(o.crHome, o.homeDir)
+	if err != nil {
+		return "", nil, err
+	}
+	layout, err := statefs.ResolveLayout(ctx, crHome, repoRoot)
+	if err != nil {
+		return "", nil, err
+	}
+	stateRoot, err := statefs.OpenRepoRoot(layout)
+	if err != nil {
+		return "", nil, err
+	}
+	return crHome, stateRoot, nil
+}
+
+func (o *Orchestrator) effectiveConfig(crHome string) (config.Config, error) {
 	if o.cfg != nil {
 		return *o.cfg, nil
 	}
-	return config.Load(repoRoot, o.homeDir)
+	return config.Load(config.LoadOptions{CRHome: crHome, ConfigPath: o.configPath})
 }
 
 func matchPrecedentsForFindings(all []memory.Precedent, findings []protocol.Finding) []memory.Precedent {
@@ -879,11 +926,11 @@ func normalizeRound2Output(out *protocol.LeadRound2Output) {
 	}
 }
 
-func existingSessionDirs(repoRoot, sessionID string) []string {
-	if sessionID == "" {
+func existingSessionDirs(layout *statefs.Layout, sessionID string) []string {
+	if layout == nil || sessionID == "" || layout.WorktreeStateDir == "" {
 		return nil
 	}
-	dir := filepath.Clean(filepath.Join(repoRoot, reviewDirName, sessionsDirName, sessionID))
+	dir := filepath.Clean(filepath.Join(layout.WorktreeStateDir, sessionsDirName, sessionID))
 	if dirExists(dir) {
 		return []string{dir}
 	}

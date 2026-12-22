@@ -52,9 +52,17 @@ func runReply(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		}
 	}
 
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "reply: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+
 	env, err := session.Reply(ctx, &session.ReplyOptions{
 		RepoRoot:         repoRoot,
 		HomeDir:          deps.HomeDir,
+		CRHome:           crHome,
+		ConfigPath:       deps.ConfigPath,
 		SessionID:        opts.sessionID,
 		Payload:          payload,
 		Orchestrator:     orch,

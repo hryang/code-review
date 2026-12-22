@@ -11,7 +11,6 @@ import (
 )
 
 const (
-	reviewDirName    = ".review"
 	statsDirName     = "stats"
 	precedentsDir    = "precedents"
 	maxCodeLen       = 64
@@ -198,7 +197,7 @@ type SessionAbortedPayload struct {
 	ErrorClass string `json:"error_class"`
 }
 
-// Event represents a single line in .review/stats/events.jsonl.
+// Event represents a single line in CR_HOME stats/events.jsonl.
 // It serializes as a flat JSON object containing the common header plus the
 // whitelist payload matching EventType.
 type Event struct {
@@ -336,7 +335,7 @@ func (e *Event) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Outcome represents a single terminal attribution record in .review/stats/outcomes.jsonl.
+// Outcome represents a single terminal attribution record in CR_HOME stats/outcomes.jsonl.
 type Outcome struct {
 	SchemaVersion              int                    `json:"schema_version"`
 	SessionID                  string                 `json:"session_id"`

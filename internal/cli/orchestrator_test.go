@@ -41,6 +41,7 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: f.RepoDir,
 		HomeDir: f.HomeDir,
+		CRHome:  f.CRHome,
 		Runner:  sr,
 		Now:     func() time.Time { return now },
 	})
@@ -73,6 +74,7 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 
 	// Fix and reply using the default orchestrator (deps.Orchestrator == nil).
 	f.WriteFile("auth/token.go", []byte("package auth\n\n// Valid reports whether t is a non-empty token.\nfunc Valid(t string) bool {\n\treturn t != \"\"\n}\n"))
+	round2State := f.SnapshotRealGitState()
 	payload, err := json.Marshal(protocol.ReplyPayload{
 		Responses: []protocol.FindingResponse{
 			{
@@ -95,6 +97,7 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	replyCode := Execute(t.Context(), []string{"reply", startEnv.SessionID, "--input", "-", "--json"}, bytes.NewReader(payload), &stdout, &stderr, Dependencies{
 		WorkDir: f.RepoDir,
 		HomeDir: f.HomeDir,
+		CRHome:  f.CRHome,
 		Runner:  sr,
 		Now:     func() time.Time { return now.Add(time.Minute) },
 	})
@@ -118,5 +121,6 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 		t.Fatalf("expected F-001 in round 2 prompt")
 	}
 
-	f.AssertWorkspaceUntouched(realState)
+	f.AssertWorkspaceUntouched(round2State)
+	f.AssertGitIndexAndHeadUntouched(realState)
 }

@@ -52,17 +52,25 @@ func runLensList(args []string, stdout, stderr io.Writer, deps *Dependencies) in
 	}
 
 	homeDir := ""
+	configPath := ""
 	if deps != nil {
 		homeDir = deps.HomeDir
+		configPath = deps.ConfigPath
 	}
 
-	cfg, err := config.Load(repoRoot, homeDir)
+	crHome, err := crHomeFromDeps(deps)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "lens list: %v\n", err)
 		return protocol.ExitRuntimeError
 	}
 
-	resolved, err := lens.ResolveAll(repoRoot, homeDir, &cfg)
+	cfg, err := config.Load(config.LoadOptions{CRHome: crHome, ConfigPath: configPath})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "lens list: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+
+	resolved, err := lens.ResolveAll(repoRoot, homeDir, crHome, &cfg)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "lens list: %v\n", err)
 		return protocol.ExitRuntimeError
@@ -121,7 +129,7 @@ func printLensListText(w io.Writer, env *protocol.LensListEnvelope) {
 		for _, line := range warningLines {
 			_, _ = fmt.Fprintln(w, line)
 		}
-		_, _ = fmt.Fprintln(w, "Hint: set \"source: vendored\" in .review/config.yaml to lock affected lenses back to the built-in shell-stripped baseline.")
+		_, _ = fmt.Fprintln(w, "Hint: set \"source: vendored\" in <CR_HOME>/config.yaml (or via --config) to lock affected lenses back to the built-in shell-stripped baseline.")
 	}
 }
 

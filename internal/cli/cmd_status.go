@@ -11,7 +11,7 @@ import (
 	"github.com/hryang/code-review/internal/session"
 )
 
-func runStatus(_ context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
+func runStatus(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
 	reordered := moveFlagsBeforeArgs(args)
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -35,7 +35,13 @@ func runStatus(_ context.Context, args []string, _ io.Reader, stdout, stderr io.
 		return protocol.ExitRuntimeError
 	}
 
-	env, err := session.Status(repoRoot, sessionID)
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "status: %v\n", err)
+		return protocol.ExitRuntimeError
+	}
+
+	env, err := session.Status(ctx, repoRoot, crHome, sessionID)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "status: %v\n", err)
 		return protocol.ExitRuntimeError

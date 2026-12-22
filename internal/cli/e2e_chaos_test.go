@@ -194,6 +194,7 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 		return &Dependencies{
 			WorkDir: f.RepoDir,
 			HomeDir: f.HomeDir,
+			CRHome:  f.CRHome,
 			Runner:  sr,
 			Now:     func() time.Time { return now.Add(offset) },
 		}
@@ -370,13 +371,13 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 		t.Fatalf("step 6 missing escalation candidate in %+v", resolveEnv.CandidatePrecedents)
 	}
 
-	// Step 7: cr precedent accept <id> --json -> promotes to .review/precedents/<id>.md.
+	// Step 7: cr precedent accept <id> --json -> promotes to CR_HOME precedents/<id>.md.
 	out.Reset()
 	errBuf.Reset()
 	if code := Execute(t.Context(), []string{"precedent", "accept", exemptCandID, "--json"}, nil, &out, &errBuf, *deps(45 * time.Second)); code != protocol.ExitApproved {
 		t.Fatalf("step 7 precedent accept exit=%d stderr=%s", code, errBuf.String())
 	}
-	promotedPath := filepath.Join(f.RepoDir, ".review", "precedents", exemptCandID+".md")
+	promotedPath := filepath.Join(f.RepoStateDir(), "precedents", exemptCandID+".md")
 	if _, err := os.Stat(promotedPath); err != nil {
 		t.Fatalf("step 7 promoted precedent missing at %s: %v", promotedPath, err)
 	}
@@ -426,7 +427,7 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 	}
 
 	// Verify invariants: real .git/index & HEAD untouched; zero cr-verify-* leftovers.
-	f.AssertWorkspaceUntouched(realState)
+	f.AssertGitIndexAndHeadUntouched(realState)
 	for _, dir := range verifyDirs {
 		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("ephemeral verification dir leaked: %s (err=%v)", dir, err)
@@ -440,13 +441,13 @@ func TestChaosFaultInjections(t *testing.T) {
 		f.WriteFile("app.go", []byte("package main\nfunc f() {}\n"))
 		sr := defaultCleanScriptedRunner()
 		var out, errBuf bytes.Buffer
-		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: sr}); code != protocol.ExitApproved {
+		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr}); code != protocol.ExitApproved {
 			t.Fatalf("seed start exit=%d stderr=%s", code, errBuf.String())
 		}
 		var env protocol.SessionEnvelope
 		_ = json.Unmarshal(out.Bytes(), &env)
 
-		lock, err := session.AcquireLock(f.RepoDir)
+		lock, err := session.AcquireLock(f.OpenRepoRoot())
 		if err != nil {
 			t.Fatalf("acquire winner lock: %v", err)
 		}
@@ -454,7 +455,7 @@ func TestChaosFaultInjections(t *testing.T) {
 
 		out.Reset()
 		errBuf.Reset()
-		code := Execute(t.Context(), []string{"reply", env.SessionID, "--input", "-", "--json"}, bytes.NewReader([]byte(`{"responses":[]}`)), &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: sr})
+		code := Execute(t.Context(), []string{"reply", env.SessionID, "--input", "-", "--json"}, bytes.NewReader([]byte(`{"responses":[]}`)), &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr})
 		if code != protocol.ExitRuntimeError || !strings.Contains(errBuf.String(), "already running") {
 			t.Fatalf("expected exit 1 lock contention, got exit=%d stderr=%s", code, errBuf.String())
 		}
@@ -473,14 +474,14 @@ func TestChaosFaultInjections(t *testing.T) {
 		})
 
 		var out, errBuf bytes.Buffer
-		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: sr}); code != protocol.ExitChangesRequested {
+		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr}); code != protocol.ExitChangesRequested {
 			t.Fatalf("start exit=%d stderr=%s", code, errBuf.String())
 		}
 		var startEnv protocol.SessionEnvelope
 		_ = json.Unmarshal(out.Bytes(), &startEnv)
 
 		// Drop a corrupt stray temp file mimicking a crash before rename.
-		strayTmp := filepath.Join(session.Dir(f.RepoDir, startEnv.SessionID), "session.json.tmp-crash")
+		strayTmp := filepath.Join(session.Dir(f.OpenRepoRoot(), startEnv.SessionID), "session.json.tmp-crash")
 		if err := os.WriteFile(strayTmp, []byte("{corrupt"), 0o600); err != nil {
 			t.Fatalf("write stray tmp: %v", err)
 		}
@@ -488,7 +489,7 @@ func TestChaosFaultInjections(t *testing.T) {
 		// Next cr reply ignores the stray temp file and completes cleanly.
 		reply := mustReply(t, startEnv.SessionID, protocol.ReplyPayload{
 			Responses: []protocol.FindingResponse{{FindingID: "F-001", Action: protocol.ReplyActionFix, Summary: "fixed"}},
-		}, &Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: sr}, protocol.ExitApproved)
+		}, &Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr}, protocol.ExitApproved)
 		if reply.SessionStatus != protocol.SessionStatusApproved {
 			t.Fatalf("expected APPROVED after crash recovery, got %+v", reply)
 		}
@@ -514,7 +515,7 @@ func TestChaosFaultInjections(t *testing.T) {
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Err: context.Canceled})
 
 		var out, errBuf bytes.Buffer
-		code := Execute(ctx, []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: sr})
+		code := Execute(ctx, []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr})
 		if code != protocol.ExitRuntimeError {
 			t.Fatalf("expected exit 1 on context cancel, got %d", code)
 		}
@@ -523,7 +524,7 @@ func TestChaosFaultInjections(t *testing.T) {
 				t.Fatalf("expected verify temp dir destroyed after cancel, err=%v", err)
 			}
 		}
-		eventsRaw, err := os.ReadFile(filepath.Join(f.RepoDir, ".review", "stats", telemetry.EventsFileName))
+		eventsRaw, err := os.ReadFile(filepath.Join(f.RepoStateDir(), "stats", telemetry.EventsFileName))
 		if err != nil {
 			t.Fatalf("expected events.jsonl with session_aborted: %v", err)
 		}
@@ -547,7 +548,7 @@ func TestChaosFaultInjections(t *testing.T) {
 		})
 
 		var out, errBuf bytes.Buffer
-		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: srPartial}); code != protocol.ExitApproved {
+		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: srPartial}); code != protocol.ExitApproved {
 			t.Fatalf("partial failure should still succeed, got exit=%d stderr=%s", code, errBuf.String())
 		}
 		var env protocol.SessionEnvelope
@@ -563,7 +564,7 @@ func TestChaosFaultInjections(t *testing.T) {
 		}
 		out.Reset()
 		errBuf.Reset()
-		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: srAll}); code != protocol.ExitRuntimeError {
+		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: srAll}); code != protocol.ExitRuntimeError {
 			t.Fatalf("all lenses failed should return exit 1, got %d", code)
 		}
 	})
@@ -577,10 +578,10 @@ func TestChaosFaultInjections(t *testing.T) {
 		srOK.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{not-json`)}})
 		srOK.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
 		var out, errBuf bytes.Buffer
-		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f1.RepoDir, HomeDir: f1.HomeDir, Runner: srOK}); code != protocol.ExitApproved {
+		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f1.RepoDir, HomeDir: f1.HomeDir, CRHome: f1.CRHome, Runner: srOK}); code != protocol.ExitApproved {
 			t.Fatalf("expected retry success exit 0, got %d stderr=%s", code, errBuf.String())
 		}
-		raw1, _ := os.ReadFile(filepath.Join(f1.RepoDir, ".review", "stats", telemetry.EventsFileName))
+		raw1, _ := os.ReadFile(filepath.Join(f1.RepoStateDir(), "stats", telemetry.EventsFileName))
 		if !strings.Contains(string(raw1), string(telemetry.RunnerStatusSchemaRetryOK)) {
 			t.Fatalf("expected schema_retry_ok in events.jsonl:\n%s", raw1)
 		}
@@ -593,10 +594,10 @@ func TestChaosFaultInjections(t *testing.T) {
 		srFail.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{still-bad`)}})
 		out.Reset()
 		errBuf.Reset()
-		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f2.RepoDir, HomeDir: f2.HomeDir, Runner: srFail}); code != protocol.ExitRuntimeError {
+		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f2.RepoDir, HomeDir: f2.HomeDir, CRHome: f2.CRHome, Runner: srFail}); code != protocol.ExitRuntimeError {
 			t.Fatalf("expected exit 1 after 2x malformed JSON, got %d", code)
 		}
-		raw2, _ := os.ReadFile(filepath.Join(f2.RepoDir, ".review", "stats", telemetry.EventsFileName))
+		raw2, _ := os.ReadFile(filepath.Join(f2.RepoStateDir(), "stats", telemetry.EventsFileName))
 		if !strings.Contains(string(raw2), string(telemetry.RunnerStatusSchemaRetryFailed)) {
 			t.Fatalf("expected schema_retry_failed in events.jsonl:\n%s", raw2)
 		}
@@ -605,7 +606,7 @@ func TestChaosFaultInjections(t *testing.T) {
 	t.Run("6_readonly_stats_dir_non_blocking_warning", func(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
 		f.WriteFile("a.go", []byte("package main\nfunc a() {}\n"))
-		statsDir := filepath.Join(f.RepoDir, ".review", "stats")
+		statsDir := filepath.Join(f.RepoStateDir(), "stats")
 		if err := os.MkdirAll(statsDir, 0o750); err != nil {
 			t.Fatalf("mkdir stats dir: %v", err)
 		}
@@ -618,12 +619,12 @@ func TestChaosFaultInjections(t *testing.T) {
 
 		sr := defaultCleanScriptedRunner()
 		var out, errBuf bytes.Buffer
-		code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: sr})
+		code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr})
 		if code != protocol.ExitApproved {
 			t.Fatalf("expected exit 0 preserved with readonly stats dir, got %d stderr=%s", code, errBuf.String())
 		}
 		if errBuf.Len() == 0 {
-			t.Fatalf("expected non-empty stderr warning when .review/stats is readonly")
+			t.Fatalf("expected non-empty stderr warning when stats dir is readonly")
 		}
 	})
 
@@ -635,7 +636,7 @@ func TestChaosFaultInjections(t *testing.T) {
 
 		sr := defaultCleanScriptedRunner()
 		var out, errBuf bytes.Buffer
-		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: sr}); code != protocol.ExitApproved {
+		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr}); code != protocol.ExitApproved {
 			t.Fatalf("start exit=%d stderr=%s", code, errBuf.String())
 		}
 		var env protocol.SessionEnvelope
@@ -649,7 +650,7 @@ func TestChaosFaultInjections(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
 		sr := testutil.NewScriptedRunner()
 		var out, errBuf bytes.Buffer
-		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, Runner: sr}); code != protocol.ExitApproved {
+		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr}); code != protocol.ExitApproved {
 			t.Fatalf("empty diff expected exit 0, got %d stderr=%s", code, errBuf.String())
 		}
 		var env protocol.SessionEnvelope

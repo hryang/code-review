@@ -13,17 +13,20 @@ import (
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/snapshot"
+	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
 )
 
 // DraftCandidateFn drafts a Precedent candidate from a Lead Reviewer nomination
 // without introducing a circular dependency on internal/memory.
-type DraftCandidateFn func(repoRoot string, nom protocol.LeadPrecedentNomination, findingID, sessionID string) (protocol.CandidatePrecedent, error)
+type DraftCandidateFn func(root *statefs.RepoRoot, nom protocol.LeadPrecedentNomination, findingID, sessionID string) (protocol.CandidatePrecedent, error)
 
 // ReplyOptions configures a multi-round reply step executed via Reply.
 type ReplyOptions struct {
 	RepoRoot         string
 	HomeDir          string
+	CRHome           string
+	ConfigPath       string
 	SessionID        string
 	Payload          protocol.ReplyPayload
 	Orchestrator     protocol.ReviewOrchestrator
@@ -98,21 +101,14 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 		nowFn = time.Now
 	}
 
-	lock, err := AcquireLock(root)
+	senv, err := openLockedSessionEnv(ctx, root, opts.CRHome, opts.HomeDir, opts.ConfigPath, opts.NoTelemetry, opts.Stderr, nowFn)
 	if err != nil {
 		return protocol.SessionEnvelope{}, err
 	}
-	defer func() {
-		_ = lock.Release()
-	}()
+	defer senv.close()
+	stateRoot, cfg, rec := senv.stateRoot, senv.cfg, senv.rec
 
-	cfg, err := config.Load(root, opts.HomeDir)
-	if err != nil {
-		return protocol.SessionEnvelope{}, err
-	}
-	rec := telemetry.NewRecorder(root, cfg.Telemetry, opts.NoTelemetry, opts.Stderr, nowFn)
-
-	state, err := Load(root, opts.SessionID)
+	state, err := Load(stateRoot, opts.SessionID)
 	if err != nil {
 		return protocol.SessionEnvelope{}, err
 	}
@@ -138,7 +134,7 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 
 	preflight := applyPreflightGates(rec, state.SessionID, nextRound, findingByID, opts.Payload.Responses)
 
-	captured, abortCode, err := captureReplySnapshot(ctx, root, state, nextRound, cfg.Session.MaxUntrackedFileBytes, nowFn)
+	captured, abortCode, err := captureReplySnapshot(ctx, stateRoot, root, state, nextRound, cfg.Session.MaxUntrackedFileBytes, nowFn)
 	if err != nil {
 		abortClass = abortCode
 		return protocol.SessionEnvelope{}, err
@@ -146,7 +142,7 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 
 	escalateReasons := append([]string(nil), preflight.escalateReasons...)
 	if len(preflight.eligible) > 0 {
-		updateReasons, replyAbort, replyErr := runEligibleReplyRound(ctx, root, rec, opts, state, findingByID, &preflight, &captured)
+		updateReasons, replyAbort, replyErr := runEligibleReplyRound(ctx, stateRoot, root, rec, opts, state, findingByID, &preflight, &captured)
 		if replyErr != nil {
 			abortClass = replyAbort
 			return protocol.SessionEnvelope{}, replyErr
@@ -166,7 +162,7 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 
 	endedAt := nowFn().UTC()
 	state.UpdatedAt = endedAt
-	if err = Save(root, state); err != nil {
+	if err = Save(stateRoot, state); err != nil {
 		abortClass = abortStateSaveFailed
 		return protocol.SessionEnvelope{}, err
 	}
@@ -185,7 +181,9 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 		rec.RecordOutcome(BuildOutcome(state, endedAt))
 	}
 
-	return ToEnvelope(state), nil
+	out := ToEnvelope(state)
+	out.Warnings = withLiveUnpromotedWarning(stateRoot, root, out.Warnings)
+	return out, nil
 }
 
 type replySnapshot struct {
@@ -198,6 +196,7 @@ type replySnapshot struct {
 
 func captureReplySnapshot(
 	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
 	root string,
 	state *State,
 	nextRound int,
@@ -205,7 +204,7 @@ func captureReplySnapshot(
 	nowFn func() time.Time,
 ) (replySnapshot, string, error) {
 	prevTreeSHA := previousTreeSHA(state)
-	sessionDir := Dir(root, state.SessionID)
+	sessionDir := Dir(stateRoot, state.SessionID)
 	snapStart := nowFn()
 	snap, err := snapshot.Capture(ctx, snapshot.CaptureOptions{
 		RepoRoot:              root,
@@ -226,7 +225,7 @@ func captureReplySnapshot(
 	}
 	snapshotMs := elapsedMs(nowFn().Sub(snapStart))
 
-	if _, _, err = WritePatch(root, state.SessionID, nextRound, netDiff.Patch, deltaDiff.Patch); err != nil {
+	if _, _, err = WritePatch(stateRoot, state.SessionID, nextRound, netDiff.Patch, deltaDiff.Patch); err != nil {
 		return replySnapshot{}, abortPatchWriteFailed, err
 	}
 
@@ -250,6 +249,7 @@ func captureReplySnapshot(
 
 func runEligibleReplyRound(
 	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
 	root string,
 	rec *telemetry.Recorder,
 	opts *ReplyOptions,
@@ -280,7 +280,7 @@ func runEligibleReplyRound(
 
 	mergeReplyMetadata(state, &res)
 	updateReasons := applyFindingUpdates(
-		root,
+		stateRoot,
 		state,
 		findingByID,
 		preflight.eligibleByID,
@@ -433,7 +433,7 @@ func hasNonEmptyEvidenceRef(refs []string) bool {
 }
 
 func applyFindingUpdates(
-	repoRoot string,
+	stateRoot *statefs.RepoRoot,
 	state *State,
 	findingByID map[string]*protocol.Finding,
 	eligibleByID map[string]protocol.FindingResponse,
@@ -465,7 +465,7 @@ func applyFindingUpdates(
 		setReviewerNote(f, upd.ReviewerNote)
 		switch resp.Action {
 		case protocol.ReplyActionRebut:
-			reasons := applyRebutUpdate(repoRoot, state, f, upd, draftFn)
+			reasons := applyRebutUpdate(stateRoot, state, f, upd, draftFn)
 			escalateReasons = append(escalateReasons, reasons...)
 		case protocol.ReplyActionFix:
 			reasons := applyFixUpdate(f, upd)
@@ -478,7 +478,7 @@ func applyFindingUpdates(
 }
 
 func applyRebutUpdate(
-	repoRoot string,
+	stateRoot *statefs.RepoRoot,
 	state *State,
 	f *protocol.Finding,
 	upd *protocol.LeadFindingUpdate,
@@ -487,7 +487,7 @@ func applyRebutUpdate(
 	if upd.NextStatus == protocol.FindingStatusRebuttalAccepted {
 		f.Status = protocol.FindingStatusRebuttalAccepted
 		if upd.NominatePrecedent != nil && draftFn != nil {
-			cand, err := draftFn(repoRoot, *upd.NominatePrecedent, f.ID, state.SessionID)
+			cand, err := draftFn(stateRoot, *upd.NominatePrecedent, f.ID, state.SessionID)
 			if err != nil {
 				state.Warnings = append(state.Warnings, protocol.Warning{
 					Code:    "candidate_draft_failed",

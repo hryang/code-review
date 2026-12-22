@@ -4,16 +4,23 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
-// Version is the current CLI version string.
-const Version = "0.1.0-dev"
+// Version, Commit, and BuildDate are populated at build time via -ldflags.
+var (
+	Version   = "0.1.0-dev"
+	Commit    = "unknown"
+	BuildDate = "unknown"
+)
 
 const (
 	flagHelp = "--help"
@@ -22,12 +29,15 @@ const (
 
 // Dependencies bundles injectable runtime dependencies for CLI execution and testing.
 type Dependencies struct {
-	WorkDir      string
-	HomeDir      string
-	Runner       protocol.Runner
-	Orchestrator protocol.ReviewOrchestrator
-	NoTelemetry  bool
-	Now          func() time.Time
+	WorkDir       string
+	HomeDir       string
+	CRHome        string
+	ConfigPath    string
+	Runner        protocol.Runner
+	RunnerFactory func(name string) (protocol.Runner, error)
+	Orchestrator  protocol.ReviewOrchestrator
+	NoTelemetry   bool
+	Now           func() time.Time
 }
 
 // DefaultDependencies returns runtime Dependencies populated from the host process environment.
@@ -40,10 +50,16 @@ func DefaultDependencies() Dependencies {
 	if err != nil {
 		home = ""
 	}
+	crHome, err := statefs.ResolveCRHome("", home)
+	if err != nil {
+		crHome = ""
+	}
 	return Dependencies{
-		WorkDir: wd,
-		HomeDir: home,
-		Now:     time.Now,
+		WorkDir:    wd,
+		HomeDir:    home,
+		CRHome:     crHome,
+		ConfigPath: strings.TrimSpace(os.Getenv("CR_CONFIG")),
+		Now:        time.Now,
 	}
 }
 
@@ -68,9 +84,16 @@ func Execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		deps.Now = time.Now
 	}
 
-	filtered, noTelemetry := extractGlobalNoTelemetry(args)
+	filtered, noTelemetry, configPath, parseErr := extractGlobalFlags(args)
+	if parseErr != nil {
+		_, _ = fmt.Fprintf(stderr, "cr: %v\n", parseErr)
+		return protocol.ExitRuntimeError
+	}
 	if noTelemetry {
 		deps.NoTelemetry = true
+	}
+	if configPath != "" {
+		deps.ConfigPath = configPath
 	}
 
 	if len(filtered) == 0 {
@@ -99,36 +122,56 @@ func Execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	return handler(ctx, cmdArgs, stdin, stdout, stderr, &deps)
 }
 
-func extractGlobalNoTelemetry(args []string) ([]string, bool) {
-	filtered := make([]string, 0, len(args))
-	noTelemetry := false
+func extractGlobalFlags(args []string) (filtered []string, noTelemetry bool, configPath string, err error) {
+	filtered = make([]string, 0, len(args))
 	afterDoubleDash := false
 
-	for _, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if afterDoubleDash {
 			filtered = append(filtered, arg)
 			continue
 		}
-		if arg == "--" {
+		switch {
+		case arg == "--":
 			afterDoubleDash = true
 			filtered = append(filtered, arg)
-			continue
-		}
-		if arg == "--no-telemetry" {
+		case arg == "--no-telemetry":
 			noTelemetry = true
-			continue
+		case arg == "--config":
+			if i+1 >= len(args) {
+				return nil, false, "", errors.New("flag --config requires a value (<path>)")
+			}
+			i++
+			configPath = args[i]
+		case strings.HasPrefix(arg, "--config="):
+			val := strings.TrimPrefix(arg, "--config=")
+			if strings.TrimSpace(val) == "" {
+				return nil, false, "", errors.New("flag --config requires a non-empty path")
+			}
+			configPath = val
+		default:
+			filtered = append(filtered, arg)
 		}
-		filtered = append(filtered, arg)
 	}
 
-	return filtered, noTelemetry
+	return filtered, noTelemetry, configPath, nil
+}
+
+func crHomeFromDeps(deps *Dependencies) (string, error) {
+	var explicit, home string
+	if deps != nil {
+		explicit = deps.CRHome
+		home = deps.HomeDir
+	}
+	return statefs.ResolveCRHome(explicit, home)
 }
 
 func printRootHelp(w io.Writer) {
 	_, _ = fmt.Fprintf(w, `cr - multi-lens, multi-round local code review CLI
 
 Usage:
-  cr [--no-telemetry] <command> [flags]
+  cr [--config <path>] [--no-telemetry] <command> [flags]
 
 Commands:
   guide       Print the Author Agent protocol guide (--json for structured output)
@@ -143,7 +186,8 @@ Commands:
   version     Print CLI version and schema version
 
 Global Flags:
-  --no-telemetry  Disable local telemetry writes for this invocation
-  -h, --help      Show help
+  --config <path>  Explicit path to config YAML (overrides CR_CONFIG and <CR_HOME>/config.yaml)
+  --no-telemetry   Disable local telemetry writes for this invocation
+  -h, --help       Show help
 `)
 }

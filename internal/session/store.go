@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/snapshot"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 const stateFileName = "session.json"
@@ -50,18 +52,26 @@ type State struct {
 	UpdatedAt             time.Time                     `json:"updated_at"`
 }
 
-// Dir returns the local directory path for the given session ID.
-func Dir(repoRoot, sessionID string) string {
-	return filepath.Clean(filepath.Join(repoRoot, reviewDirName, sessionsDirName, sessionID))
+// Rel returns the RepoStateDir-relative path for the given session ID.
+func Rel(root *statefs.RepoRoot, sessionID string) string {
+	return root.WorktreeRel(sessionsDirName, sessionID)
+}
+
+// Dir returns the absolute CR_HOME directory path for the given session ID.
+func Dir(root *statefs.RepoRoot, sessionID string) string {
+	return filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(Rel(root, sessionID)))
 }
 
 // NewSessionID generates a sequential session ID in the form sess_YYYYMMDD_NN.
-func NewSessionID(repoRoot string, now time.Time) (string, error) {
+func NewSessionID(root *statefs.RepoRoot, now time.Time) (string, error) {
+	if root == nil {
+		return "", errors.New("statefs repo root is required")
+	}
 	prefix := fmt.Sprintf("sess_%s_", now.UTC().Format("20060102"))
-	sessionsDir := filepath.Join(filepath.Clean(repoRoot), reviewDirName, sessionsDirName)
-	entries, err := os.ReadDir(sessionsDir)
+	sessionsRel := root.WorktreeRel(sessionsDirName)
+	entries, err := root.ReadDir(sessionsRel)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("read sessions dir %s: %w", sessionsDir, err)
+		return "", fmt.Errorf("read sessions dir %s: %w", sessionsRel, err)
 	}
 
 	maxSeq := 0
@@ -82,19 +92,16 @@ func NewSessionID(repoRoot string, now time.Time) (string, error) {
 	return fmt.Sprintf("%s%02d", prefix, maxSeq+1), nil
 }
 
-// Save atomically persists state to .review/sessions/<session-id>/session.json
-// using a same-directory temporary file and os.Rename.
-func Save(repoRoot string, state *State) error {
+// Save atomically persists state to worktrees/<wt-hash8>/sessions/<session-id>/session.json.
+func Save(root *statefs.RepoRoot, state *State) error {
+	if root == nil {
+		return errors.New("statefs repo root is required")
+	}
 	if state == nil {
 		return errors.New("session state is nil")
 	}
 	if err := validateSessionID(state.SessionID); err != nil {
 		return err
-	}
-
-	dir := Dir(repoRoot, state.SessionID)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("create session dir %s: %w", dir, err)
 	}
 
 	data, err := json.MarshalIndent(state, "", "  ")
@@ -103,17 +110,20 @@ func Save(repoRoot string, state *State) error {
 	}
 	data = append(data, '\n')
 
-	dest := filepath.Join(dir, stateFileName)
-	return writeFileAtomic(dest, data)
+	destRel := path.Join(Rel(root, state.SessionID), stateFileName)
+	return root.WriteFileAtomic(destRel, data, 0o600)
 }
 
 // Load reads and parses session.json for the specified sessionID.
-func Load(repoRoot, sessionID string) (*State, error) {
+func Load(root *statefs.RepoRoot, sessionID string) (*State, error) {
+	if root == nil {
+		return nil, ErrSessionNotFound
+	}
 	if err := validateSessionID(sessionID); err != nil {
 		return nil, err
 	}
-	dest := filepath.Clean(filepath.Join(Dir(repoRoot, sessionID), stateFileName))
-	data, err := os.ReadFile(dest)
+	destRel := path.Join(Rel(root, sessionID), stateFileName)
+	data, err := root.ReadFile(destRel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
@@ -129,14 +139,17 @@ func Load(repoRoot, sessionID string) (*State, error) {
 }
 
 // LoadLatest returns the most recently updated persisted Review Session.
-func LoadLatest(repoRoot string) (*State, error) {
-	sessionsDir := filepath.Clean(filepath.Join(repoRoot, reviewDirName, sessionsDirName))
-	entries, err := os.ReadDir(sessionsDir)
+func LoadLatest(root *statefs.RepoRoot) (*State, error) {
+	if root == nil {
+		return nil, ErrSessionNotFound
+	}
+	sessionsRel := root.WorktreeRel(sessionsDirName)
+	entries, err := root.ReadDir(sessionsRel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrSessionNotFound
 		}
-		return nil, fmt.Errorf("read sessions dir %s: %w", sessionsDir, err)
+		return nil, fmt.Errorf("read sessions dir %s: %w", sessionsRel, err)
 	}
 
 	var latest *State
@@ -144,7 +157,7 @@ func LoadLatest(repoRoot string) (*State, error) {
 		if !entry.IsDir() {
 			continue
 		}
-		st, loadErr := Load(repoRoot, entry.Name())
+		st, loadErr := Load(root, entry.Name())
 		if loadErr != nil {
 			if errors.Is(loadErr, ErrSessionNotFound) {
 				continue
@@ -162,8 +175,11 @@ func LoadLatest(repoRoot string) (*State, error) {
 }
 
 // WritePatch atomically writes round-<k>.patch and, when round >= 2,
-// round-<k>.delta.patch inside the session directory.
-func WritePatch(repoRoot, sessionID string, round int, netDiff, deltaDiff string) (netPath, deltaPath string, err error) {
+// round-<k>.delta.patch inside the session directory under CR_HOME.
+func WritePatch(root *statefs.RepoRoot, sessionID string, round int, netDiff, deltaDiff string) (netPath, deltaPath string, err error) {
+	if root == nil {
+		return "", "", errors.New("statefs repo root is required")
+	}
 	if err := validateSessionID(sessionID); err != nil {
 		return "", "", err
 	}
@@ -171,21 +187,19 @@ func WritePatch(repoRoot, sessionID string, round int, netDiff, deltaDiff string
 		return "", "", fmt.Errorf("invalid round number %d", round)
 	}
 
-	dir := Dir(repoRoot, sessionID)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return "", "", fmt.Errorf("create session dir %s: %w", dir, err)
-	}
-
-	netPath = filepath.Join(dir, fmt.Sprintf("round-%d.patch", round))
-	if err := writeFileAtomic(netPath, []byte(netDiff)); err != nil {
+	sessRel := Rel(root, sessionID)
+	netRel := path.Join(sessRel, fmt.Sprintf("round-%d.patch", round))
+	if err := root.WriteFileAtomic(netRel, []byte(netDiff), 0o600); err != nil {
 		return "", "", err
 	}
+	netPath = filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(netRel))
 
 	if round >= 2 {
-		deltaPath = filepath.Join(dir, fmt.Sprintf("round-%d.delta.patch", round))
-		if err := writeFileAtomic(deltaPath, []byte(deltaDiff)); err != nil {
+		deltaRel := path.Join(sessRel, fmt.Sprintf("round-%d.delta.patch", round))
+		if err := root.WriteFileAtomic(deltaRel, []byte(deltaDiff), 0o600); err != nil {
 			return "", "", err
 		}
+		deltaPath = filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(deltaRel))
 	}
 	return netPath, deltaPath, nil
 }
@@ -278,42 +292,5 @@ func validateSessionID(id string) error {
 	if id == "" || strings.Contains(id, "/") || strings.Contains(id, `\`) || strings.Contains(id, "..") {
 		return fmt.Errorf("invalid session id %q", id)
 	}
-	return nil
-}
-
-func writeFileAtomic(destPath string, data []byte) error {
-	cleanDest := filepath.Clean(destPath)
-	dir := filepath.Dir(cleanDest)
-	tmp, err := os.CreateTemp(dir, filepath.Base(cleanDest)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file %s: %w", tmpName, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync temp file %s: %w", tmpName, err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, cleanDest); err != nil {
-		return fmt.Errorf("rename %s to %s: %w", tmpName, cleanDest, err)
-	}
-	cleanup = false
 	return nil
 }

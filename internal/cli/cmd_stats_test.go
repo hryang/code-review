@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/telemetry"
 	"github.com/hryang/code-review/internal/testutil"
@@ -27,6 +28,7 @@ func TestStatsEmptyRepo(t *testing.T) {
 		code := Execute(t.Context(), []string{"stats"}, nil, &stdout, &stderr, Dependencies{
 			WorkDir: fx.RepoDir,
 			HomeDir: fx.HomeDir,
+			CRHome:  fx.CRHome,
 		})
 		if code != protocol.ExitApproved {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
@@ -44,6 +46,7 @@ func TestStatsEmptyRepo(t *testing.T) {
 		code := Execute(t.Context(), []string{"stats", "--json"}, nil, &stdout, &stderr, Dependencies{
 			WorkDir: fx.RepoDir,
 			HomeDir: fx.HomeDir,
+			CRHome:  fx.CRHome,
 		})
 		if code != protocol.ExitApproved {
 			t.Fatalf("exit code = %d, want 0; stderr=%s", code, stderr.String())
@@ -78,7 +81,7 @@ func TestTelemetryDualStreamPrivacyAndGitIgnore(t *testing.T) {
 	)
 
 	var warnBuf bytes.Buffer
-	rec := telemetry.NewRecorder(fx.RepoDir, config.TelemetryConfig{
+	rec := telemetry.NewRecorder(fx.OpenRepoRoot(), config.TelemetryConfig{
 		Enabled:      true,
 		MaxFileBytes: config.DefaultTelemetryMaxFileBytes,
 	}, false, &warnBuf, func() time.Time { return baseTime })
@@ -145,8 +148,8 @@ func TestTelemetryDualStreamPrivacyAndGitIgnore(t *testing.T) {
 		t.Fatalf("unexpected telemetry warning: %s", warnBuf.String())
 	}
 
-	eventsPath := filepath.Join(fx.RepoDir, ".review", "stats", telemetry.EventsFileName)
-	outcomesPath := filepath.Join(fx.RepoDir, ".review", "stats", telemetry.OutcomesFileName)
+	eventsPath := filepath.Join(fx.RepoStateDir(), "stats", telemetry.EventsFileName)
+	outcomesPath := filepath.Join(fx.RepoStateDir(), "stats", telemetry.OutcomesFileName)
 
 	eventsData, err := os.ReadFile(eventsPath)
 	if err != nil {
@@ -189,12 +192,7 @@ func TestTelemetryDualStreamPrivacyAndGitIgnore(t *testing.T) {
 		t.Errorf("expected flat JSON without nested round_lifecycle object: %s", lines[0])
 	}
 
-	// Ensure .review/stats/ is ignored by Git.
-	status := fx.RunGit("status", "--porcelain")
-	if strings.Contains(status, "stats") {
-		t.Fatalf("expected .review/stats/ to be git-ignored, got status:\n%s", status)
-	}
-
+	// Ensure zero repo writes.
 	fx.AssertWorkspaceUntouched(snap)
 }
 
@@ -202,15 +200,15 @@ func TestTelemetryDisabledAndReadOnlyWarning(t *testing.T) {
 	t.Run("no-telemetry flag disables writes", func(t *testing.T) {
 		fx := testutil.NewRepoFixture(t)
 		var warn bytes.Buffer
-		rec := telemetry.NewRecorder(fx.RepoDir, config.TelemetryConfig{
+		rec := telemetry.NewRecorder(fx.OpenRepoRoot(), config.TelemetryConfig{
 			Enabled:      true,
 			MaxFileBytes: 1024,
 		}, true, &warn, time.Now)
 		rec.RecordRoundLifecycle("s1", 1, &telemetry.RoundLifecyclePayload{Phase: telemetry.PhaseStart})
 		rec.RecordOutcome(&telemetry.Outcome{SessionID: "s1", FinalStatus: protocol.SessionStatusApproved})
 
-		if _, err := os.Stat(filepath.Join(fx.RepoDir, ".review", "stats")); !os.IsNotExist(err) {
-			t.Fatalf("expected no .review/stats/ directory when noTelemetry=true, err=%v", err)
+		if _, err := os.Stat(filepath.Join(fx.RepoStateDir(), "stats")); !os.IsNotExist(err) {
+			t.Fatalf("expected no stats directory when noTelemetry=true, err=%v", err)
 		}
 		if warn.Len() != 0 {
 			t.Fatalf("expected no warning, got %q", warn.String())
@@ -220,30 +218,28 @@ func TestTelemetryDisabledAndReadOnlyWarning(t *testing.T) {
 	t.Run("enabled false disables writes", func(t *testing.T) {
 		fx := testutil.NewRepoFixture(t)
 		var warn bytes.Buffer
-		rec := telemetry.NewRecorder(fx.RepoDir, config.TelemetryConfig{
+		rec := telemetry.NewRecorder(fx.OpenRepoRoot(), config.TelemetryConfig{
 			Enabled:      false,
 			MaxFileBytes: 1024,
 		}, false, &warn, time.Now)
 		rec.RecordGuardrail("s1", 1, telemetry.GuardrailPayload{Guardrail: telemetry.GuardrailSpecSourceNotFound, Count: 1})
 
-		if _, err := os.Stat(filepath.Join(fx.RepoDir, ".review", "stats")); !os.IsNotExist(err) {
-			t.Fatalf("expected no .review/stats/ directory when enabled=false, err=%v", err)
+		if _, err := os.Stat(filepath.Join(fx.RepoStateDir(), "stats")); !os.IsNotExist(err) {
+			t.Fatalf("expected no stats directory when enabled=false, err=%v", err)
 		}
 	})
 
 	t.Run("read-only stats path emits single stderr warning without failing", func(t *testing.T) {
 		fx := testutil.NewRepoFixture(t)
-		if err := config.EnsureLocalGitignore(fx.RepoDir); err != nil {
-			t.Fatalf("ensure gitignore: %v", err)
-		}
-		statsDir := filepath.Join(fx.RepoDir, ".review", "stats")
-		// Create a regular file at .review/stats so MkdirAll fails cleanly even under root.
+		rr := fx.OpenRepoRoot()
+		statsDir := filepath.Join(rr.Layout().RepoStateDir, "stats")
+		// Create a regular file at stats so MkdirAll fails cleanly even under root.
 		if err := os.WriteFile(statsDir, []byte("blocked"), 0o400); err != nil {
 			t.Fatalf("create blocking file: %v", err)
 		}
 
 		var warn bytes.Buffer
-		rec := telemetry.NewRecorder(fx.RepoDir, config.TelemetryConfig{
+		rec := telemetry.NewRecorder(fx.OpenRepoRoot(), config.TelemetryConfig{
 			Enabled:      true,
 			MaxFileBytes: 1024,
 		}, false, &warn, time.Now)
@@ -267,7 +263,7 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 	// Write s1 and s2(v1), then set MaxFileBytes to the exact file size so the
 	// next write triggers exactly one rotation: s1+s2(v1) -> .1, s2(v2)+s3 -> active.
 	var warn bytes.Buffer
-	rec := telemetry.NewRecorder(fx.RepoDir, config.TelemetryConfig{
+	rec := telemetry.NewRecorder(fx.OpenRepoRoot(), config.TelemetryConfig{
 		Enabled:      true,
 		MaxFileBytes: config.DefaultTelemetryMaxFileBytes,
 	}, false, &warn, func() time.Time { return now })
@@ -298,11 +294,11 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 			{ID: "F-2", Lenses: []string{"correctness"}, Severity: protocol.SeverityBlocking, Resolution: telemetry.ResolutionOverruled},
 		},
 	})
-	info, err := os.Stat(filepath.Join(fx.RepoDir, ".review", "stats", telemetry.OutcomesFileName))
+	info, err := os.Stat(filepath.Join(fx.RepoStateDir(), "stats", telemetry.OutcomesFileName))
 	if err != nil {
 		t.Fatalf("stat outcomes.jsonl before rotation: %v", err)
 	}
-	rec = telemetry.NewRecorder(fx.RepoDir, config.TelemetryConfig{
+	rec = telemetry.NewRecorder(fx.OpenRepoRoot(), config.TelemetryConfig{
 		Enabled:      true,
 		MaxFileBytes: info.Size(),
 	}, false, &warn, func() time.Time { return now })
@@ -323,7 +319,7 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 		PrecedentHits: map[string]int{"active-hit": 3},
 	})
 	// Raise threshold back up so s3 stays in the same active file as s2(v2).
-	rec = telemetry.NewRecorder(fx.RepoDir, config.TelemetryConfig{
+	rec = telemetry.NewRecorder(fx.OpenRepoRoot(), config.TelemetryConfig{
 		Enabled:      true,
 		MaxFileBytes: config.DefaultTelemetryMaxFileBytes,
 	}, false, &warn, func() time.Time { return now })
@@ -340,13 +336,13 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 	})
 
 	// Confirm .1 backup exists for outcomes.jsonl.
-	if _, statErr := os.Stat(filepath.Join(fx.RepoDir, ".review", "stats", telemetry.OutcomesFileName+telemetry.BackupSuffix)); statErr != nil {
+	if _, statErr := os.Stat(filepath.Join(fx.RepoStateDir(), "stats", telemetry.OutcomesFileName+telemetry.BackupSuffix)); statErr != nil {
 		t.Fatalf("expected rotated outcomes.jsonl.1 backup: %v", statErr)
 	}
 
 	// Write events spanning exactly one rotation.
 	recEvents := func(ts time.Time, maxBytes int64, fn func(r *telemetry.Recorder)) {
-		r := telemetry.NewRecorder(fx.RepoDir, config.TelemetryConfig{
+		r := telemetry.NewRecorder(fx.OpenRepoRoot(), config.TelemetryConfig{
 			Enabled:      true,
 			MaxFileBytes: maxBytes,
 		}, false, &warn, func() time.Time { return ts })
@@ -358,7 +354,7 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 		r.RecordRunnerInvocation("s2", 1, &telemetry.RunnerInvocationPayload{Role: "lens:correctness", Status: telemetry.RunnerStatusOK, DurationMs: 100, InputTokens: new(int64(10)), OutputTokens: new(int64(5))})
 		r.RecordRunnerInvocation("s2", 1, &telemetry.RunnerInvocationPayload{Role: "lens:correctness", Status: telemetry.RunnerStatusTimeout, DurationMs: 500, InputTokens: new(int64(20)), OutputTokens: new(int64(0))})
 	})
-	evtInfo, err := os.Stat(filepath.Join(fx.RepoDir, ".review", "stats", telemetry.EventsFileName))
+	evtInfo, err := os.Stat(filepath.Join(fx.RepoStateDir(), "stats", telemetry.EventsFileName))
 	if err != nil {
 		t.Fatalf("stat events.jsonl before rotation: %v", err)
 	}
@@ -373,13 +369,13 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 		r.RecordSessionAborted("s_abort_only", 2, telemetry.SessionAbortedPayload{ExitCode: 1, ErrorClass: "all_lenses_failed"})
 	})
 
-	if _, err := os.Stat(filepath.Join(fx.RepoDir, ".review", "stats", telemetry.EventsFileName+telemetry.BackupSuffix)); err != nil {
+	if _, err := os.Stat(filepath.Join(fx.RepoStateDir(), "stats", telemetry.EventsFileName+telemetry.BackupSuffix)); err != nil {
 		t.Fatalf("expected rotated events.jsonl.1 backup: %v", err)
 	}
 
 	// Append corrupt trailing lines to both active files.
 	for _, name := range []string{telemetry.EventsFileName, telemetry.OutcomesFileName} {
-		p := filepath.Join(fx.RepoDir, ".review", "stats", name)
+		p := filepath.Join(fx.RepoStateDir(), "stats", name)
 		f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			t.Fatalf("open %s: %v", name, err)
@@ -389,14 +385,19 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 	}
 
 	// Create two active precedents: one with hits, one zero-hit zombie.
-	fx.WriteFile(".review/precedents/active-hit.md", []byte("---\nid: active-hit\nkind: exemption\nscope:\n  - \"internal/**\"\n---\nrule body\n"))
-	fx.WriteFile(".review/precedents/zombie-rule.md", []byte("---\nid: zombie-rule\nkind: rule\nscope:\n  - \"internal/**\"\n---\nunused body\n"))
+	fx.WritePrecedent(memory.Precedent{
+		ID: "active-hit", Kind: protocol.PrecedentKindExemption, Scope: []string{"internal/**"}, Source: "test", CreatedAt: "2026-12-22", Body: "rule body",
+	})
+	fx.WritePrecedent(memory.Precedent{
+		ID: "zombie-rule", Kind: protocol.PrecedentKindRule, Scope: []string{"internal/**"}, Source: "test", CreatedAt: "2026-12-22", Body: "unused body",
+	})
 
 	// Run cr stats --json (unfiltered).
 	var stdout, stderr bytes.Buffer
 	code := Execute(t.Context(), []string{"stats", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: fx.RepoDir,
 		HomeDir: fx.HomeDir,
+		CRHome:  fx.CRHome,
 		Now:     func() time.Time { return now },
 	})
 	if code != protocol.ExitApproved {
@@ -465,6 +466,7 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 	code = Execute(t.Context(), []string{"stats"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: fx.RepoDir,
 		HomeDir: fx.HomeDir,
+		CRHome:  fx.CRHome,
 		Now:     func() time.Time { return now },
 	})
 	if code != protocol.ExitApproved {
@@ -490,6 +492,7 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 	code = Execute(t.Context(), []string{"stats", "--since", "7d", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: fx.RepoDir,
 		HomeDir: fx.HomeDir,
+		CRHome:  fx.CRHome,
 		Now:     func() time.Time { return now },
 	})
 	if code != protocol.ExitApproved {
@@ -508,6 +511,7 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 	code = Execute(t.Context(), []string{"stats", "--since", "2026-12-22", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: fx.RepoDir,
 		HomeDir: fx.HomeDir,
+		CRHome:  fx.CRHome,
 		Now:     func() time.Time { return now },
 	})
 	if code != protocol.ExitApproved {
@@ -526,6 +530,7 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 	code = Execute(t.Context(), []string{"stats", "--lens", "correctness", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: fx.RepoDir,
 		HomeDir: fx.HomeDir,
+		CRHome:  fx.CRHome,
 		Now:     func() time.Time { return now },
 	})
 	if code != protocol.ExitApproved {
@@ -544,6 +549,7 @@ func TestStatsRotationDedupCorruptAndAggregation(t *testing.T) {
 	code = Execute(t.Context(), []string{"stats", "--last", "1", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: fx.RepoDir,
 		HomeDir: fx.HomeDir,
+		CRHome:  fx.CRHome,
 		Now:     func() time.Time { return now },
 	})
 	if code != protocol.ExitApproved {
@@ -570,6 +576,7 @@ func TestStatsInvalidFlagsAndConcurrentWrites(t *testing.T) {
 		code := Execute(t.Context(), args, nil, &stdout, &stderr, Dependencies{
 			WorkDir: fx.RepoDir,
 			HomeDir: fx.HomeDir,
+			CRHome:  fx.CRHome,
 		})
 		if code != protocol.ExitRuntimeError {
 			t.Errorf("args %v exit code = %d, want %d", args, code, protocol.ExitRuntimeError)
@@ -577,7 +584,7 @@ func TestStatsInvalidFlagsAndConcurrentWrites(t *testing.T) {
 	}
 
 	var warn bytes.Buffer
-	rec := telemetry.NewRecorder(fx.RepoDir, config.TelemetryConfig{
+	rec := telemetry.NewRecorder(fx.OpenRepoRoot(), config.TelemetryConfig{
 		Enabled:      true,
 		MaxFileBytes: config.DefaultTelemetryMaxFileBytes,
 	}, false, &warn, time.Now)
@@ -602,7 +609,7 @@ func TestStatsInvalidFlagsAndConcurrentWrites(t *testing.T) {
 	if warn.Len() != 0 {
 		t.Fatalf("unexpected concurrent warning: %s", warn.String())
 	}
-	data, err := os.ReadFile(filepath.Join(fx.RepoDir, ".review", "stats", telemetry.EventsFileName))
+	data, err := os.ReadFile(filepath.Join(fx.RepoStateDir(), "stats", telemetry.EventsFileName))
 	if err != nil {
 		t.Fatalf("read events.jsonl: %v", err)
 	}

@@ -42,6 +42,7 @@ func TestStartEmptyDiffShortcut(t *testing.T) {
 	code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir:      f.RepoDir,
 		HomeDir:      f.HomeDir,
+		CRHome:       f.CRHome,
 		Orchestrator: orch,
 	})
 	if code != protocol.ExitApproved {
@@ -87,6 +88,7 @@ func TestStartZeroBlockingWithAdvisoriesApproves(t *testing.T) {
 	code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir:      f.RepoDir,
 		HomeDir:      f.HomeDir,
+		CRHome:       f.CRHome,
 		Orchestrator: orch,
 	})
 	if code != protocol.ExitApproved {
@@ -149,6 +151,7 @@ func TestStartBlockingFindingsAndStatus(t *testing.T) {
 	code := Execute(t.Context(), []string{"start", "--spec", "docs/spec.md", "--no-exec-verify", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir:      f.RepoDir,
 		HomeDir:      f.HomeDir,
+		CRHome:       f.CRHome,
 		Orchestrator: orch,
 		Now:          func() time.Time { return now },
 	})
@@ -173,7 +176,7 @@ func TestStartBlockingFindingsAndStatus(t *testing.T) {
 		t.Fatalf("expected skipped_untracked_files warning, got %+v", startEnv.Warnings)
 	}
 
-	patchPath := filepath.Join(session.Dir(f.RepoDir, startEnv.SessionID), "round-1.patch")
+	patchPath := filepath.Join(session.Dir(f.OpenRepoRoot(), startEnv.SessionID), "round-1.patch")
 	if _, err := os.Stat(patchPath); err != nil {
 		t.Fatalf("expected round-1.patch: %v", err)
 	}
@@ -184,6 +187,7 @@ func TestStartBlockingFindingsAndStatus(t *testing.T) {
 	if code := Execute(t.Context(), []string{"status", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: f.RepoDir,
 		HomeDir: f.HomeDir,
+		CRHome:  f.CRHome,
 	}); code != protocol.ExitApproved {
 		t.Fatalf("status latest exit code = %d, stderr=%s", code, stderr.String())
 	}
@@ -201,6 +205,7 @@ func TestStartBlockingFindingsAndStatus(t *testing.T) {
 	if code := Execute(t.Context(), []string{"status", startEnv.SessionID, "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: f.RepoDir,
 		HomeDir: f.HomeDir,
+		CRHome:  f.CRHome,
 	}); code != protocol.ExitApproved {
 		t.Fatalf("status explicit --json exit code = %d, stderr=%s", code, stderr.String())
 	}
@@ -211,6 +216,7 @@ func TestStartBlockingFindingsAndStatus(t *testing.T) {
 	if code := Execute(t.Context(), []string{"status", startEnv.SessionID}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: f.RepoDir,
 		HomeDir: f.HomeDir,
+		CRHome:  f.CRHome,
 	}); code != protocol.ExitApproved {
 		t.Fatalf("status text exit code = %d, stderr=%s", code, stderr.String())
 	}
@@ -227,6 +233,7 @@ func TestStartBlockingFindingsAndStatus(t *testing.T) {
 	if code := Execute(t.Context(), []string{"status", "sess_missing"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir: f.RepoDir,
 		HomeDir: f.HomeDir,
+		CRHome:  f.CRHome,
 	}); code != protocol.ExitRuntimeError {
 		t.Fatalf("expected exit 1 for missing session, got %d", code)
 	}
@@ -238,7 +245,7 @@ func TestStartLockConflictReturnsExit1(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	f.WriteFile("a.go", []byte("package main\n"))
 
-	lock, err := session.AcquireLock(f.RepoDir)
+	lock, err := session.AcquireLock(f.OpenRepoRoot())
 	if err != nil {
 		t.Fatalf("AcquireLock: %v", err)
 	}
@@ -250,6 +257,7 @@ func TestStartLockConflictReturnsExit1(t *testing.T) {
 	code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
 		WorkDir:      f.RepoDir,
 		HomeDir:      f.HomeDir,
+		CRHome:       f.CRHome,
 		Orchestrator: &fakeOrchestrator{},
 	})
 	if code != protocol.ExitRuntimeError {

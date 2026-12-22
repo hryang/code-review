@@ -179,6 +179,28 @@ func (k PrecedentKind) Valid() bool {
 	}
 }
 
+// EnforcementHint classifies where a learned Precedent should be promoted permanently.
+type EnforcementHint string
+
+const (
+	// EnforcementMechanicalCheck indicates a rule best enforced via linter or AST test.
+	EnforcementMechanicalCheck EnforcementHint = "mechanical_check"
+	// EnforcementJudgmentRule indicates a semantic/API rule best documented in CODING_STANDARDS.md.
+	EnforcementJudgmentRule EnforcementHint = "judgment_rule"
+	// EnforcementADRDecision indicates an architectural trade-off best captured in docs/adr/.
+	EnforcementADRDecision EnforcementHint = "adr_decision"
+)
+
+// Valid reports whether h is a recognized EnforcementHint.
+func (h EnforcementHint) Valid() bool {
+	switch h {
+	case EnforcementMechanicalCheck, EnforcementJudgmentRule, EnforcementADRDecision:
+		return true
+	default:
+		return false
+	}
+}
+
 // LensSourceConfig configures how a Review Lens asset is resolved.
 type LensSourceConfig string
 
@@ -205,7 +227,7 @@ func (c LensSourceConfig) Valid() bool {
 type LensResolvedSource string
 
 const (
-	// LensResolvedRepo indicates a repository-local lens under .review/lenses/.
+	// LensResolvedRepo indicates a repository-local read-only skill under .agents/skills/.
 	LensResolvedRepo LensResolvedSource = "repo"
 	// LensResolvedExternal indicates an external mounted skill directory.
 	LensResolvedExternal LensResolvedSource = "external"
@@ -252,6 +274,7 @@ const (
 	WarningLensFailed                 = "lens_failed"
 	WarningVerificationEnvUnavailable = "verification_env_unavailable"
 	WarningOrphanPrecedentScope       = "orphan_precedent_scope"
+	WarningUnpromotedPrecedents       = "unpromoted_precedents"
 	WarningSkippedUntrackedFiles      = "skipped_untracked_files"
 	WarningCorruptTelemetryLines      = "corrupt_telemetry_lines"
 )
