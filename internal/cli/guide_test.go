@@ -123,21 +123,6 @@ func TestHelpVersionUnknownAndGlobalNoTelemetry(t *testing.T) {
 	})
 }
 
-func TestStubCommandsReturnNotImplemented(t *testing.T) {
-	ctx := t.Context()
-	stubs := []string{"resolve"}
-	for _, cmd := range stubs {
-		var stdout, stderr bytes.Buffer
-		code := Execute(ctx, []string{cmd}, nil, &stdout, &stderr, DefaultDependencies())
-		if code != protocol.ExitRuntimeError {
-			t.Errorf("%s exit code = %d, want %d", cmd, code, protocol.ExitRuntimeError)
-		}
-		if !strings.Contains(stderr.String(), "not implemented yet") {
-			t.Errorf("%s stderr = %q, want not implemented message", cmd, stderr.String())
-		}
-	}
-}
-
 func TestRepoRootFromDeps(t *testing.T) {
 	want := t.TempDir()
 	got, err := repoRootFromDeps(&Dependencies{WorkDir: want})

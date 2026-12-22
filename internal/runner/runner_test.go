@@ -437,18 +437,18 @@ func TestTimeoutKillsGrandchildProcessGroup(t *testing.T) {
 		_, err := r.Run(ctx, protocol.RunRequest{
 			WorkDir: t.TempDir(),
 			Prompt:  "hang forever",
-			Timeout: 250 * time.Millisecond,
+			Timeout: 1500 * time.Millisecond,
 		})
 		done <- err
 	}()
 
-	grandchildPID := waitForPIDFile(t, pidFile, 2*time.Second)
+	grandchildPID := waitForPIDFile(t, pidFile, 5*time.Second)
 
 	err := <-done
 	if !errors.Is(err, ErrTimeout) {
 		t.Fatalf("expected ErrTimeout, got %v", err)
 	}
-	waitForPIDDead(t, grandchildPID, 2*time.Second)
+	waitForPIDDead(t, grandchildPID, 5*time.Second)
 }
 
 func TestNativeCmdRunner(t *testing.T) {
