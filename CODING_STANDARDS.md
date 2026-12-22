@@ -10,7 +10,7 @@
 
 1. **领域概念变更**：引入新领域概念或调整既有概念边界前，必须先更新 [GLOSSARY.md](./GLOSSARY.md)（保持纯领域定义，严禁混入实现细节）。
 2. **架构取舍变更**：满足“难以逆转、无上下文会困惑、真实权衡”的架构变化，必须先新增或替换 [docs/adr/](./docs/adr/) 中的 ADR，并同步更新 [docs/architecture-blueprint.md](./docs/architecture-blueprint.md)。
-3. **功能与行为契约变更**：任何新功能或对外协议（CLI 子命令、标志位、退出码、JSON Schema、`.review/` 文件格式）变更前，必须先在 `docs/specs/<feature-slug>/spec.md` 完成或更新正式规格说明书（可通过 `/to-spec` 生成，再经 `/to-tickets` 在 `.scratch/<feature-slug>/issues/` 拆解垂直切片执行），跨模块共享的 JSON 字段、状态枚举与 `.review/config.yaml` 键树以 [docs/protocol-and-config-schema.md](./docs/protocol-and-config-schema.md) 为准。无对应 Spec / ADR 支撑的功能或架构变更在代码评审中视为 `Blocking` **Finding**。
+3. **功能与行为契约变更**：任何新功能或对外协议（CLI 子命令、标志位、退出码、JSON Schema、`~/.cr/` 文件格式与 `config.yaml` 键树）变更前，必须先在 `docs/specs/<feature-slug>/spec.md` 完成或更新正式规格说明书（可通过 `/to-spec` 生成，再经 `/to-tickets` 在 `.scratch/<feature-slug>/issues/` 拆解垂直切片执行），跨模块共享的 JSON 字段、状态枚举与 `config.yaml` 键树以 [docs/protocol-and-config-schema.md](./docs/protocol-and-config-schema.md) 为准。无对应 Spec / ADR 支撑的功能或架构变更在代码评审中视为 `Blocking` **Finding**。
 
 ---
 
@@ -29,11 +29,13 @@
    - **大文本禁入 `argv`**：发往外部 Agent CLI（`agy`、`codex`、`claude`）的 Prompt 与 Diff 必须经由 `stdin` 管道或会话目录内的只读文件传递，严禁拼接进命令行参数（防操作系统 `ARG_MAX` 溢出）。
    - **独立进程组级联清理**：启动外部子进程必须启用独立进程组（如 `Setpgid: true`），在 `context.Context` 超时或收到中断信号时按进程组清理整棵子进程树，禁止遗留孤儿进程。
    - **真实工作区只读与临时快照隔离实证硬约束**：调用外部 Agent CLI 执行静态 **Review Lens** 或 **Lead Reviewer** 时，必须显式开启只读沙箱；执行需要编译、跑测试或写证伪探针的实证 `verification` **Review Lens** 时，必须将当轮快照 `TreeSHA` 物化至系统临时目录下的独立一次性副本，并开启无外网且**仅允许写入该临时副本目录**的内核级沙箱（结束后自动销毁），严禁授予开发者真实业务工作区任何写权限。
-3. **Git 工作区零侵入不变量**：
-   - 多轮快照与 Diff 计算必须使用会话私有的临时索引文件（`GIT_INDEX_FILE`），**严禁修改被审仓库真实的 `.git/index`、`HEAD` 或用户工作区文件**。
-   - 快照遇到未追踪的二进制文件或超过大小阈值（默认 `1 MiB`）的大文件时，必须跳过 Git 对象写入并记录在跳过清单中；工具自身生成的 `.review/` 本地运行态文件绝不能混入待审 Diff。
-4. **持久化原子性与并发互斥**：
-   - 会话状态（`session.json`）等关键持久化文件必须通过“同目录写临时文件 + `os.Rename`”实现崩溃原子更新；会修改会话状态的命令必须通过文件锁防止并发写损坏。
+3. **被审仓库 100% 物理零写入与 Git 零侵入不变量（见 [ADR-0008](./docs/adr/0008-strict-repo-read-only-and-user-home-state-dir.md)）**：
+   - `cr` 严禁在被审业务仓库及 `<repo>/.git/` 内创建、修改或删除任何文件或目录（不建 `.review/`，不改 `.gitignore`、`.git/info/exclude`、规范文档或 Linter 配置）。
+   - 多轮快照与 Diff 计算必须使用位于 `~/.cr/`（`CR_HOME`）会话目录下的私有临时索引文件（`GIT_INDEX_FILE`），**严禁修改被审仓库真实的 `.git/index`、`HEAD` 或用户工作区文件**。
+   - 快照遇到未追踪的二进制文件或超过大小阈值（默认 `1 MiB`）的大文件时，必须跳过 Git 对象写入并记录在跳过清单中。
+4. **`~/.cr/` 本地状态边界（`*os.Root`）、持久化原子性与并发互斥**：
+   - 全部仓库状态写入必须收口至 `internal/statefs` 并经由 Go 1.27 标准库 `*os.Root`（`os.OpenRoot`）硬锁在 `<CR_HOME>/repos/<repo-slug>-<hash8>/` 下；`go/ast` 架构测试强制禁止面向仓库的业务包直接调用裸 `os` 写删 API。
+   - 会话状态（`session.json`）等关键持久化文件必须通过“同目录写临时文件 + `os.Rename`”实现崩溃原子更新；会修改会话状态的命令必须通过 `worktrees/<wt-hash8>/workspace.lock` 文件锁防止并发写损坏。
 
 ---
 
@@ -48,7 +50,7 @@
 - 禁止使用裸 `//nolint` 吞没告警：`nolintlint` 强制要求指明具体分析器名称与原因（`//nolint:<linter> // <reason>`），并禁止为凑绿灯随意弱化 `.golangci.yml`。
 
 1. **只测最高层外部行为接缝（Behavior over Implementation）**：
-   - **主测试接缝（Primary Seam）**：在真实临时 Git 仓库（`t.TempDir()`）上直接驱动 `cr` 顶层命令处理入口，仅在最外层外部智能体进程边界替换 `Runner` 接口（注入确定性替身），通过外部可观测结果（stdout JSON/文本、语义退出码 `0/10/20/1`、`.review/` 落盘产物及真实 `.git/index` 字节零变化）断言行为；禁止对内部子包建繁琐 mock 或断言私有实现细节。
+   - **主测试接缝（Primary Seam）**：在真实临时 Git 仓库（`t.TempDir()`）与隔离临时 `CR_HOME` 目录上直接驱动 `cr` 顶层命令处理入口，仅在最外层外部智能体进程边界替换 `Runner` 接口（注入确定性替身），通过外部可观测结果（stdout JSON/文本、语义退出码 `0/10/20/1`、`<CR_HOME>/repos/<key>/` 落盘产物及被审仓库工作区与 `.git/index` 字节 100% 零变化）断言行为；禁止对内部子包建繁琐 mock 或断言私有实现细节。
    - **子进程适配接缝（Adapter Seam）**：针对 `Runner` 子进程驱动层，使用轻量伪可执行脚本离线验证大体积 `stdin`、JSON Schema 解析与进程组超时回收；涉及本机真实 `agy` / `codex` 的契约冒烟测试统一使用 `//go:build live_runner` 标签隔离。
 2. **离线确定性秒级全绿**：
    - 默认测试命令 `CGO_ENABLED=0 go test ./...` 必须在**零外网、零真实大模型调用**条件下稳定秒级通过。

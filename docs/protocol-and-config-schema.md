@@ -1,6 +1,8 @@
 # `cr` 跨模块协议、状态枚举与配置文件键树速查表
 
-本文档冻结 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 06](./specs/06-local-telemetry-and-stats/spec.md) 之间共享的**退出码、状态枚举、`.review/` 持久化文件名、配置文件键树、CLI `--json` 载荷及 `Lead Reviewer` 输出 Schema**，避免多工单并行实施时出现字段名或枚举值漂移。
+本文档冻结 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 09](./specs/09-release-distribution-and-upgrade/spec.md) 之间共享的**退出码、状态枚举、`~/.cr/`（`CR_HOME`）持久化文件名、配置文件键树、CLI `--json` 载荷及 `Lead Reviewer` 输出 Schema**，避免多工单并行实施时出现字段名或枚举值漂移。
+
+全局标志与环境变量：`--config <path>`（显式指定配置文件，优先级高于 `CR_CONFIG` 与 `<CR_HOME>/config.yaml`）、`--no-telemetry`、`CR_HOME`（默认 `~/.cr`）、`CR_CONFIG`。
 
 ---
 
@@ -10,8 +12,8 @@
 
 | 退出码 | 语义名 | 触发条件与 **Author Agent** 后续动作 |
 | :--- | :--- | :--- |
-| `0` | `APPROVED` | 会话通过（0 条未关闭 `blocking` **Finding**），或 `cr start` 检出空 Diff 短路返回，或只读/管理命令（`status` / `guide` / `lens list` / `stats` / `precedent` / `skill`）成功完成 |
-| `10` | `CHANGES_REQUESTED` | 会话处于 `ACTIVE`，仍有 `open` 或 `partial` 状态的 `blocking` **Finding**；**Author Agent** 应修改验证或提交 **Rebuttal** 后继续调用 `cr reply` |
+| `0` | `APPROVED` | 会话通过（0 条未关闭 `blocking` **Finding**），或 `cr start` 检出空 Diff 短路返回，或只读/管理命令（`status` / `guide` / `lens list` / `stats` / `doctor` 无 error / `eval` 达标 / `learn` / `skill` / `upgrade` / `version`）成功完成 |
+| `10` | `CHANGES_REQUESTED` | 会话处于 `ACTIVE`，仍有 `open` 或 `partial` 状态的 `blocking` **Finding**（**Author Agent** 应修改验证或提交 **Rebuttal** 后继续调用 `cr reply`）；或 `cr eval` 黄金评测红线门禁未达标（`passed: false`） |
 | `20` | `ESCALATED` | 触发 **Escalation**；**Author Agent** 必须立即停止自动循环，交由人类运行 `cr resolve` |
 | `1` | `RUNTIME_ERROR` | 参数/载荷校验失败、并发文件锁冲突、显式 `source: external` 透镜缺失、所有激活 **Review Lens** 均失败或 **Lead Reviewer** Schema 重试后仍失败 |
 
@@ -31,26 +33,28 @@
 
 ---
 
-## 二、`.review/` 本地持久化路径与文件名约定
+## 二、`~/.cr/`（`CR_HOME`）本地持久化路径与文件名约定
 
-配置覆盖优先级：`CLI 标志` **>** `<repo>/.review/config.yaml` **>** `~/.config/cr/config.yaml` **>** 内置默认值。
+被审业务仓库 **100% 物理零写入**（见 [ADR-0008](./adr/0008-strict-repo-read-only-and-user-home-state-dir.md)）。配置覆盖优先级：`CLI 标志` **>** `cr --config <path>` **>** `CR_CONFIG` **>** `<CR_HOME>/config.yaml`（默认 `~/.cr/config.yaml`） **>** 内置默认值。
 
-- **共享层（Git 追踪）**：
-  - `.review/config.yaml`：仓库级评审配置
-  - `.review/.gitignore`：自动确保忽略 `sessions/`、`candidates/`、`stats/` 与 `*.lock`
-  - `.review/lenses/<lens-id>.md`：仓内自定义 **Review Lens**
-  - `.review/precedents/<precedent-id>.md`：经人类确认转正的 **Precedent**
-- **本地层（Git 忽略）**：
-  - `.review/sessions/workspace.lock`：会话写操作非阻塞排他文件锁
-  - `.review/sessions/<session-id>/session.json`：会话与 **Finding** 账本（同目录临时文件 + `os.Rename` 原子替换）
-  - `.review/sessions/<session-id>/round-<k>.patch`：`Net Diff`；`round-<k>.delta.patch`：`Round Delta Diff`（`k >= 2`）
-  - `.review/sessions/<session-id>/tmp.index`：当轮临时 `GIT_INDEX_FILE`（`defer` 清理）
-  - `.review/candidates/<candidate-id>.md`：待人类 `cr precedent accept|reject` 的候选判例草稿
-  - `.review/stats/events.jsonl`（及轮转备份 `.1`）、`.review/stats/outcomes.jsonl`（及轮转备份 `.1`）
+- **全局目录（`<CR_HOME>`，默认 `~/.cr/`）**：
+  - `config.yaml`：默认全局评审配置
+  - `lenses/<lens-id>.md`：用户全局自定义 **Review Lens**
+  - `cache/lenses/`：内置 vendored 透镜附属知识树只读解压缓存
+- **仓库隔离目录（`<CR_HOME>/repos/<repo-slug>-<hash8>/`，由 Go 1.27 `*os.Root` 硬锁；按 `git rev-parse --path-format=absolute --git-common-dir` 计算键，多 worktree 共享）**：
+  - `meta.json`：`{ repo_root, git_common_dir, updated_at }`
+  - `candidates/<candidate-id>.md`：待人类 `cr learn accept|reject` 审批的候选 **Precedent** 草稿
+  - `precedents/<precedent-id>.md`：经人类 `accept` 的本地临时 **Precedent** 缓冲池（非空时发 `unpromoted_precedents` 告警）
+  - `stats/events.jsonl`（及轮转备份 `.1`）、`stats/outcomes.jsonl`（及轮转备份 `.1`）
+- **Worktree 会话目录（`<CR_HOME>/repos/<repo-slug>-<hash8>/worktrees/<wt-hash8>/`）**：
+  - `workspace.lock`：会话写操作非阻塞排他文件锁
+  - `sessions/<session-id>/session.json`：会话与 **Finding** 账本（同目录临时文件 + `os.Rename` 原子替换）
+  - `sessions/<session-id>/round-<k>.patch`：`Net Diff`；`round-<k>.delta.patch`：`Round Delta Diff`（`k >= 2`）
+  - `sessions/<session-id>/tmp.index`：当轮临时 `GIT_INDEX_FILE`（`defer` 清理）
 
 ---
 
-## 三、`.review/config.yaml` 完整键树
+## 三、`config.yaml` 完整键树
 
 ```yaml
 version: 1
@@ -159,7 +163,7 @@ telemetry:
 }
 ```
 
-标准 `warnings[].code` 枚举：`"spec_source_not_found"`、`"lens_timeout"`、`"lens_failed"`、`"verification_env_unavailable"`、`"orphan_precedent_scope"`、`"skipped_untracked_files"`、`"corrupt_telemetry_lines"`。
+标准 `warnings[].code` 枚举：`"spec_source_not_found"`、`"lens_timeout"`、`"lens_failed"`、`"verification_env_unavailable"`、`"orphan_precedent_scope"`、`"unpromoted_precedents"`、`"skipped_untracked_files"`、`"corrupt_telemetry_lines"`。
 
 ### 4.2 `cr reply <session-id> --input <file|->` 请求载荷
 
@@ -187,6 +191,35 @@ telemetry:
 
 - **`cr lens list --json`**：`{ schema_version, lenses: [{ id, enabled, always, paths, resolved_source, origin_path, runner, model, sandbox_mode, axis_focus, compatibility_warnings: [{ code, message }] }] }`
 - **`cr stats --json`**：`{ schema_version, window: { since, lens, last }, warnings, sessions: { total, approved, escalated, aborted, avg_rounds, p95_rounds }, latency: { snapshot_p50_ms, context_compile_p50_ms, by_role: [{ role, runs, skipped, timeout_rate, env_unavailable_rate, schema_retry_rate, p50_ms, p95_ms, input_tokens, output_tokens }] }, lenses: [{ lens, blocking_total, fixed, upheld_then_fixed, rebuttal_accepted, overruled, exempted, precision_at_blocking }], precedents: [{ id, kind, hits, zero_hit }] }`
+
+### 4.4 `cr doctor --json`（Spec 07，纯只读）
+
+`{ schema_version, cr_home, repo_state_dir, checks: [{ category, name, status, message, hint }], summary: { ok, warnings, errors } }`
+- `category`：`"git"` | `"config"` | `"runners"` | `"lenses"` | `"precedents"` | `"state_and_sandbox"`
+- `status`：`"ok"` | `"warn"` | `"error"`（仅 `summary.errors > 0` 返回退出码 `1`）
+
+### 4.5 `cr eval --json`（Spec 07，纯 `stdout`）
+
+直接序列化 `internal/eval.SuiteReport`：
+`{ schema_version, total_cases, passed_cases, failed_cases, recall, exec_probe_recall, clean_zero_blocking, hollow_rebuttal_rejection, delta_scope_lock_clean, adr_rebuttal_acceptance, precedent_ablation_suppression, precedent_rule_hit_rate, learn_noise_rejection, learn_consensus_recall, learn_scope_tightness, learn_closed_loop_lift, avg_rounds, total_duration_ms, thresholds, baseline, results, gate_failures, passed }`
+- `--subset` 合法值：`"positive"` | `"negative"` | `"adversarial"` | `"ablation"` | `"learn"`
+- 退出码：`passed: true` → `0`；`passed: false` → `10`；运行错误 → `1`
+
+### 4.6 `cr learn` 系列 `--json`（Spec 08；`precedent` 为隐藏兼容别名）
+
+- **`cr learn --json`（历史 PR 挖掘）**：`{ schema_version, source_mode, prs_scanned, threads_total, threads_filtered, dry_run, candidates: [{ id, kind, scope, title, enforcement_hint, good_example, source, path, source_prs }], skipped_duplicates: [] }`
+  - `source_mode`：`"gh"` | `"input_file"`
+  - `enforcement_hint`：`"mechanical_check"` | `"judgment_rule"` | `"adr_decision"`
+  - `--input <prs.json>` 单个 PR 结构：`{ number, title, body, merged_at, changed_files: [], reviews: [{ author, is_bot, state, body }], comments: [{ author, is_bot, body }], threads: [{ author, is_bot, path, diff_hunk, body, url }] }`
+- **`cr learn list --json`**：`{ schema_version, repo_state_dir, precedents, candidates, warnings }`
+- **`cr learn accept <id> --json`**：`{ schema_version, precedent, promotion_hint }`
+- **`cr learn reject <id> --json`**：`{ schema_version, id, rejected }`
+- **`cr learn rm --json`**：`{ schema_version, dry_run, removed_ids: [], missing_ids: [] }`
+
+### 4.7 `cr upgrade --json` 与 `cr version --json`（Spec 09）
+
+- **`cr version --json`**：`{ schema_version, version, commit, build_date }`
+- **`cr upgrade --json`**：`{ schema_version, current_version, latest_version, update_available, upgraded, target_path, asset_name, sha256 }`
 
 ---
 

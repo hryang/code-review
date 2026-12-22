@@ -30,7 +30,7 @@
 9. 作为 **Author Agent**，我希望 `cr` 先执行四级全仓广谱规格嗅探（显式 `--spec`/配置 → 当轮随改设计文档 → 全仓任意目录 `*.md` 按文件名/Frontmatter/H1 匹配分支或提交引用）；仅当确无任何规格源时跳过 `spec` **Review Lens**，并在终端摘要与 `--json` 的 `warnings` 中显式输出 `spec_source_not_found` 告警及 `--spec` / `/to-spec` 补齐引导，绝不静默跳过或看代码反推假规格。
 10. 作为人类开发者，我希望每个挂载外部 `SKILL.md` 的 **Review Lens** 无需被强加严格的 JSON Schema 输出约束，而是自由完成多步只读代码库探查（查阅上下游调用方、类型定义与测试文件）并按该 Skill 原生报告结构输出深度分析，以便彻底避免格式冲突压制大模型推理深度。
 11. 作为人类开发者，我希望所有静态 **Review Lens** 与 **Lead Reviewer** 子进程在原业务仓库严格执行只读沙箱策略（严禁写入、删除或暂存开发者真实工作区任何文件），且主动屏蔽宿主无关斜杠命令的自动展开干扰，以便确保真实工作区 100% 零篡改且透镜边界纯净。
-12. 作为人类开发者，我希望在业务仓库 `.review/lenses/` 中仍能用带 YAML Frontmatter（名称、支持 `**` 的适用文件路径 Glob、启用开关、指定挂载外部 `skill` 名称或内联清单、专属 `Runner`/模型）的 Markdown 文件新增或覆盖领域专属 **Review Lens**，且仅当变更触及匹配路径时按需激活，以便低成本扩展业务模块规则。
+12. 作为人类开发者，我希望在 `~/.cr/lenses/`（或通过 `cr --config <path>` 显式指定的配置文件中）仍能用带 YAML Frontmatter（名称、支持 `**` 的适用文件路径 Glob、启用开关、指定挂载外部 `skill` 名称或内联清单、专属 `Runner`/模型）的 Markdown 文件新增或覆盖领域专属 **Review Lens**，且仅当变更触及匹配路径时按需激活，以便低成本扩展业务模块规则。
 13. 作为 **Lead Reviewer**，我希望吃进各激活 **Review Lens** 的原生自由格式报告以及仓库规范文档和匹配 **Precedent** 后，统一将其归一化为符合 `cr` 严格 JSON Schema 的结构化 **Finding** 列表，并强制每条 **Finding** 携带非空的源码位置或调用链证据引用（`evidence`），以便剔除无代码事实支撑的臆测意见并可靠驱动多轮状态机。
 14. 作为 **Lead Reviewer**，我希望严格执行“本仓显式规范与匹配的 **Precedent** > `Spec` 需求规格 > 通用最佳实践与异味基线”的冲突消解铁律，当外部 SOTA Skill 报出的通用意见与本仓 `ADR` 或 `exemption` **Precedent** 抵触时果断压制剔除并记录判例命中，以便外部通用流派在进入本仓后自动服从本仓领域认知。
 15. 作为 **Author Agent**，我希望多个 **Review Lens** 针对同一代码根因提出的重叠意见被 **Lead Reviewer** 合并为单条 **Finding**（同时保留所有命中透镜标签），且无本仓成文规范/`ADR`/**Precedent**/`Spec` 背书的通用异味建议一律归为 `advisory`，以便只聚焦真正必须闭环的硬阻塞问题。
@@ -76,7 +76,7 @@
   - 验证真实的外部目录三级解析行为、`cr lens list` 可观测输出、原生 Markdown 报告经 **Lead Reviewer** 归一化仲裁后的 `cr start/reply` 最终表现，以及子进程管道与只读沙箱安全性，不耦合具体提示词文案细节。
 - **被测模块与双测试接缝**：
   1. **主测试接缝（Primary Seam —— CLI 入口 + 确定性 `Runner` 替身）**：
-     - 在真实临时 Git 仓库与隔离的临时用户主目录（模拟 `~/.agents/skills/`）上端到端验证：① 裸环境下默认回退命中内置 Vendored 快照；放入 `~/.agents/skills/<name>/SKILL.md`（含同目录附属 `.md` 引用文件）后自动优先挂载外部原版 Skill 并打包附属文件；放入仓内 `.review/lenses/` 或指定 `source: vendored` 时按预期覆盖或锁回，`cr lens list --json` 精确反映每一层来源；② 传给透镜 `Runner` 请求的输入中已注入快照补丁、无 Spec 跳过/有 Spec 路径及非交互只读信封，且未附加 JSON Schema 紧身衣；③ 透镜替身返回自由格式 Markdown 报告（含与本仓 `exemption` **Precedent** 冲突的挑刺及跨透镜重复项），**Lead Reviewer** 替身归一化输出结构化结果后，`cr start --json` 准确产出带多来源标签与 `evidence` 的 **Finding** 并记录判例压制命中；④ 单透镜超时降级 `warnings` 与全败退出码 `1`。
+     - 在真实临时 Git 仓库与隔离的临时 `HOME` / `CR_HOME`（模拟 `~/.agents/skills/` 与 `~/.cr/lenses/`）上端到端验证：① 裸环境下默认回退命中内置 Vendored 快照；放入 `~/.agents/skills/<name>/SKILL.md`（含同目录附属 `.md` 引用文件）后自动优先挂载外部原版 Skill 并打包附属文件；放入 `~/.cr/lenses/` 或指定 `source: vendored` 时按预期覆盖或锁回，`cr lens list --json` 精确反映每一层来源；② 传给透镜 `Runner` 请求的输入中已注入快照补丁、无 Spec 跳过/有 Spec 路径及非交互只读信封，且未附加 JSON Schema 紧身衣；③ 透镜替身返回自由格式 Markdown 报告（含与本仓 `exemption` **Precedent** 冲突的挑刺及跨透镜重复项），**Lead Reviewer** 替身归一化输出结构化结果后，`cr start --json` 准确产出带多来源标签与 `evidence` 的 **Finding** 并记录判例压制命中；④ 单透镜超时降级 `warnings` 与全败退出码 `1`。
   2. **子进程适配接缝（Adapter Seam —— `Runner` 外部进程驱动边界）**：
      - **离线伪 CLI 进程契约测试（默认必跑）**：同时覆盖“原生 Markdown 文本输出模式（透镜）”与“严格 JSON Schema + 一次重试模式（主审）”、`512 KB` 大载荷经 `stdin` 无损传输且不在 `argv` 出现、以及超时按进程组级联清理孙进程。
      - **真机异构只读冒烟测试（`live_runner` 构建标签按需运行）**：使用本机真实 `agy` 与 `codex` 直接挂载一份真实外部 `SKILL.md` 对微型测试仓库执行初审与次轮复核，验证不发生交互挂起、工作区零文件被改写且最终产出的结构化 **Finding** 合法闭环。
@@ -87,7 +87,7 @@
 
 - **Review Session** 快照算法与多轮前后置硬护栏状态机本身（已由 **Spec 01** 定义）。
 - 6 路内置 SOTA **Review Lens** 各自的去壳留核边界、专属 `<cr_context>` 知识包、`<cr_test_topology>` 窄测试拓扑预编译与逐镜定级仲裁矩阵（归属 **Spec 05**）。
-- `cr resolve` 人工裁决与 `cr precedent` 判例审批（已由 **Spec 03** 定义），以及本地双流遥测 `events.jsonl` / `outcomes.jsonl` 与 `cr stats`（已由 **Spec 06** 定义）。
+- `cr resolve` 人工裁决与 `cr learn`（兼容别名 `cr precedent`）判例审批（已由 **Spec 03** 与 **Spec 08** 定义），以及本地双流遥测 `events.jsonl` / `outcomes.jsonl` 与 `cr stats`（已由 **Spec 06** 定义）。
 - 运行期联网下载或更新第三方 Skill 的包管理命令（明确不设运行时 `cr lens sync`，外部安装升级复用标准 `npx skills` 生态）。
 - `cr skill setup|remove` 宿主 Stub 安装与离线黄金评测跑分套件（归属 **Spec 04**）。
 

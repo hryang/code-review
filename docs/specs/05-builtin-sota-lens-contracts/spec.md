@@ -42,14 +42,14 @@
 ## Implementation Decisions
 
 - **四类上游外壳剥离与 `cr` 底座接管契约**：
-  1. **Diff 与变更域分类外壳**（如 `gstack-diff-scope`、`gstack-config`、`gstack-review-read`、`gstack-telemetry-log` 与裸 `git diff`）：统一由私有临时索引快照引擎、`round-1.patch`、`<cr_diff_manifest>`（文件清单、`A/M/D/R`、增删行数、行区间与路径变更域标签）、`.review/config.yaml`、会话状态与 `outcomes.jsonl` 接管。
+  1. **Diff 与变更域分类外壳**（如 `gstack-diff-scope`、`gstack-config`、`gstack-review-read`、`gstack-telemetry-log` 与裸 `git diff`）：统一由仓外私有临时索引快照引擎、`round-1.patch`、`<cr_diff_manifest>`（文件清单、`A/M/D/R`、增删行数、行区间与路径变更域标签）、`config.yaml`（`~/.cr/config.yaml` 或 `cr --config <path>`）、会话状态与 `outcomes.jsonl` 接管。
   2. **环境门禁与附属文档寻址外壳**（如 `/setup-matt-pocock-skills` 报错门禁及相对路径读参考文档）：统一由 `cr` 规范/规格自动探测器与 `Runner` 的 `--add-dir`（`ReadOnlyDirs`）只读目录挂载接管。
   3. **内部子智能体/多模型编排外壳**（如拆双子进程或跨多模型广播）：统一提升至 `cr` 顶层并发 `Runner` 进程池调度（支持为不同透镜绑定异构 `Runner`/模型，单路独立超时与 `-pgid` 进程组回收）。
   4. **原地改写与交互反问外壳**（如 `AUTO-FIX`、`Edit` 重构、`AskUserQuestion`）：统一替换为只读诊断报告契约，修改代码交回 **Author Agent**（受验证证据门禁约束），产品/架构分歧通过退出码 `20`（**Escalation**）交人类 `cr resolve` 拍板。
 
 - **四级全仓广谱规格嗅探与 `spec_source_not_found` 显式告警契约**：
   - 按严格优先级探测规格源：
-    1. **显式指定**：命令行 `--spec <path>` 或 `.review/config.yaml` 中的 `spec_paths`；
+    1. **显式指定**：命令行 `--spec <path>` 或 `config.yaml` 中的 `spec_paths`；
     2. **当轮随改设计文档**：`Net Diff` 本身新增或修改的需求/设计类 `*.md`（排除 `CHANGELOG.md`、`README.md`、`LICENSE*` 等通用文档）；
     3. **全仓任意路径语义匹配**：扫描受 Git 追踪的全部 `*.md`（不限固定目录，覆盖 `docs/`、`specs/`、`rfcs/`、`proposals/`、模块子目录及 `.scratch/`），按文件名、YAML Frontmatter 或一级标题（H1）匹配当前分支名关键词或 `git log <base>..HEAD` 中引用的工单编号；
     4. **回显与消歧**：命中后向 `spec` 透镜注入路径清单并在终端摘要与 `--json` 元数据中回显 `resolved_spec_path`；多候选并行命中时按优先级排序传入（最多限定合理上限并标注来源），方便开发者用 `--spec` 覆盖。
@@ -69,7 +69,7 @@
 
 - **`verification` 窄作用域测试拓扑预编译器（`<cr_test_topology>`）与三步动手证伪协议**：
   - **测试拓扑预编译来源**：
-    1. **显式测试命令与约定**：优先读取 `.review/config.yaml` 的可选 `verification` 覆盖配置（自定义命令/超时/构建标签）；未配置时从 `AGENTS.md`、`CODING_STANDARDS.md`、`Makefile`、`package.json` 及 CI 工作流 YAML 提取单测运行约定（如是否启用 `-race` 或构建标签）。
+    1. **显式测试命令与约定**：优先读取 `config.yaml` 的可选 `verification` 覆盖配置（自定义命令/超时/构建标签）；未配置时从 `AGENTS.md`、`CODING_STANDARDS.md`、`Makefile`、`package.json` 及 CI 工作流 YAML 提取单测运行约定（如是否启用 `-race` 或构建标签）。
     2. **Diff 驱动的受影响窄目标映射**：按语言生态由 `<cr_diff_manifest>` 变更文件路径推导最小关联测试集（如 Go 映射变更文件所在包及直接引用方包 `./<pkg>/...`；JS/TS、Python、Rust 分别匹配同目录或镜像测试目录的 `*.test.*`、`test_*.py` 或受影响 crate 单元测），严禁默认注入全仓重型 E2E 命令。
     3. **当轮测试变更高亮**：从补丁提取 **Author Agent** 本轮新增或修改的测试文件与测试函数名作为重点核验靶点。
   - **`/tmp` 隔离副本内的三步渐进执行纪律（`90s` 预算）**：
@@ -102,7 +102,7 @@
 
 - **Review Session** 私有索引快照算法与多轮状态机前后置硬护栏（已由 **Spec 01** 定义）。
 - 通用三级挂载引擎、并发进程池、`Runner` 底层进程驱动与 **Lead Reviewer** 仲裁框架（已由 **Spec 02** 定义）。
-- `cr resolve` 人工裁决与 `cr precedent` 判例审批（已由 **Spec 03** 定义），以及本地双流遥测 `events.jsonl` / `outcomes.jsonl` 与 `cr stats`（已由 **Spec 06** 定义）。
+- `cr resolve` 人工裁决与 `cr learn`（别名 `cr precedent`）判例审批（已由 **Spec 03** 与 **Spec 08** 定义），以及本地双流遥测 `events.jsonl` / `outcomes.jsonl` 与 `cr stats`（已由 **Spec 06** 定义）。
 - 版本解耦薄 Stub `SKILL.md` 与离线黄金/外部基线对标评测跑分器（已由 **Spec 04** 定义）。
 - 内置上游快照同步校验脚本的具体 CI 流水线配置（随 Phase 1/2 仓库工程化阶段按本规格契约落地）。
 

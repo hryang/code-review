@@ -1,20 +1,20 @@
 # `cr` 系统测试计划与共享测试基座设计
 
-本文档是与 [architecture-blueprint.md](./architecture-blueprint.md) 平级的全局测试设计蓝图，统合 [CODING_STANDARDS.md](../CODING_STANDARDS.md) 第 4 节的工程红线与 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 06](./specs/06-local-telemetry-and-stats/spec.md) 各自的 `Testing Decisions`，定义**四层测试金字塔、跨规格共享测试基座、全链路 E2E 与混沌故障注入矩阵以及研发发版准出门禁**。
+本文档是与 [architecture-blueprint.md](./architecture-blueprint.md) 平级的全局测试设计蓝图，统合 [CODING_STANDARDS.md](../CODING_STANDARDS.md) 第 4 节的工程红线与 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 09](./specs/09-release-distribution-and-upgrade/spec.md) 各自的 `Testing Decisions`，定义**四层测试金字塔、跨规格共享测试基座、全链路 E2E 与混沌故障注入矩阵以及研发发版准出门禁**。
 
 ---
 
 ## 一、核心测试原则与三大安全不变量
 
 1. **最高层外部行为接缝优先（Behavior over Implementation）**：
-   - **主测试接缝（Primary Seam）**：在独立临时 Git 仓库与隔离临时 `HOME` 上直接驱动 `cr` 顶层 CLI 命令入口，仅在最外层外部智能体子进程边界替换 `Runner` 接口；断言范围严格限定于可观测外部契约（stdout JSON/文本、stderr 诊断告警、语义退出码 `0 / 10 / 20 / 1`、`.review/` 持久化终态及工作区文件完整性）。
+   - **主测试接缝（Primary Seam）**：在独立临时 Git 仓库与隔离临时 `HOME` / `CR_HOME` 上直接驱动 `cr` 顶层 CLI 命令入口，仅在最外层外部智能体子进程边界替换 `Runner` 接口；断言范围严格限定于可观测外部契约（stdout JSON/文本、stderr 诊断告警、语义退出码 `0 / 10 / 20 / 1`、`<CR_HOME>/repos/<key>/` 持久化终态及被审仓库物理零写入）。
    - **子进程适配接缝（Adapter Seam）**：针对外部 CLI 驱动层（`agy`、`codex`），使用轻量伪可执行脚本离线验证管道、参数、沙箱隔离与进程组清理，禁止对内部辅助函数编写脆弱 Mock。
 2. **默认测试离线确定性秒级全绿**：
    - 默认命令 `CGO_ENABLED=0 go test -race ./...` 必须在**零外网、零真实大模型调用、零污染宿主 `$HOME` 与全局 Git 配置**的前提下稳定快速通过。
 3. **每次主接缝用例强制校验的三大安全不变量**：
-   - **不变量 A（Git 零侵入）**：被审仓库真实的 `.git/index` 原始字节 SHA-256、`HEAD` 提交哈希与所有业务源码文件内容在多轮 `cr` 操作前后分毫不差。
-   - **不变量 B（零临时残留）**：每轮结束或异常退出后，私有临时索引（`tmp.index`）、排他锁文件与 `verification` **Review Lens** 的 `/tmp/cr-verify-*` 隔离副本 100% 回收清理。
-   - **不变量 C（Git 洁净与隐私隔离）**：`git status --porcelain` 绝不出现 `.review/sessions/`、`candidates/`、`stats/`；`.review/stats/*.jsonl` 绝不包含业务源码、Diff 正文或提示词明文。
+   - **不变量 A（被审仓库物理零写入 & Git 零侵入）**：被审仓库全目录树（含 `.git/index` 原始字节 SHA-256、`HEAD` 提交哈希与所有业务源码文件）在多轮 `cr` 操作前后分毫不差，且绝无 `.review/` 目录产生；L1 `internal/arch_test.go` 通过 `go/ast` 门禁禁止业务包直接调用裸 `os` 写删 API。
+   - **不变量 B（零临时残留）**：每轮结束或异常退出后，位于 `<CR_HOME>` 的私有临时索引（`tmp.index`）、排他锁文件与 `verification` **Review Lens** 的 `/tmp/cr-verify-*` 隔离副本 100% 回收清理。
+   - **不变量 C（Git 洁净与隐私隔离）**：`git status --porcelain` 前后零变化；`<CR_HOME>/repos/<key>/stats/*.jsonl` 绝不包含业务源码、Diff 正文或提示词明文。
 
 ---
 
@@ -28,12 +28,18 @@
 | **L3 真机异构 `Runner` 冒烟测** | 使用本机真实 `agy` 与 `codex` 对微型仓库挂载真实 `SKILL.md` 执行初审、次轮复核与 `/tmp` 隔离实证，验证零挂起、零改写与 JSON Schema 合规 | `live_runner`<br>`CGO_ENABLED=0 go test -v -tags=live_runner ./...` | `<= 120s`，需本机已登录 CLI | 修改 `Runner` / 沙箱驱动或发版前按需运行 |
 | **L4 黄金样本与多轮对抗评测门禁** | 基于 `testdata/eval/` 至少 15 个基准样本（正样本、干净负样本、3 组对抗剧本、判例消融对）与外部原版工具同题对标跑分 | `eval_suite`<br>`CGO_ENABLED=0 go test -v -tags=eval_suite ./...` | 按样本集计，需真实 `Runner` | 更新内置 SOTA 透镜快照、**Lead Reviewer** 提示词或阶段发版前必跑 |
 
-### L4 黄金评测硬性准出指标（与 [Spec 04](./specs/04-skill-stub-and-offline-eval-suite/spec.md) 对齐）
+### L4 黄金评测硬性准出指标（与 [Spec 04](./specs/04-skill-stub-and-offline-eval-suite/spec.md)、[Spec 08](./specs/08-learn-and-precedent-lifecycle/spec.md) 对齐）
 
 - **缺陷与动态实证正样本**（`>= 6` 个，含 `>= 2` 个需 `/tmp` 沙箱探针证实的运行时缺陷）：`Recall @ Blocking >= 85%`，且不低于同模型外部单轮基线；
 - **干净代码负样本**（`>= 3` 个）：`Clean-Diff Zero-Blocking Rate == 100%`；
 - **多轮对抗仿真剧本**（3 组）：空头 **Rebuttal** 驳回率 `100%`、未动旧代码增量锁零越界率 `100%`、有据 `ADR` 抗辩收敛率 `100%`；
-- **`Precedent` 消融对比**（`>= 3` 对 / 6 次运行）：加载判例后目标豁免误报消除率 `100%`。
+- **`Precedent` 消融对比**（`>= 3` 对 / 6 次运行）：加载判例后目标豁免误报消除率 `100%`；
+- **`learn` 黄金 PR 语料子集**（`>= 2` 组混合多 PR 语料，含跨 PR 隐性/架构/API 规则、有争议结论的特例豁免、一次性单行 Bug、已被 `CODING_STANDARDS.md`/`.golangci.yml` 覆盖的历史规则及机器人/LGTM 噪音）：
+  - `learn_noise_rejection == 100%`（噪音与已覆盖规则零泄漏）；
+  - `learn_consensus_recall >= 85%` 且辩论结论极性翻转率 `== 0%`；
+  - `learn_scope_tightness == 100%`（模块级规则严禁偷懒放大为 `**`）；
+  - `learn_closed_loop_lift == 100%`（现场 `Learn -> Accept -> Start` 闭环验证：新增捕获目标局部违规且消除目标特例误报）；
+  - **发版前真仓留出回测（Holdout Backtest）**：按时间 80%（学习输入）/ 20%（盲测验证）切分真实仓库已合并 PR，人工有效采纳率目标 `>= 70%`；运行期由 `cr stats` 持续追踪 `pr-learn:*` 的真实命中与推翻率。
 
 ---
 
@@ -55,16 +61,19 @@
 
 ---
 
-## 四、分规格（Spec 01 ～ Spec 06）核心验收矩阵
+## 四、分规格（Spec 01 ～ Spec 09）核心验收矩阵
 
 | 规格 | 必测外部行为用例组 | 关键断言 |
 | :--- | :--- | :--- |
-| **[Spec 01](./specs/01-review-session-and-cli/spec.md)** | 零侵入快照与双粒度 Diff、基准解析（`--base` / `merge-base` / `HEAD`）、空 Diff 短路、大/二进制跳过、6 轮分批修复收敛、行为修复验证门禁、空头 **Rebuttal** 拦截、Delta Scope Lock、`>40%` 重度改写终审补验、单点停滞（2 次抗辩驳回 / 3 次停滞 / 12 轮）与 `cr status` / `cr guide` | `0 / 10 / 20 / 1` 语义退出码准确；`.git/index` 与 `HEAD` 零变动；未触碰旧代码零新阻塞；`advisory` 永不阻塞 |
-| **[Spec 02](./specs/02-multi-lens-arbitration-and-runners/spec.md)** | 三级零联网挂载解析（仓库 > `~/.agents/skills/` > 内置快照）、`source: vendored` 锁回、`source: external` 缺失报错、原生命令（`codex review`）挂载、**Lead Reviewer** 本仓优先压制与去重、证据 `evidence` 强约束、单透镜超时降级 vs 全败 `exit 1`、伪 CLI `512 KB` `stdin` 与 `-pgid` 清理 | 透镜不加 JSON Schema；主审 Schema 损坏最多重试 1 次；异构 `runner`/`model` 路由生效；孙进程零孤儿残留 |
-| **[Spec 03](./specs/03-escalation-precedents-and-attribution/spec.md)** | `.review/` 物理隔离与 `.gitignore` 自动维护、`scope` 跨层 `**` 匹配、未 `accept` 候选草稿隔离、孤儿 `scope` 路径告警、`cr resolve` 三分支（`uphold` / `overrule` / `exempt`）、高价值 **Rebuttal** 提名草稿、`cr precedent list/accept/reject` | `git status --porcelain` 仅含共享层转正判例；`exempt` 转正后新会话即刻压制同类误报 |
+| **[Spec 01](./specs/01-review-session-and-cli/spec.md)** | 零侵入快照与双粒度 Diff、基准解析（`--base` / `merge-base` / `HEAD`）、空 Diff 短路、大/二进制跳过、6 轮分批修复收敛、行为修复验证门禁、空头 **Rebuttal** 拦截、Delta Scope Lock、`>40%` 重度改写终审补验、单点停滞（2 次抗辩驳回 / 3 次停滞 / 12 轮）与 `cr status` / `cr guide` | `0 / 10 / 20 / 1` 语义退出码准确；被审仓库与 `.git/index` / `HEAD` 100% 物理零写入；未触碰旧代码零新阻塞；`advisory` 永不阻塞 |
+| **[Spec 02](./specs/02-multi-lens-arbitration-and-runners/spec.md)** | 三级零联网挂载解析（仓库只读技能/显式配置 > `<CR_HOME>/lenses/` 与 `~/.agents/skills/` > 内置快照）、`source: vendored` 锁回、`source: external` 缺失报错、原生命令（`codex review`）挂载、**Lead Reviewer** 本仓优先压制与去重、证据 `evidence` 强约束、单透镜超时降级 vs 全败 `exit 1`、伪 CLI `512 KB` `stdin` 与 `-pgid` 清理 | 透镜不加 JSON Schema；主审 Schema 损坏最多重试 1 次；异构 `runner`/`model` 路由生效；孙进程零孤儿残留 |
+| **[Spec 03](./specs/03-escalation-precedents-and-attribution/spec.md)** | `~/.cr/repos/<key>/` 状态隔离与仓库零写入、`scope` 跨层 `**` 匹配、未 `accept` 候选草稿隔离、孤儿 `scope` 与 `unpromoted_precedents` 告警、`cr resolve` 三分支（`uphold` / `overrule` / `exempt`）、高价值 **Rebuttal** 提名草稿、`cr learn list/accept/reject/rm` | 被审仓库 `git status --porcelain` 100% 零变更；`exempt` 转正后新会话即刻压制同类误报并提示固化后 `rm` |
 | **[Spec 04](./specs/04-skill-stub-and-offline-eval-suite/spec.md)** | `cr skill setup/remove` 临时 `HOME` 软链创建与宿主机目录克制、默认 `/cr` 与 `/code-review` 安全并存、非 `cr` 同名技能防误删保护、评测跑分器在预设替身下的满分/漏报/误报/顺从/越界计分准确性 | 不创建本机未装宿主的父配置目录；`remove` 仅删 `cr` 托管项；计分引擎数学误差为 `0` |
 | **[Spec 05](./specs/05-builtin-sota-lens-contracts/spec.md)** | 四级全仓广谱规格嗅探（非标路径 `rfcs/` 命中与回显 `resolved_spec_path`）、无规格跳过并输出 `spec_source_not_found` 与 `/to-spec` 引导、静态四镜专属 `<cr_context>` 与 `--add-dir`（`checklist.md`、`references/**`、`ponytail` 原则、信任边界、`focus_ranges`、依赖变更高亮）、`verification` `<cr_test_topology>` 窄目标映射与三步证伪、`env_unavailable` 降级、`cr lens list` 外部兼容性体检 | 绝不看代码逆向编造假规格；`standards` 纯 Fowler 异味仅 `advisory`；`simplification` 锁定 `full` 档位不挑战 `Spec`；`verification` 原仓零探针残留 |
-| **[Spec 06](./specs/06-local-telemetry-and-stats/spec.md)** | `events.jsonl` 与 `outcomes.jsonl` 字段完整性、零源码/Diff/提示词明文泄漏扫描、故障会话 `session_aborted` 留存、`.review/stats/` 只读降级、`telemetry.enabled: false` 与 `--no-telemetry` 关闭、单文件体积轮转 `.1` 跨文件聚合、`cr stats`（`--since` / `--lens` / `--last` / `--json`）及空仓库 `exit 0` | 遥测失败绝不改变主流程退出码；`session_id` 去重无重记；损坏尾行容错跳过；僵尸零命中判例准确标出 |
+| **[Spec 06](./specs/06-local-telemetry-and-stats/spec.md)** | `events.jsonl` 与 `outcomes.jsonl` 字段完整性、零源码/Diff/提示词明文泄漏扫描、故障会话 `session_aborted` 留存、`<CR_HOME>/repos/<key>/stats/` 只读降级、`telemetry.enabled: false` 与 `--no-telemetry` 关闭、单文件体积轮转 `.1` 跨文件聚合、`cr stats`（`--since` / `--lens` / `--last` / `--json`）及空仓库 `exit 0` | 遥测失败绝不改变主流程退出码；`session_id` 去重无重记；损坏尾行容错跳过；僵尸零命中判例准确标出 |
+| **[Spec 07](./specs/07-doctor-eval-and-runner-diagnostics/spec.md)** | 纯只读 `cr doctor`（6 类检查、回显 `cr_home`/`repo_state_dir`、缺失 `lead_reviewer` `exit 1`、部分透镜缺失 `warn`+`exit 0`、孤儿/未转正 **Precedent** 告警且零删文件、`--probe-runners` 模拟鉴权失败）、纯 `stdout` `cr eval`（默认目录探测、`--subset` 含 `learn`/`--case`/`--baseline`、达标 `exit 0` vs 红线失败 `exit 10`）、`CodexRunner`/`AgyRunner` 空 `stderr` JSONL 错误摘要提取与 `<cr_execution_override>` 封底约束 | 全离线秒级通过；`doctor` 与 `eval` 绝不写仓库或删文件；`stdout` 错误摘要单行截断 `<= 512B`；封底禁令位于 `</cr_lens_instructions>` 之后 |
+| **[Spec 08](./specs/08-learn-and-precedent-lifecycle/spec.md)** | `~/.cr/` 迁移与 `CR_HOME` 隔离、`--config <path>` / `CR_CONFIG` 优先级、多 `git worktree` 共享 `precedents/`/`stats/` 且隔离 `sessions/`、`internal/statefs` `*os.Root` 逃逸拦截、`internal/arch_test.go` `go/ast` 禁写扫描、`unpromoted_precedents` 告警、`cr learn`（顶层 `reviews`/`comments`/`body`/`changed_files` + 行内线程、`[bot]`/短评/40 行裁剪、零线程短路、`LinterConfigs` 注入、三段式正文、`enforcement_hint` 三分类含 `adr_decision`、`--dry-run`、伪 `gh`、`list`/`accept`/`reject`/`rm`）与 `cr eval --subset learn` 四项量化门禁 | 全周期被审仓库字节快照 100% 零变动；`*os.Root` 与 AST 测试拦截任何越界写盘；新提炼草稿严禁写入 `precedents/`；`learn` 噪音零泄漏与闭环增益达标 |
+| **[Spec 09](./specs/09-release-distribution-and-upgrade/spec.md)** | `cr version --json` 构建元数据、离线 `httptest.NewServer` 驱动 `cr upgrade`（`--check`、成功解包原子替换、`0o755` 权限保留、SHA-256 篡改/缺失拦截、`--force`/`--version`）、`scripts/install.sh` 离线语法与校验和验证、`.goreleaser.yaml` / CI 工作流 / npm 壳包配置解析 | SHA-256 失配返回 `exit 1` 且原可执行文件字节零变化；零新增 CGO 或第三方 Go 依赖 |
 
 ---
 
@@ -78,9 +87,9 @@
 4. 运行 `cr start --json`（退出码 `10`）→ 验证 `spec`/`standards`/`correctness`/`simplification`/`verification`/`security` 并发接收各自专属上下文包与 `--add-dir`；
 5. 连续运行 6 轮 `cr reply --json`：中间依次覆盖“无验证证据被拦截”“空依据 **Rebuttal** 被驳回”“增量锁定拦截未动旧代码新挑刺”“有据 **Rebuttal** 采纳”“累计改写 `> 40%` 触发终审补验”“同一 **Finding** 连续 2 次抗辩被拒触发 `ESCALATED`（退出码 `20`）”；
 6. 人类运行 `cr resolve <session-id> --action exempt` → 会话直达 `APPROVED`（退出码 `0`）并在候选目录自动生成 `exemption` 草稿；
-7. 运行 `cr precedent accept <id>` → 草稿原子移入正式 `.review/precedents/`；
-8. 发起第二场 `cr start --json` → 验证新 **Precedent** 即刻命中并压制同类原始发现；
-9. 运行 `cr stats --json` → 验证会话数、平均收敛轮数、P50/P95 耗时、护栏拦截计数、`Precision @ Blocking` 与新判例压制命中数全部精确闭合，且工作区 `.git/index` 字节 SHA-256 自始至终零变动。
+7. 运行 `cr learn accept <id>` → 草稿原子移入 `<CR_HOME>/repos/<key>/precedents/`；
+8. 发起第二场 `cr start --json` → 验证新 **Precedent** 即刻命中并压制同类原始发现，同时 `warnings` 输出 `unpromoted_precedents` 提醒转正后 `cr learn rm <id>`；
+9. 运行 `cr stats --json` → 验证会话数、平均收敛轮数、P50/P95 耗时、护栏拦截计数、`Precision @ Blocking` 与新判例压制命中数全部精确闭合，且被审仓库全目录树（含 `.git/index` 与 `HEAD`）字节 SHA-256 自始至终零变动、无 `.review/` 目录。
 
 ### 2. 八类故障与混沌注入用例表
 
@@ -91,7 +100,7 @@
 | 3 | `Runner` 运行期收到 `SIGINT` / `SIGTERM` 或超时 | 整棵子进程树（含派生孙进程）按 `-pgid` 回收，`tmp.index` 与 `/tmp/cr-verify-*` 销毁，`events.jsonl` 记录 `session_aborted` / `timeout` |
 | 4 | 并发 5 路透镜中 1 路超时/崩溃，4 路成功 | 记入 `warnings` 与 `events.jsonl`，用其余 4 路结果继续由 **Lead Reviewer** 仲裁完成；仅全败时返回退出码 `1` |
 | 5 | **Lead Reviewer** 首次返回非法 JSON | 自动附带校验错误信息发起 1 次修正重试：成功记 `schema_retry_ok` 继续，二次失败记 `schema_retry_failed` 并返回退出码 `1` |
-| 6 | `.review/stats/` 被设为只读无写权限 | 主命令 `stderr` 打印单行告警，评审结果与退出码 `0 / 10 / 20` 不受任何影响 |
+| 6 | `<CR_HOME>/repos/<key>/stats/` 被设为只读无写权限 | 主命令 `stderr` 打印单行告警，评审结果与退出码 `0 / 10 / 20` 不受任何影响 |
 | 7 | 工作区存在 `> 1 MiB` 或含 `\x00` 的未追踪新文件 | 快照跳过写入 Git 对象库并记录跳过清单，不撑爆 `.git/objects` |
 | 8 | 工作区相对基准为空 Diff | `cr start` 短路退出，零外部 `Runner` 子进程被拉起 |
 

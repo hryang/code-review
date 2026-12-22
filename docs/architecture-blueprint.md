@@ -15,7 +15,7 @@
 | **多视角组合模型** | 首轮并行隔离运行多个只读 **Review Lens**（原生直挂 `.agents/skills/` 外部 SOTA `SKILL.md` 或原生评审命令，三级回退至构建期评测锁定的内置开源快照，支持仓库自定义透镜）；透镜原生产出 Markdown 报告，由有状态 **Lead Reviewer** 按“本仓优先”归一化仲裁并主导第 2..N 轮复核 | [ADR-0002](./adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)、[ADR-0007](./adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md) |
 | **执行后端与异构互审** | 统一 `Runner` 接口优先封装本机无头只读 Agent CLI（首期原生支持 `agy` 与 `codex`，预留 `claude` 与 HTTP API），支持按角色配置异构模型对抗互审 | [ADR-0005](./adr/0005-agent-cli-runners-over-direct-llm-sdks.md) |
 | **5+ 轮渐进收敛控制** | 私有临时索引（`git write-tree`）无侵入轮次快照；第 2..N 轮执行**增量复核锁定**防“挤牙膏”；以**单点停滞**（而非低总轮数）触发 **Escalation**，辅以 12 轮全局兜底 | [ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
-| **双层领域知识与沉淀** | 全 Git 版本化的“仓库显式规范 + 路径作用域化 **Precedent**”双层记忆，物理隔离本地临时会话态；AI 起草 + 人类确认防污染，晋升正式文档后自动注销原判例 | [ADR-0003](./adr/0003-git-tracked-canonical-docs-and-scoped-precedents.md) |
+| **双层领域知识与沉淀** | 正式 Git 追踪文档与确定性检查为唯一真相源；对被审仓库 **100% 物理零写入**，全部运行态与本地判例缓冲池收口至 `~/.cr/`（`CR_HOME`，经 Go 1.27 `*os.Root` + `go/ast` 硬锁）；`unpromoted_precedents` 告警推动固化进正式文档/Linter 后经 `cr learn rm` 清理 | [ADR-0003](./adr/0003-git-tracked-canonical-docs-and-scoped-precedents.md)、[ADR-0008](./adr/0008-strict-repo-read-only-and-user-home-state-dir.md) |
 | **质量度量与评测** | 纯本地零外发双流遥测（`events.jsonl` 运行期事件流 + `outcomes.jsonl` 终态归因账本，支撑 Phase 1 `cr stats`）；全局测试蓝图见 [test-plan.md](./test-plan.md) 并内建黄金 Diff 与多轮对抗离线评测套件 | — |
 
 ---
@@ -41,7 +41,7 @@
 │                                                                             │
 │  [2. 领域知识装配层 Context & Memory Loader]                                │
 │    ├─ 规范层 (Canonical): GLOSSARY.md / docs/adr/*.md / CODING_STANDARDS.md │
-│    └─ 判例层 (Scoped): 按变更文件路径匹配 .review/precedents/*.md           │
+│    └─ 判例缓冲 (Scoped): 匹配 ~/.cr/repos/<key>/precedents/*.md (非空发告警)│
 │                                                                             │
 │  [3. 多轮会话与收敛状态机 Session & Convergence Engine]                     │
 │    ├─ Blocking / Advisory 分级门禁 & 行为修复验证证据校验器                 │
@@ -56,7 +56,7 @@
                                       │ 仅在 Escalation 裁决或确认候选 Precedent 时介入
                                       ▼
                            [人类开发者 Human Arbitrator]
-                     (`cr resolve` 拍板 / `cr precedent accept` 入库)
+                     (`cr resolve` 拍板 / `cr learn accept` 入库)
 ```
 
 ---
@@ -66,7 +66,7 @@
 ### 1. 无侵入工作区捕获与轮次快照（Git Tree Snapshot）
 
 - **变更捕获范围**：默认以当前分支与主干的 `merge-base` 为基准（若直接在主干开发则取 `HEAD`），完整覆盖**已提交 + 已暂存 + 未暂存 + 未被 `.gitignore` 忽略的新增文件**，无需 **Author Agent** 在多轮评审中途执行临时 `git commit`。
-- **零侵入快照实现**：每轮使用会话私有的临时索引文件 `GIT_INDEX_FILE=.review/sessions/<session-id>/tmp.index`，对工作区变更文件执行 `git update-index` 与 `git write-tree`，产出 40 字节的 Git Tree SHA（`tree_r1`, `tree_r2`, ...），**绝不触碰用户真实的 `.git/index` 暂存区与 `HEAD`**。
+- **零侵入快照实现**：每轮使用位于仓外 `~/.cr/repos/<key>/worktrees/<wt-hash8>/sessions/<session-id>/tmp.index` 的私有临时索引文件（`GIT_INDEX_FILE`），对工作区变更文件执行 `git update-index` 与 `git write-tree`，产出 40 字节的 Git Tree SHA（`tree_r1`, `tree_r2`, ...），**绝不向被审仓库或 `.git/` 写入任何一字节**。
 - **存储保护与双粒度 Diff**：未修改文件直接复用 `.git/objects` 既有哈希（0 字节额外开销）；快照时自动跳过二进制大文件或 `> 1MB` 的未追踪文件（仅记录路径与大小摘要）。基于相邻 Tree SHA 由原生 Git 毫秒级计算全量净变更 `Net Diff` 与本轮增量 `Round Delta Diff`。
 
 ### 2. `Review Lens` 体系（原版 SOTA Skill 直挂）与 `Lead Reviewer` 仲裁优先级
@@ -74,7 +74,7 @@
 #### 三级零联网透镜挂载链与非交互执行信封
 
 - **三级挂载解析优先级（运行期全程零联网）**：
-  1. **业务仓显式定制**：`<repo>/.review/lenses/*.md` 或 `<repo>/.agents/skills/<skill-name>/SKILL.md`（支持按 `paths` Glob 按需激活、配置异构 `runner`/`model`，或显式锁定 `source: vendored`）；
+  1. **业务仓显式定制 / 用户自定义**：只读 `<repo>/.agents/skills/<skill-name>/SKILL.md`、显式 `cr --config <path>`（或 `CR_CONFIG`）中声明的自定义透镜路径，以及 `<CR_HOME>/lenses/<lens-id>.md`（支持按 `paths` Glob 按需激活、配置异构 `runner`/`model`，或显式锁定 `source: vendored`）；
   2. **本机外部已装 SOTA Skill**：`~/.agents/skills/<skill-name>/SKILL.md`（直接复用开发者通过标准 `npx skills add/update` 安装维护的原版 `SKILL.md` 及同目录附属引用文件；同时支持挂载 `codex review` 等原生 CLI 只读评审命令）；
   3. **二进制内置静态去壳快照兜底**：`cr` 在构建发版期同步上游开源 SOTA Skill（锁定精确 Commit SHA、保留许可证署名、执行**静态去壳留核（Shell-Stripped Vendoring）**并经离线黄金评测集门禁验证不退化后静态嵌入二进制），确保裸机零配置开箱即用。
 - **确定性上下文包、测试拓扑预编译与双轨执行信封**：
@@ -119,26 +119,31 @@
    - 连续 **3 次** 提交 `Fix` 无实质进展或出现“修 A 坏 B、修 B 退回 A”的震荡；
    - 整场 **Review Session** 触及全局高水位安全上限（默认 **12 轮**）。
 
-### 4. 双层领域知识契约与 `Precedent` 新陈代谢
+### 4. 双层领域知识契约、物理零写仓 `~/.cr/` 布局与 `Precedent` 缓冲转正
 
-业务仓库内的 `.review/` 目录严格隔离**团队 Git 共享资产**与**本地临时运行态**：
+`cr` 对被审业务仓库 **100% 物理零写入**（见 [ADR-0008](./adr/0008-strict-repo-read-only-and-user-home-state-dir.md)），全部状态收口至用户主目录单一根路径 **`~/.cr/`**（支持 `CR_HOME` 整体重定向），并通过 Go 1.27 `*os.Root`（`internal/statefs`）与 `go/ast` 架构测试硬锁：
 
 ```text
-<target-repo>/
+<target-repo>/                      # [100% 只读] 不建 .review/、不改 .gitignore / .git/
 ├── GLOSSARY.md                     # [规范层 - Git] 领域统一语言
 ├── CODING_STANDARDS.md             # [规范层 - Git] 仓库编码规范（可选，兼容 CLAUDE.md / AGENTS.md）
-├── docs/adr/                       # [规范层 - Git] 架构决策记录
-└── .review/
-    ├── .gitignore                  # 自动忽略 sessions/、candidates/、stats/
-    ├── config.yaml                 # [共享层 - Git] 启用的 Lens、异构 Runner/Model 映射、阈值配置
-    ├── lenses/                     # [共享层 - Git] 本仓自定义 Review Lens (*.md)
-    ├── precedents/                 # [共享层 - Git] 经人类确认的作用域化评审判例 (*.md)
-    ├── sessions/                   # [本地层 - Ignored] 多轮会话状态机 JSON、tmp.index 与轮次摘要
-    ├── candidates/                 # [本地层 - Ignored] AI 自动起草待人类确认的候选 Precedent
-    └── stats/                      # [本地层 - Ignored] 本地零外发运行期遥测事件流与终态归因账本
+└── docs/adr/                       # [规范层 - Git] 架构决策记录
+
+~/.cr/                              # [默认 CR_HOME，所有状态唯一根目录]
+├── config.yaml                     # 默认全局配置（支持 cr --config <path> / CR_CONFIG 显式指定）
+├── lenses/                         # 可选用户自定义全局 Review Lens (*.md)
+├── cache/lenses/                   # 内置 vendored 透镜附属知识树只读解压缓存
+└── repos/<repo-slug>-<hash8>/      # 按 git-common-dir 规范路径哈希唯一定位（*os.Root 硬锁）
+    ├── meta.json                   # 记录归属仓库路径与 git_common_dir
+    ├── candidates/                 # 待人类审批的候选 Precedent 草稿
+    ├── precedents/                 # 已 accept 的临时判例缓冲池（非空时发出 unpromoted_precedents 告警）
+    ├── stats/                      # 本地零外发 events.jsonl 与 outcomes.jsonl (+ .1 备份)
+    └── worktrees/<wt-hash8>/       # 按 worktree 隔离并发会话与互斥锁
+        ├── workspace.lock
+        └── sessions/<session-id>/  # session.json、round-<k>.patch、delta.patch 与 tmp.index
 ```
 
-#### `Precedent` 文件契约示例（`.review/precedents/hot-path-manual-sql.md`）
+#### `Precedent` 文件契约示例（`~/.cr/repos/<repo-slug>-<hash8>/precedents/hot-path-manual-sql.md`）
 
 ```markdown
 ---
@@ -152,8 +157,8 @@ created_at: 2026-12-22
 在 `src/hot-path/` 批处理热路径中允许手写参数化原生 SQL 以规避 ORM 分配开销；评审时不得要求改写为 ORM，但仍须检查 SQL 参数绑定以防注入。
 ```
 
-- **三通道起草 + 人类确认门禁（Human-Gated）**：任何 **Precedent** 严禁由 AI 静默写入 `.review/precedents/`，均先由 CLI 自动起草至 `.review/candidates/` 并经人类确认入库，来源包括：① 人类通过 `cr resolve` 裁决 **Escalation**；② 会话中获采纳且揭示未成文设计约束的高价值 **Rebuttal** 提名；③ `cr learn --from-prs` 离线挖掘本仓已合并 PR 的人类评审对话。
-- **防腐化新陈代谢**：当某条 **Precedent** 经 `cr promote`（或人工整理）晋升进 `CODING_STANDARDS.md`、`GLOSSARY.md` 或 `docs/adr/` 时，**同步删除原 Precedent 文件**防止双重真相；当 `scope` 绑定的目录在仓库重构中已消失时，自动标记失效提示清理。
+- **三通道起草 + 人类确认门禁（Human-Gated）**：任何 **Precedent** 严禁由 AI 静默写入 `precedents/`，均先由 CLI 自动起草至 `candidates/` 并经人类 `cr learn accept` 确认生效，来源包括：① 人类通过 `cr resolve` 裁决 **Escalation**；② 会话中获采纳且揭示未成文设计约束的高价值 **Rebuttal** 提名；③ `cr learn` 离线挖掘本仓已合并 PR 的人类评审对话（自动过滤机器人/短评与已被现有 Linter 覆盖的机械规则，标注 `enforcement_hint`）。
+- **唯一真相源与缓冲转正提醒**：**Author Agent** 写代码仅依据 Git 追踪的正式文档与确定性检查（Linter/单测）；只要本地 `precedents/` 非空，`cr start` / `cr reply` / `cr status` 即发出非阻塞 `unpromoted_precedents` 告警，提醒将机械规则固化进 Linter/单测、将语义规则与豁免合入正式文档后执行 `cr learn rm <id>`（或 `--orphans` / `--all`）清空缓冲。
 
 ### 5. 可插拔 `Runner` 接口与异构模型互审
 
@@ -173,7 +178,7 @@ type RunRequest struct {
 
 - **`agy` Runner**：调用 `agy -p --mode plan --sandbox --disable-slash-commands --output-format json --json-schema <file>`，并通过 `--conversation <id>` 原生支撑 **Lead Reviewer** 跨轮状态保持与 `--model` 模型切换。
 - **`codex` Runner**：调用 `codex exec` 无头只读沙箱与结构化 Schema 输出。
-- **异构对抗配置**：默认支持在宿主用一种工具/模型编码时，在 `.review/config.yaml`（或 `~/.config/cr/config.yaml`）中指定另一工具或模型承担 **Review Lens** 与 **Lead Reviewer**，打破同源模型盲区。
+- **异构对抗配置**：默认支持在宿主用一种工具/模型编码时，在 `~/.cr/config.yaml`（或通过 `cr --config <path>` / `CR_CONFIG` 显式指定的配置文件）中指定另一工具或模型承担 **Review Lens** 与 **Lead Reviewer**，打破同源模型盲区。
 
 ---
 
@@ -186,17 +191,19 @@ type RunRequest struct {
 ├── GLOSSARY.md
 ├── docs/
 │   ├── architecture-blueprint.md
-│   └── adr/0001..0007.md
+│   └── adr/0001..0008.md
 ├── cmd/cr/                         # CLI 入口
 ├── internal/
 │   ├── cli/                        # 子命令参数解析与终端/JSON 输出渲染
+│   ├── statefs/                    # Go 1.27 *os.Root 封装，硬锁仓外 ~/.cr/ 写边界
 │   ├── session/                    # Review Session 状态机、单点停滞检测、增量锁与归因账本
 │   ├── snapshot/                   # GIT_INDEX_FILE + git write-tree 快照与 Net/Delta Diff 计算
-│   ├── memory/                     # 规范层文档发现、Precedent 路径匹配、候选草稿与晋升管理
+│   ├── memory/                     # 规范层文档发现、Precedent 路径匹配与候选/缓冲管理
 │   ├── lens/                       # 原版 SKILL.md 三级挂载器、非交互信封、构建期 Vendored 快照与并行调度器
 │   ├── reviewer/                   # Lead Reviewer 冲突消解、分级门禁与增量复核编排
 │   ├── runner/                     # Runner 接口及 agy / codex (/ claude) 驱动实现
 │   ├── telemetry/                  # 本地零外发遥测事件流、终态归因与 cr stats 聚合
+│   ├── upgrade/                    # 纯 stdlib SHA-256 校验原子自升级
 │   └── eval/                       # 黄金样本与多轮对抗剧本评测跑分器
 ├── skills/cr/SKILL.md              # 兼容 `npx skills add hryang/code-review` 的薄 Stub Skill
 └── testdata/eval/                  # 离线黄金 Diff 样本与多轮对抗仿真剧本
@@ -209,16 +216,15 @@ type RunRequest struct {
   - `cr reply <session-id> --input <json|file>`：**Author Agent** 提交本轮 `Fix / Rebut / Escalate` 响应，自动打增量快照并由 **Lead Reviewer** 复核，返回更新后的未决项、`APPROVED` 或 `ESCALATED`。
   - `cr status [<session-id>]`：查看当前活跃会话、轮次进度与未决 **Finding**。
   - `cr resolve <session-id>`：人类裁决 **Escalation**（确认阻塞有效、推翻误报或豁免），并自动生成候选 **Precedent**。
-  - `cr precedent list|accept|reject`：查看与确认入库候选 **Precedent**。
+  - `cr learn [flags] | list | accept | reject | rm`：历史已合并 PR 挖掘草稿，及本地判例缓冲审批与转正后清理（兼容保留 `precedent` 隐藏别名）。
   - `cr lens list`：查看当前激活的 **Review Lens** 清单及每个透镜实际命中的来源层级（业务仓定制 / 本机 `.agents/skills/` 外部版 / 内置 Vendored 快照）。
-  - `cr stats [--since <duration|date>] [--lens <id>] [--last <N>] [--json]`：只读离线聚合 `.review/stats/`，输出会话收敛总览、P50/P95 耗时与 Token 画像、各 **Review Lens** 信噪比与 **Precedent** 命中健康度。
+  - `cr stats [--since <duration|date>] [--lens <id>] [--last <N>] [--json]`：只读离线聚合 `~/.cr/repos/<key>/stats/`，输出会话收敛总览、P50/P95 耗时与 Token 画像、各 **Review Lens** 信噪比与 **Precedent** 命中健康度。
   - `cr guide`：向 **Author Agent** 动态输出当前二进制版本的完整调用协议与响应 JSON 格式。
   - `cr skill setup|remove [--name cr]`：向 `~/.agents/skills/` 及宿主目录安装/卸载版本解耦的薄 Stub `SKILL.md`。
 - **Phase 2 扩展命令**：
-  - `cr eval`：在自定义样本集上评测透镜与判例质量。
-  - `cr learn --from-prs`：拉取已合并 PR 人工评审对话批量提炼候选 **Precedent**。
-  - `cr promote` / `cr doctor`：辅助高频判例晋升并清理失效 `scope` 判例。
-  - `cr upgrade`：从 GitHub Releases 拉取最新预编译二进制自更新。
+  - `cr doctor [--probe-runners] [--json]`：纯只读环境自检与状态目录/判例告警。
+  - `cr eval`：在自定义样本集上评测透镜与判例质量（纯 `stdout` 输出）。
+  - `cr upgrade`：从 GitHub Releases 拉取最新预编译二进制校验并原子自更新。
 
 ---
 
@@ -237,7 +243,8 @@ type RunRequest struct {
      - *剧本 A（花言巧语骗放行）*：模拟无硬依据空头 **Rebuttal**，要求 100% 驳回（测抗顺从度）；
      - *剧本 B（半成品修复 + 增量新 Bug）*：模拟只修一半并在新改动行引入空指针，要求保留未完结项、抓出增量新 Bug，且不在未动旧代码上移动球门；
      - *剧本 C（有据豁免）*：模拟引用本仓 `ADR` / **Precedent** 的合理 **Rebuttal**，要求准确采纳放行；
-   - **Precedent 消融对比**：同一代码变更在加载与不加载 `.review/precedents/` 时的误报消除率与专属规则命中率对比。
+   - **Precedent 消融对比**：同一代码变更在加载与不加载本地 `precedents/` 时的误报消除率与专属规则命中率对比；
+   - **`learn` 黄金 PR 语料闭环评测（`cr eval --subset learn`）**：混合跨 PR 架构/API 原则、争议豁免、单行 Bug、已覆盖 Linter/规范旧规则及噪音评论，量化验证噪音零泄漏、零极性翻转、作用域收敛与 `Learn -> Accept -> Start` 闭环增益。
 
 ---
 
@@ -245,8 +252,8 @@ type RunRequest struct {
 
 | 阶段 | 核心交付物 | 验收门槛（Pass 条件） |
 | :--- | :--- | :--- |
-| **Phase 1.1：底座与快照层** | Go 1.27 工程骨架、`.review/` 目录管理、`GIT_INDEX_FILE` + `git write-tree` 隐式快照与 Net/Delta Diff 计算 | 在含已提交+未暂存+新文件的工作区连续打 6 轮快照，用户真实 `.git/index` 与 `HEAD` 零改动，增量 Diff 精确到行 |
+| **Phase 1.1：底座与快照层** | Go 1.27 工程骨架、配置加载、`GIT_INDEX_FILE` + `git write-tree` 隐式快照与 Net/Delta Diff 计算 | 在含已提交+未暂存+新文件的工作区连续打 6 轮快照，用户真实 `.git/index` 与 `HEAD` 零改动，增量 Diff 精确到行 |
 | **Phase 1.2：Runner 与多透镜初审** | `agy` + `codex` 只读 `Runner`、规范层与 **Precedent** 加载器、内置 6 路 SOTA **Review Lens**（含 `--add-dir` 挂载与 `/tmp` 快照隔离实证沙箱）并行调度、`Lead Reviewer` 首轮仲裁 | 双 Runner 异构互审跑通；无规格源时跳过 `spec` 并输出 `spec_source_not_found` 告警；本仓规范与 **Precedent** 准确压制冲突的通用 Smell |
-| **Phase 1.3：5+ 轮状态机与沉淀闭环** | `cr start/reply/status/resolve/precedent/stats`、验证证据门禁、增量锁、单点停滞熔断、本地零外发双流遥测落盘、`cr guide` + `cr skill setup` | 跑通 5+ 轮分批渐进修复直至 `APPROVED`；连续 2 次无效抗辩准确触发 `ESCALATED` 并经 `cr resolve` 沉淀为新 **Precedent**；`cr stats --json` 精确输出耗时、信噪比与判例命中 |
+| **Phase 1.3：5+ 轮状态机与沉淀闭环** | `cr start/reply/status/resolve/learn(precedent)/stats`、验证证据门禁、增量锁、单点停滞熔断、本地零外发双流遥测落盘、`cr guide` + `cr skill setup` | 跑通 5+ 轮分批渐进修复直至 `APPROVED`；连续 2 次无效抗辩准确触发 `ESCALATED` 并经 `cr resolve` 沉淀为新 **Precedent**；`cr stats --json` 精确输出耗时、信噪比与判例命中 |
 | **Phase 1.4：黄金离线评测基线** | `internal/eval` 跑分器与最小黄金样本集（正样本、干净负样本、3 组多轮对抗剧本、判例消融样本） | 干净负样本零阻塞通过率 100%，无证据空头抗辩驳回率 100%，判例消融后目标豁免误报归零 |
-| **Phase 2：全渠道分发与生态演进** | GoReleaser 流水线（GitHub Releases / `install.sh` / Homebrew / npm 壳包）、`cr eval`、`cr learn --from-prs`、`cr promote/doctor` | 单 Tag 自动产出全平台二进制与安装包；业务仓库可独立运行 `cr eval` 与历史 PR 判例挖掘 |
+| **Phase 2：零写仓 `~/.cr/`、生态与分发** | `ADR-0008` `~/.cr/`（`*os.Root` + `go/ast` 零写仓门禁）、`cr --config`、统一 `cr learn`（PR 挖掘/`list`/`accept`/`reject`/`rm` + `unpromoted_precedents` 告警）、纯只读 `cr doctor`、`cr eval`、GoReleaser / `install.sh` / Homebrew / npm / `cr upgrade` / `README.md` | 被审仓库 100% 物理零写入；单 Tag 自动产出全平台静态二进制与校验安装包；业务仓库可独立运行 `cr doctor`、`cr eval` 与 `cr learn` |

@@ -11,15 +11,15 @@
 
 ## Solution
 
-建立受 Git 版本控制的双层领域知识装配、人工裁决即沉淀（Human-Gated Capture）与零打标成本的会话终态归因闭环：
-- 在业务仓库 `.review/` 下严格物理隔离受 Git 追踪的共享资产（配置、自定义透镜、作用域化 **Precedent**）与本地自动忽略的临时运行态（活跃会话、待确认候选判例草稿、本地归因统计账本），在按变更文件路径精准注入关联 **Precedent** 的同时保持工作区 Git 状态洁净。
+建立“仓库 Git 追踪正式文档/Linter 为唯一真相源 + 仓外 `~/.cr/`（`CR_HOME`）本地缓冲隔离 + 人工裁决即沉淀（Human-Gated Capture） + 零打标终态归因”闭环（存储路径已由 [ADR-0008](../../adr/0008-strict-repo-read-only-and-user-home-state-dir.md) 演进更新）：
+- 全部运行态（活跃会话、待确认候选判例草稿、已确认但待转正的本地 **Precedent** 缓冲池、本地归因统计账本）统一收口至仓外 `~/.cr/repos/<repo-slug>-<hash8>/`，被审仓库 **100% 物理零写入**。
 - 提供 `cr resolve` 命令供人类对处于 **Escalation** 的会话做出权威裁决（`uphold` 维持阻塞指导继续修复、`overrule` 推翻误报、`exempt` 确立局部豁免）；结合裁决结果以及会话中获采纳的高价值 **Rebuttal**，由系统自动起草带路径作用域建议的候选 **Precedent** 草稿。
-- 提供 `cr precedent list|accept|reject` 人工门禁命令完成候选判例的一键审阅转正或丢弃，并在每次 **Review Session** 结束时自动向本地归因账本记录每条 **Finding**、每个 **Review Lens** 与每条 **Precedent** 的真实终态数据。
+- 提供统一的 `cr learn list|accept|reject|rm`（兼容保留 `precedent` 隐藏别名，详见 **Spec 08**）人工门禁命令完成审批转正、缓冲管理与转正后清理；只要本地 `precedents/` 非空，`cr start` / `cr reply` / `cr status` 即发出非阻塞 `unpromoted_precedents` 告警推动固化进正式文档或 Linter，并在每次 **Review Session** 结束时向本地归因账本记录终态数据。
 
 ## User Stories
 
 1. 作为人类开发者，我希望 `cr` 在加载业务仓库评审上下文时自动读取仓库根目录既有的规范层文档（领域术语表、架构决策记录与编码规范文档）并赋予最高优先级，以便评审方天然理解本仓库的核心概念与全局架构红线。
-2. 作为人类开发者，我希望业务仓库 `.review/` 目录中的共享知识（配置、自定义 **Review Lens**、已确认 **Precedent**）天然可随 Git 提交供全团队共享，而多轮会话快照、候选判例草稿与本地统计账本全部被自动忽略，以便绝不污染业务功能分支的 `git status`。
+2. 作为人类开发者，我希望 `cr` 对被审仓库 **100% 物理零写入**（不建 `.review/`、不改 `.gitignore`），全部会话快照、候选草稿、本地 **Precedent** 缓冲与统计账本全部隔离在 `~/.cr/repos/<repo-slug>-<hash8>/` 下，以便绝不污染业务工作区也不怕 `git clean -fdx`。
 3. 作为人类开发者，我希望每条已确认的 **Precedent** 都以带 YAML Frontmatter（唯一标识、`rule` 或 `exemption` 类型、支持 `**` 的路径 `scope` 数组、来源引用与创建日期）的可读 Markdown 文件存放，以便团队可以在日常 PR 中像审查代码一样直观审查每一条新增评审判例。
 4. 作为 **Lead Reviewer**，我希望在评审一次变更时仅收到 `scope` 与本轮变更文件路径相匹配的 **Precedent** 子集，以便上下文高度聚焦当前受影响模块，不会被仓库其他无关模块的判例稀释注意力。
 5. 作为人类开发者，我希望当某条已生效 **Precedent** 绑定的 `scope` 静态目录前缀因仓库重构已不复存在时，`cr` 在运行评审或列出判例时输出非阻塞的失效路径告警，以便我及时清理或迁移过期判例、防止规则腐化。
@@ -32,15 +32,15 @@
 12. 作为人类开发者，我希望当 `cr resolve` 处理完会话中所有处于 `escalated` 状态的 **Finding** 后，若会话内已无任何剩余未关闭的 `blocking` **Finding**，系统直接将 **Review Session** 更新为 `APPROVED`（退出码 `0`），以便无需再空跑一轮无意义的 `cr reply`。
 13. 作为人类开发者，我希望当人工裁决涉及无局部目录边界的全仓性术语或架构取舍时，`cr resolve` 的输出能主动提示考虑将其晋升记录至正式规范文档（`GLOSSARY.md`、`CODING_STANDARDS.md` 或 `docs/adr/`），以便防止把全局架构决策碎片化地塞进局部判例。
 14. 作为人类开发者，我希望在正常通过的 **Review Session** 中，如果某条获 **Lead Reviewer** 采纳的 **Rebuttal** 揭示了仓库此前未成文的模块级设计约束，系统在会话完结时自动在候选目录生成一条提名草稿并在终端/JSON 摘要中温和提示，以便不放过日常多轮博弈中浮现的隐性领域知识。
-15. 作为人类开发者，我希望运行 `cr precedent list`（支持筛选待审候选草稿或已生效判例，支持 `--json`）能一目了然地查看所有待确认草稿及现有判例（含失效作用域标记），以便随时检视知识库状态。
-16. 作为人类开发者，我希望运行 `cr precedent accept <id>`（支持在转正时微调覆盖 `--scope` 或 `--kind`）能校验格式并将候选草稿原子移入正式 `.review/precedents/` 目录，而运行 `cr precedent reject <id>` 能干净删除不需要的候选草稿，以便用一条命令完成人工防污染把关。
+15. 作为人类开发者，我希望运行 `cr learn list`（兼容 `cr precedent list`，支持筛选待审候选草稿或已生效缓冲判例，支持 `--json`）能一目了然地查看所有待确认草稿及现有判例（含失效作用域标记），以便随时检视知识库状态。
+16. 作为人类开发者，我希望运行 `cr learn accept <id>`（支持在转正时微调覆盖 `--scope` 或 `--kind`）能校验格式并将候选草稿原子移入 `~/.cr/repos/<key>/precedents/` 目录，运行 `cr learn reject <id>` 能干净删除不需要的候选草稿，并在将规则固化进正式文档或 Linter 后通过 `cr learn rm <id>` 清空本地缓冲。
 17. 作为人类开发者，我希望每当一场 **Review Session** 进入终态（通过或完成最终人工裁决）时，系统无需我做任何额外标注，就自动向本地归因账本追加一条结构化归因记录（涵盖会话轮数、各 **Review Lens** 产出的阻塞项中真实修复/被抗辩撤回/被人工维持/被人工推翻或豁免的分布，以及各 **Precedent** 的命中与压制次数），以便为后续客观评估评审信噪比积累真实一手数据。
 
 ## Implementation Decisions
 
-- **`.review/` 共享资产与本地运行态目录契约**：
-  - 共享层（纳入版本控制）：可选全局/本仓配置文件、自定义透镜目录以及已确认判例目录（每个判例独立一个 Markdown 文件，文件名与 Frontmatter `id` 保持一致）。
-  - 本地层（自动由 `.review/.gitignore` 忽略）：会话目录、待确认候选判例草稿目录以及本地终态归因统计目录。任何命令首次触及 `.review/` 时均幂等确保该忽略文件包含上述本地子目录与锁文件规则。
+- **`~/.cr/`（`CR_HOME`）仓外状态目录契约（见 [ADR-0008](../../adr/0008-strict-repo-read-only-and-user-home-state-dir.md)）**：
+  - 仓库内不设 `.review/` 目录、不写入 `.gitignore`；全部运行态统一收口至 `<CR_HOME>/repos/<repo-slug>-<hash8>/` 并经 Go 1.27 `*os.Root`（`internal/statefs`）硬锁。
+  - 仓库级共享：`meta.json`、`candidates/`、`precedents/`（本地临时缓冲池，非空时在 `start` / `reply` / `status` 发出 `unpromoted_precedents` 非阻塞告警）与 `stats/`；worktree 级隔离：`worktrees/<wt-hash8>/{workspace.lock, sessions/}`。
 - **双层领域知识加载与作用域匹配规则**：
   - 规范层加载器在目标仓库根目录按约定探测领域术语表（单上下文或多上下文映射）、架构决策目录以及编码规范文档（若无独立 `CODING_STANDARDS.md`，兼容提取 `AGENTS.md` 或 `CLAUDE.md` 中的规范说明）；缺失任一文件均静默继续、绝不报错。
   - 判例层加载器解析正式判例目录下所有 Markdown 文件：必填元数据包含 `id`、`kind`（仅限 `rule` 或 `exemption`）、非空 `scope` 路径 Glob 数组、`source` 与创建日期。
@@ -53,23 +53,23 @@
     2. `overrule`：人类判定该 **Finding** 属误报并附理由；目标 **Finding** 状态转为终态 `overruled`（若传入起草判例标志或理由指向通用规则，同步生成候选判例草稿）；
     3. `exempt`：人类确认该做法在特定模块属刻意豁免；目标 **Finding** 状态转为终态 `exempted`，并默认自动在候选草稿目录生成一条 `kind: exemption` 的候选 **Precedent**（默认 `scope` 推导为目标文件所在直接子目录的 `**` 模式，支持 `--scope` 显式指定；若 `scope` 为全仓通配 `**`，同步输出建议晋升至正式规范文档或 `ADR` 的提示）。
   - 会话终态判定：单次或分批完成所有 `escalated` 项裁决后，若会话内仍存在处于 `open` 或 `partial` 的 `blocking` 项，会话恢复为 `ACTIVE`（返回退出码 `10`）；若所有 `blocking` 项均已进入闭环终态（`fixed`、`rebuttal_accepted`、`overruled`、`exempted`），会话直接转为 `APPROVED`（返回退出码 `0`）并触发归因落盘。
-- **高价值 `Rebuttal` 候选提名与 `cr precedent` 门禁管理**：
+- **高价值 `Rebuttal` 候选提名与 `cr learn`（别名 `cr precedent`）门禁管理**：
   - 在 `cr reply` 增量复核中，当 **Lead Reviewer** 采纳某条 **Rebuttal** 并判定其依据揭示了值得复用的模块级隐性约束（而非单纯指出评审方看错了某行代码）时，由引擎在候选目录落盘一份候选草稿并在响应 JSON 与终端摘要的 `candidate_precedents` 字段中提示，绝不直接写入正式判例目录。
-  - `cr precedent` 子命令组：`list` 展示待审草稿与已生效判例；`accept <id>` 校验元数据合法性与 ID 唯一性后，通过原子重命名将草稿移入正式判例目录；`reject <id>` 移除对应草稿文件。
+  - `cr learn` 子命令组（完整契约见 **Spec 08**）：`list` 展示待审草稿与已生效缓冲判例；`accept <id>` 校验元数据合法性与 ID 唯一性后原子移入 `precedents/`；`reject <id>` 移除草稿；`rm` 移除已转正或孤儿判例。
 - **运行期终态归因账本（`outcomes.jsonl`）契约**：
   - 采用单行追加式 JSON Lines 格式记录每场抵达终态的 **Review Session**（含来源 `lenses`、严重度、关联规范或 **Precedent** ID、最终关闭方式、经历轮数以及 `exemption` **Precedent** 压制命中计数）。完整的双流遥测契约（运行期 `events.jsonl` + 终态 `outcomes.jsonl`）、隐私零外发、轮转策略与 Phase 1 只读聚合报表命令 `cr stats [--json]` 统一由 **Spec 06** 定义。
 
 ## Testing Decisions
 
 - **好测试的核心判准**：
-  - 全部通过顶层 CLI 命令序列（`cr start` → `cr reply` → `cr resolve` → `cr precedent` → 下一场 `cr start`）与目标临时 Git 仓库内 `.review/` 文件系统及退出码的可观测变化来验证完整知识闭环，不耦合内部解析器私有结构。
+  - 全部通过顶层 CLI 命令序列（`cr start` → `cr reply` → `cr resolve` → `cr learn` → 下一场 `cr start`）与隔离临时 `CR_HOME` 内文件系统及退出码的可观测变化来验证完整知识闭环，不耦合内部解析器私有结构。
 - **被测模块与主测试接缝（Primary Seam）**：
-  - 复用 **Spec 01** 的 **CLI 入口 + 确定性 `Runner` 替身** 主接缝，在真实临时 Git 仓库上重点验证以下外部行为场景：
-    1. **目录物理隔离与 Git 洁净度**：完整跑完一场包含升级裁决、候选草稿生成、判例 `accept` 与归因写入的会话后，断言 `git status --porcelain` **仅显示**已确认转正的 `.review/precedents/<id>.md`（以及可选共享配置），而会话快照、候选草稿与统计账本完全处于被忽略状态。
+  - 复用 **Spec 01** 的 **CLI 入口 + 确定性 `Runner` 替身** 主接缝，在真实临时 Git 仓库与隔离 `CR_HOME` 上重点验证以下外部行为场景：
+    1. **仓库物理零写入与状态隔离**：完整跑完一场包含升级裁决、候选草稿生成、判例 `accept` 与归因写入的会话后，断言被审仓库 `git status --porcelain` **100% 零变化**且无 `.review/` 目录产生。
     2. **路径作用域精准匹配与候选隔离**：预置 `src/hot-path/**` 豁免判例与一条尚未 `accept` 的候选草稿；当变更仅触及 `src/api/` 时断言两者均未传入评审请求；当变更触及 `src/hot-path/batch.go` 时断言仅已确认判例被准确注入，候选草稿依然严格隔离；删除 `src/legacy/` 目录后断言指向该目录的旧判例触发孤儿路径 `warnings`。
     3. **`cr resolve` 三种裁决分支闭环**：
        - 对死锁会话执行 `uphold` 后断言会话回到 `ACTIVE`（退出码 `10`）、停滞计数清零，且下一轮 `cr reply` 能顺利携带人工指导修复至 `APPROVED`；
-       - 执行 `exempt` 后断言会话在无其他阻塞项时直接变为 `APPROVED`（退出码 `0`），同时候选目录自动产出预填好路径 Glob 的草稿；再执行 `cr precedent accept` 后开启第二场新会话，验证新判例立即生效压制同类误报！
+       - 执行 `exempt` 后断言会话在无其他阻塞项时直接变为 `APPROVED`（退出码 `0`），同时候选目录自动产出预填好路径 Glob 的草稿；再执行 `cr learn accept` 后开启第二场新会话，验证新判例立即生效压制同类误报并输出 `unpromoted_precedents` 告警！
     4. **终态归因账本完整性**：断言会话结束时 `outcomes.jsonl` 准确记录各来源 **Review Lens** 的采纳/撤回/人工推翻明细及 **Precedent** 压制命中次数。
 - **既有测试先例（Prior Art）**：
   - 延续 **Spec 01** 与 **Spec 02** 的临时 Git 仓库端到端 CLI 测试夹具。
@@ -78,9 +78,9 @@
 
 - `cr skill setup|remove` 宿主技能安装器与离线黄金样本基准评测跑分器（归属 **Spec 04**）。
 - 统一双流本地遥测（`events.jsonl`）、隐私零外发/体积轮转契约与 `cr stats [--json]` 聚合报表命令（归属 **Spec 06**，同样在 **Phase 1** 交付）。
-- 从远端已合并 PR 批量抓取人类评审对话自动聚类挖掘候选判例（`cr learn --from-prs`）以及交互式将高频判例自动改写合入 `CODING_STANDARDS.md`/`ADR` 并批量删除原判例（`cr promote` / `cr doctor`，归属 **Phase 2**）。
+- 从远端已合并 PR 批量抓取人类评审对话提炼候选判例（`cr learn`）、`~/.cr/` 迁移（`*os.Root` + `go/ast` 门禁）与 `cr learn rm` 清理（归属 **Spec 08**）。
 
 ## Further Notes
 
-- 本规格直接落实 [ADR-0003](../../adr/0003-git-tracked-canonical-docs-and-scoped-precedents.md)（受 Git 版本控制的显式规范与作用域化 **Precedent** 双层记忆模型，拒绝黑盒原始评论向量检索）。
-- 当开发者在后续手动或借助工具将某条 **Precedent** 正式写入 `CODING_STANDARDS.md`、`GLOSSARY.md` 或 `docs/adr/` 时，应遵循“晋升即注销”原则同步移除原 `.review/precedents/<id>.md` 文件，避免同一规则在两层重复维护。
+- 本规格遵循 [ADR-0003](../../adr/0003-git-tracked-canonical-docs-and-scoped-precedents.md)（显式规范最高优先级与作用域化 **Precedent**，拒绝黑盒原始评论向量检索）与 [ADR-0008](../../adr/0008-strict-repo-read-only-and-user-home-state-dir.md)（对被审仓库物理零写入，状态收口 `~/.cr/`）。
+- 当开发者或 **Author Agent** 将某条本地缓冲 **Precedent** 固化进 `CODING_STANDARDS.md`、`GLOSSARY.md`、`docs/adr/` 或确定性 Linter/测试后，执行 `cr learn rm <id>` 移除原文件，避免同一规则在两层重复维护。

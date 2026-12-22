@@ -67,17 +67,17 @@
   - **后置单点停滞熔断器（Per-Finding Stall Breaker）**：每轮复核后逐项检查未关闭的 `blocking` **Finding**：若任一项 `rebuttal_reject_count >= 2`、或连续提交 `fix` 但未取得状态推进（或从已解决倒退重开）累计 `stalled_fix_count >= 3`、或收到显式 `escalate` 动作、或当前总轮数达到 `max_rounds`（默认 `12`），会话立即转入 `ESCALATED`（退出码 `20`）。
 - **与评审执行层的解耦接口边界**：
   - 会话状态机本身不直接拼接具体模型命令行，而是依赖抽象的首轮评审编排接口与增量复核接口（具体多透镜调度、仲裁提示词与外部进程 `Runner` 驱动由 Spec 02 定义）。
-- **本地会话持久化与并发安全**：
-  - 会话数据存放在目标仓库 `.review/` 下的本地忽略子目录中，首次写入时自动确保本地忽略规则存在。
-  - 所有会话修改命令在进入临界区前获取会话/工作区级排他文件锁（非阻塞获取失败立即报锁冲突退出），状态落盘统一采用同目录写入临时文件后原子重命名替换，并在 `defer` 中清理私有临时 Git 索引与锁文件。
+- **仓外会话持久化与并发安全（见 [ADR-0008](../../adr/0008-strict-repo-read-only-and-user-home-state-dir.md)）**：
+  - 会话数据统一存放在仓外 `~/.cr/repos/<repo-slug>-<hash8>/worktrees/<wt-hash8>/sessions/`（支持 `CR_HOME` 重定向，由 Go 1.27 `*os.Root` 硬锁保护），**不在被审仓库创建 `.review/` 或改动 `.gitignore`**。
+  - 所有会话修改命令在进入临界区前获取 `worktrees/<wt-hash8>/workspace.lock` 排他文件锁（非阻塞获取失败立即报锁冲突退出），状态落盘统一采用同目录写入临时文件后原子重命名替换，并在 `defer` 中清理私有临时 Git 索引与锁文件。
 
 ## Testing Decisions
 
 - **好测试的核心判准**：
-  - 只测系统在最高层边界暴露的**外部可观测行为**（CLI 标准输出 JSON/文本结构、进程退出码 `0/10/20/1`、目标 Git 仓库工作区与 `.review/` 本地持久化终态），绝不绑定内部结构体私有字段或为内部子模块编写脆弱的层间 Mock。
+  - 只测系统在最高层边界暴露的**外部可观测行为**（CLI 标准输出 JSON/文本结构、进程退出码 `0/10/20/1`、目标 Git 仓库零写入以及 `<CR_HOME>/repos/<key>/` 仓外持久化终态），绝不绑定内部结构体私有字段或为内部子模块编写脆弱的层间 Mock。
 - **被测模块与测试接缝（Primary Seam）**：
   - 统一采用 **CLI 命令入口 + 抽象评审/Runner 注入边界**作为唯一主测试接缝，在每个测试用例各自独立的真实临时 Git 仓库上端到端驱动命令序列：
-    1. **工作区快照零侵入与双粒度 Diff 测试**：在混合了已提交分支分叉、已暂存修改、未暂存修改、未 `git rm` 的直接文件删除、重命名、被 `.gitignore` 忽略文件、大于 `1 MiB` 未追踪二进制文件以及首次自动初始化 `.review/` 的真实临时 Git 仓库上连续运行 6 轮会话，硬性断言真实 `.git/index` 字节哈希与 `HEAD` 提交哈希分毫不差，`Round Delta Diff` 行区间精确无自污染。
+    1. **工作区快照零侵入与双粒度 Diff 测试**：在混合了已提交分支分叉、已暂存修改、未暂存修改、未 `git rm` 的直接文件删除、重命名、被 `.gitignore` 忽略文件与大于 `1 MiB` 未追踪二进制文件的真实临时 Git 仓库（搭配隔离临时 `CR_HOME`）上连续运行 6 轮会话，硬性断言被审仓库全目录树（含 `.git/index` 与 `HEAD`）字节哈希分毫不差且无 `.review/` 目录产生，`Round Delta Diff` 行区间精确无自污染。
     2. **5+ 轮渐进收敛与护栏状态机测试**：注入确定性多轮评审桩，完整覆盖 ① 6 轮分批修复（含中途 `partial` 半成品）顺利抵达 `APPROVED`（退出码 `10` → `0`）；② 第 3 轮评审桩试图对未动旧代码塞入新 `blocking` 项被增量锁自动拦截，而对 `Round Delta Diff` 新增行报出的回归缺陷正常立案；③ 缺少验证证据的行为类 `fix` 与无依据引用的空头 **Rebuttal** 被前置硬门禁准确拦截；④ 单条 **Finding** 连续 2 次抗辩被拒、连续 3 次修复原地打转、主动 `escalate` 及触及 12 轮上限准确返回退出码 `20`（`ESCALATED`）；⑤ 保留未改动的 `advisory` 项不影响 `blocking` 清零后以退出码 `0` 放行；⑥ 累计改写超 40% 时自动触发终审补验；⑦ 并发文件锁互斥拦截与中断后会话状态无损恢复。
 - **既有测试先例（Prior Art）**：
   - 本仓库当前尚无既有业务代码，本规格落地的“真实临时 Git 仓库 + 顶层 CLI 驱动 + 确定性外部评审替身”表驱动测试夹具将作为全库后续所有规格的标准测试基座。
@@ -85,10 +85,10 @@
 ## Out of Scope
 
 - 多透镜三级挂载引擎、**Lead Reviewer** 跨透镜优先级冲突消解与 `agy` / `codex` 无头只读 `Runner` 驱动实现（归属 **Spec 02**），以及内置 6 路 SOTA **Review Lens** 的去壳留核边界、专属上下文包与测试拓扑协同契约（归属 **Spec 05**）。
-- 人类对 **Escalation** 的裁决命令（`cr resolve`）、候选 **Precedent** 的自动草拟与审批命令（`cr precedent`）、`.review/precedents/` 路径匹配器以及运行期终态归因统计账本写入（归属 **Spec 03**）。
+- 人类对 **Escalation** 的裁决命令（`cr resolve`）、候选 **Precedent** 的自动草拟与审批命令（`cr learn`，兼容别名 `cr precedent`）、`<CR_HOME>/repos/<key>/precedents/` 路径匹配器以及运行期终态归因统计账本写入（归属 **Spec 03** 与 **Spec 08**）。
 - `cr skill setup|remove` 宿主技能自动安装器、版本解耦薄 Stub `SKILL.md` 文件以及离线黄金 Diff 样本与多轮对抗评测跑分器（归属 **Spec 04**）。
 - 本地运行期遥测事件流（`events.jsonl`）、终态归因（`outcomes.jsonl`）与只读报表命令 `cr stats`（归属 **Spec 06**）。
-- 多渠道预编译自动发版与 `cr upgrade`、`cr eval`、`cr learn --from-prs`、`cr promote` 及 `cr doctor`（归属 **Phase 2** 后续规格）。
+- 纯只读 `cr doctor`、`cr eval`、统一 `cr learn`（含 PR 挖掘与 `~/.cr/` 迁移）及多渠道预编译自动发版/`cr upgrade`（归属 **Spec 07 ～ Spec 09**）。
 
 ## Further Notes
 

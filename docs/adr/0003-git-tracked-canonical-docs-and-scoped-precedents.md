@@ -1,6 +1,8 @@
 # 采用 Git 版本化的显式规范与作用域化 Precedent 双层记忆模型
 
-为了让代码评审随项目演进越发贴合领域上下文，同时避免历史零散评论在架构变迁后沦为陈旧噪音，我们决定采用全部受 Git 版本控制的双层知识架构：第一层直接消费仓库既有的显式领域文档（`GLOSSARY.md`、`docs/adr/`、`CODING_STANDARDS.md`）作为最高优先级约束；第二层将经人类确认的高价值反馈沉淀为绑定路径作用域的 **Precedent**，并在成熟后晋升至第一层正式文档。我们明确拒绝针对全量原始历史评审评论建立黑盒向量检索（RAG）。
+为了让代码评审随项目演进越发贴合领域上下文，同时避免历史零散评论在架构变迁后沦为陈旧噪音，我们决定采用“仓库显式规范 + 作用域化 **Precedent**”双层知识架构：第一层直接消费仓库既有的 Git 版本化显式领域文档（`GLOSSARY.md`、`docs/adr/`、`CODING_STANDARDS.md`）与确定性自动检查作为最高优先级约束；第二层将经人类确认的高价值反馈沉淀为绑定路径作用域的 **Precedent**，并在成熟后晋升至第一层正式文档或自动检查。我们明确拒绝针对全量原始历史评审评论建立黑盒向量检索（RAG）。
+
+> **演进说明（2026-12-22）**：本 ADR 关于“拒绝 RAG、正式文档最高优先级与作用域化 **Precedent** 晋升机制”的核心原则继续有效；关于 **Precedent** 存储位置的决策已由 [ADR-0008](./0008-strict-repo-read-only-and-user-home-state-dir.md) 演进更新——为确保对被审仓库 100% 物理零写入，不再在仓库内创建 `.review/`，已确认 **Precedent** 改存 `~/.cr/repos/<repo-slug>-<hash8>/precedents/` 作为本地评审缓冲池，由 `unpromoted_precedents` 告警推动其固化进 Git 追踪的正式文档或 Linter 后通过 `cr learn rm` 清理。
 
 ## Considered Options
 

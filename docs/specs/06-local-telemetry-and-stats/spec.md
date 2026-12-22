@@ -12,16 +12,16 @@
 ## Solution
 
 构建“**100% 纯本地零外发（Zero Phone-Home） + 双流 JSONL 账本（运行期 `events.jsonl` 事件流 + 终态 `outcomes.jsonl` 归因账本） + 零阻塞容错写入与体积轮转 + Phase 1 原生 `cr stats` 离线报表**”可观测体系：
-- 所有遥测数据仅追加写入目标仓库已自动忽略的 `.review/stats/` 本地目录，**严禁任何网络外发**，**严禁记录业务源码、完整 Diff、完整提示词或环境变量明文**，并支持通过配置或 CLI 标志一键关闭。
+- 所有遥测数据仅追加写入仓外 `~/.cr/repos/<repo-slug>-<hash8>/stats/`（支持 `CR_HOME` 重定向，由 `*os.Root` 硬锁，被审仓库物理零写入），**严禁任何网络外发**，**严禁记录业务源码、完整 Diff、完整提示词或环境变量明文**，并支持通过配置或 CLI 标志一键关闭。
 - 通过 `events.jsonl` 逐轮逐次记录运行期耗时、Token 用量、子进程状态、超时/环境缺失降级、结构化输出重试、状态机护栏拦截与中途终止原因；通过 `outcomes.jsonl` 在会话闭环终态记录每条 **Finding**、每个 **Review Lens** 与每条 **Precedent** 的真实归因。
 - 提供只读的 `cr stats` 子命令（支持时间窗口、透镜过滤、最近会话数与 `--json` 输出），一键输出收敛摘要、P50/P95 耗时与 Token 画像、各透镜 `Precision @ Blocking` 信噪比及 **Precedent** 命中健康度。
 
 ## User Stories
 
-1. 作为人类开发者，我希望 `cr` 的全部遥测数据 100% 仅保存在本地已忽略的 `.review/stats/` 目录中，绝不向任何外部服务器发送任何网络请求，以便放心在私有商业仓库中使用。
+1. 作为人类开发者，我希望 `cr` 的全部遥测数据 100% 仅保存在仓外本地 `~/.cr/repos/<key>/stats/` 目录中，绝不向任何外部服务器发送任何网络请求，以便放心在私有商业仓库中使用。
 2. 作为人类开发者，我希望 `cr` 写入的所有本地遥测记录严格剥离业务源码片段、完整 Diff、完整提示词与环境变量明文，仅保存指标数值、标识、耗时、枚举状态与规则/判例编号，以便即便日志被分享排障也不会泄露源码机密。
-3. 作为人类开发者，我希望能在 `.review/config.yaml` 中设置 `telemetry.enabled: false`，或在单次命令中传入 `--no-telemetry` 关闭遥测记录，以便在极端受限环境下完全不产生统计写入。
-4. 作为 **Author Agent**，我希望当 `.review/stats/` 目录因磁盘只读或权限受限导致遥测写入失败时，`cr` 仅向 `stderr` 输出一条非阻塞告警而绝不中断评审流程或篡改 `0 / 10 / 20` 语义退出码，以便遥测故障永远不会阻塞研发交付。
+3. 作为人类开发者，我希望能在 `config.yaml`（`~/.cr/config.yaml` 或 `--config <path>`）中设置 `telemetry.enabled: false`，或在单次命令中传入 `--no-telemetry` 关闭遥测记录，以便在极端受限环境下完全不产生统计写入。
+4. 作为 **Author Agent**，我希望当 `stats/` 目录因磁盘只读或权限受限导致遥测写入失败时，`cr` 仅向 `stderr` 输出一条非阻塞告警而绝不中断评审流程或篡改 `0 / 10 / 20` 语义退出码，以便遥测故障永远不会阻塞研发交付。
 5. 作为 `cr` 维护者，我希望每一轮 `cr start` 与 `cr reply` 在完成快照构建与上下文/测试拓扑预编译后立即向 `events.jsonl` 追加 `round_lifecycle` 事件（含 `snapshot_ms`、`context_compile_ms`、变更文件数、变更增删行数及跳过的大/二进制文件数），以便快速定位非模型侧的本地性能瓶颈。
 6. 作为 `cr` 维护者，我希望每次外部 `Runner` 调用结束（含成功、跳过、超时、异常、`env_unavailable` 或结构化输出重试）都立即向 `events.jsonl` 追加 `runner_invocation` 事件（含角色标识、来源层级、沙箱模式、目标 `Runner` 与模型名、`duration_ms`、`prompt_bytes`、`output_bytes` 及状态码），以便精确统计各路 **Review Lens** 的延迟与稳定性。
 7. 作为人类开发者，我希望当底层 `agy` 或 `codex` 的结构化 JSON 响应原生携带 Token 消耗字段时，`runner_invocation` 事件自动提取并记录 `input_tokens`、`output_tokens` 与 `cached_tokens`（缺失时留空且绝不额外发请求查询），以便在无额外成本前提下跟踪模型开销。
@@ -32,13 +32,13 @@
 12. 作为人类开发者，我希望运行 `cr stats` 时能看到清晰紧凑的四段终端诊断报表：① 会话收敛总览（总场数、通过/升级/中止分布、平均与 P95 收敛轮数）；② 耗时与 Token 画像（快照/预编译、各透镜与 **Lead Reviewer** 的 P50/P95 耗时、超时率、`env_unavailable` 率与 Schema 重试率）；③ 各 **Review Lens** 信噪比（`blocking` 总数、`fixed` / `upheld_then_fixed` / `rebuttal_accepted` / `overruled` / `exempted` 分布与 `Precision @ Blocking`）；④ **Precedent** 健康度（每条已生效判例的压制命中次数及长期零命中提示）。
 13. 作为人类开发者或自动化脚本，我希望 `cr stats` 支持 `--since <duration|YYYY-MM-DD>`（如 `7d`、`30d`）、`--lens <id>`、`--last <N>` 以及严格单对象 `--json` 输出，以便按时间窗或指定透镜切片分析并接入脚本。
 14. 作为新仓库开发者，我希望在尚无任何历史评审数据时运行 `cr stats`（含 `--json`）能优雅展示空状态提示并返回退出码 `0`，而不是报错退出。
-15. 作为人类开发者，我希望在开启 `cr stats` 查询时，程序完全只读离线聚合 `.review/stats/` 目录（含当前文件与 `.1` 备份），绝不触发任何子进程、外部 `Runner` 或网络请求。
-16. 作为人类开发者，我希望多进程并发写 `.review/stats/`（如并发子进程收尾）时单行 JSON 记录不会交错撕裂，且解析器对偶发损坏尾行具备容错跳过能力并记录统计告警，以便确保报表长期可用。
+15. 作为人类开发者，我希望在开启 `cr stats` 查询时，程序完全只读离线聚合 `~/.cr/repos/<key>/stats/` 目录（含当前文件与 `.1` 备份），绝不触发任何子进程、外部 `Runner` 或网络请求。
+16. 作为人类开发者，我希望多进程并发写 `stats/`（如并发子进程收尾）时单行 JSON 记录不会交错撕裂，且解析器对偶发损坏尾行具备容错跳过能力并记录统计告警，以便确保报表长期可用。
 
 ## Implementation Decisions
 
 - **隐私、零外发与非阻塞容错硬契约**：
-  - 全部统计与事件文件统一落盘于 `.review/stats/`（由 `.review/.gitignore` 自动忽略，绝不污染业务仓库 `git status`）。
+  - 全部统计与事件文件统一落盘于 `~/.cr/repos/<repo-slug>-<hash8>/stats/`（绝不向被审仓库写入任何文件）。
   - **零外发红线**：不引入任何外部遥测 SDK、HTTP 上报端或匿名使用量统计。
   - **零源码明文红线**：所有遥测事件严格采用字段白名单结构化序列化，严禁写入代码内容、Diff 正文、提示词正文、原始报错堆栈全文或环境变量值；`reason` / `error_class` 字段仅允许短枚举码或受长度上限截断且不含源码片段的分类标签。
   - **开关与降级**：支持配置文件 `telemetry.enabled: true|false`（默认 `true`）与单次 CLI 全局标志 `--no-telemetry`；任意写入、建目录或轮转失败均按 best-effort 处理，仅向 `stderr` 打印单行告警，**绝不改变主命令语义退出码**。
@@ -57,7 +57,7 @@
 
 - **原子单行追加与定量体积轮转契约**：
   - 每次写入前先将完整单行 JSON（含末尾 `\n`）序列化到内存缓冲，再通过文件互斥锁或 `O_APPEND` 单次写入确保并发下不出现半行交错。
-  - 支持在 `.review/config.yaml` 配置 `telemetry.max_file_bytes`（默认 `20 MiB`）；当目标文件写入前已达上限时，将其原子重命名为 `<name>.1`（覆盖旧 `.1`），再新建同名活跃文件继续写入。
+  - 支持在 `config.yaml` 配置 `telemetry.max_file_bytes`（默认 `20 MiB`）；当目标文件写入前已达上限时，将其原子重命名为 `<name>.1`（覆盖旧 `.1`），再新建同名活跃文件继续写入。
 
 - **`cr stats` 只读聚合命令契约**：
   - 支持标志位：`--since <duration|YYYY-MM-DD>`、`--lens <id>`、`--last <N>`、`--json`。
@@ -65,18 +65,18 @@
   - 核心指标计算口径：
     - `Precision @ Blocking = (fixed + upheld_then_fixed) / (fixed + upheld_then_fixed + rebuttal_accepted + overruled + exempted)`（分母为 `0` 时输出 `null` / `N/A`）；
     - 耗时分位数（`p50_ms`、`p95_ms`）按实际执行的调用样本（排除 `skipped`）计算；
-    - **Precedent** 健康度：联合读取当前仓 `.review/precedents/*.md` 的已生效判例清单与统计账本中的 `precedent_hits`，标记在统计窗口内命中为 `0` 的潜在僵尸判例（不自动删除）。
+    - **Precedent** 健康度：联合读取当前仓库对应的 `<CR_HOME>/repos/<key>/precedents/*.md` 清单与统计账本中的 `precedent_hits`，标记在统计窗口内命中为 `0` 的潜在僵尸判例（不自动删除）。
   - 无任何统计文件或过滤后样本为空时，输出清晰的空状态 JSON/文本并返回退出码 `0`。
 
 ## Testing Decisions
 
 - **好测试的核心判准**：
-  - 只验证最高层 CLI 对外可观测行为（`.review/stats/` 目录下的真实 JSONL 记录结构与隐私边界、`cr stats` 的 stdout JSON/文本与退出码 `0`、以及只读故障注入下主流程 `cr start/reply` 行为零退化），不绑定内部计数缓冲器私有实现。
+  - 只验证最高层 CLI 对外可观测行为（`<CR_HOME>/repos/<key>/stats/` 目录下的真实 JSONL 记录结构与隐私边界、`cr stats` 的 stdout JSON/文本与退出码 `0`、以及只读故障注入下主流程 `cr start/reply` 行为零退化），不绑定内部计数缓冲器私有实现。
 - **被测模块与测试接缝（Primary Seam）**：
-  - 复用 **Spec 01 ～ Spec 05** 的 **CLI 入口 + 确定性 `Runner` 替身** 主接缝，在真实临时 Git 仓库上端到端验证：
-    1. **双流完整度与零隐私泄漏测试**：跑通包含多轮修复、一次缺验证证据拦截、一次抗辩采纳、一次 `cr resolve` 与判例压制的会话后，校验 `events.jsonl` 与 `outcomes.jsonl` 精确包含各轮生命周期、各透镜耗时/Token/状态、护栏事件与终态归因，使用特征字符串扫描**断言全部遥测文件中 0 处业务源码、Diff 或提示词明文出现**，且 `git status --porcelain` 完全忽略 `.review/stats/`；
+  - 复用 **Spec 01 ～ Spec 05** 的 **CLI 入口 + 确定性 `Runner` 替身** 主接缝，在真实临时 Git 仓库与隔离临时 `CR_HOME` 上端到端验证：
+    1. **双流完整度与零隐私泄漏测试**：跑通包含多轮修复、一次缺验证证据拦截、一次抗辩采纳、一次 `cr resolve` 与判例压制的会话后，校验 `events.jsonl` 与 `outcomes.jsonl` 精确包含各轮生命周期、各透镜耗时/Token/状态、护栏事件与终态归因，使用特征字符串扫描**断言全部遥测文件中 0 处业务源码、Diff 或提示词明文出现**，且被审仓库 `git status --porcelain` 100% 零变化；
     2. **异常中止与降级事件测试**：注入单透镜超时、`env_unavailable`、**Lead Reviewer** Schema 损坏重试及全败（退出码 `1`）场景，断言即便会话未达 `APPROVED`，`events.jsonl` 仍完整记录故障事件且 `cr stats --json` 精确反映超时率与重试率；
-    3. **容错降级与关闭开关测试**：将 `.review/stats/` 设为只读权限验证 `cr start` 仍按正常退出码完成且仅 `stderr` 输出告警；验证 `telemetry.enabled: false` 与 `--no-telemetry` 下零事件写入；
+    3. **容错降级与关闭开关测试**：将 `<CR_HOME>/repos/<key>/stats/` 设为只读权限验证 `cr start` 仍按正常退出码完成且仅 `stderr` 输出告警；验证 `telemetry.enabled: false` 与 `--no-telemetry` 下零事件写入；
     4. **体积轮转、过滤切片与空状态测试**：以小阈值配置触发 `.1` 备份轮转后运行 `cr stats --json`，断言跨 `.1` + 当前文件聚合零丢数；验证 `--since`、`--lens`、`--last` 筛选、`session_id` 去重、损坏尾行容错跳过、僵尸零命中判例标记以及空仓库返回退出码 `0`。
 - **既有测试先例（Prior Art）**：
   - 统一复用 **Spec 01 ～ Spec 05** 的真实临时 Git 仓库 + 顶层 CLI 驱动表驱动测试夹具。
