@@ -1,0 +1,144 @@
+package cli
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/hryang/code-review/internal/protocol"
+)
+
+type guideExitCode struct {
+	Code    int    `json:"code"`
+	Name    string `json:"name"`
+	Meaning string `json:"meaning"`
+}
+
+type guideCommand struct {
+	Name    string `json:"name"`
+	Usage   string `json:"usage"`
+	Summary string `json:"summary"`
+}
+
+type guideEnvelope struct {
+	SchemaVersion      int                   `json:"schema_version"`
+	Version            string                `json:"version"`
+	ExitCodes          []guideExitCode       `json:"exit_codes"`
+	Commands           []guideCommand        `json:"commands"`
+	WorkflowLoop       []string              `json:"workflow_loop"`
+	ReplySchemaExample protocol.ReplyPayload `json:"reply_schema_example"`
+}
+
+func buildGuideEnvelope() guideEnvelope {
+	return guideEnvelope{
+		SchemaVersion: protocol.SchemaVersion,
+		Version:       Version,
+		ExitCodes: []guideExitCode{
+			{
+				Code:    protocol.ExitApproved,
+				Name:    "APPROVED",
+				Meaning: "Review Session approved (0 open blocking Findings), empty diff shortcut, or read-only/admin command succeeded.",
+			},
+			{
+				Code:    protocol.ExitChangesRequested,
+				Name:    "CHANGES_REQUESTED",
+				Meaning: "Review Session is ACTIVE with open or partial blocking Findings; fix/verify or submit an evidence-backed Rebuttal and run cr reply.",
+			},
+			{
+				Code:    protocol.ExitEscalated,
+				Name:    "ESCALATED",
+				Meaning: "Escalation triggered; stop the automatic loop immediately and ask a human to run cr resolve.",
+			},
+			{
+				Code:    protocol.ExitRuntimeError,
+				Name:    "RUNTIME_ERROR",
+				Meaning: "Argument/payload validation error, lock conflict, missing external lens, all active lenses failed, or Lead Reviewer schema failure.",
+			},
+		},
+		Commands: []guideCommand{
+			{Name: "guide", Usage: "cr guide [--json]", Summary: "Print the current binary protocol, exit codes, and payload schema."},
+			{Name: "skill", Usage: "cr skill setup|remove [flags]", Summary: "Manage the thin version-decoupled /cr host skill stub."},
+			{Name: "start", Usage: "cr start [--base <ref>] [--spec <path>] [--no-exec-verify] [--json]", Summary: "Snapshot the workspace non-destructively and run Round 1 review."},
+			{Name: "status", Usage: "cr status [<session-id>] [--json]", Summary: "Inspect the active or specified Review Session and its Findings."},
+			{Name: "reply", Usage: "cr reply <session-id> --input <file|-> [--json]", Summary: "Submit structured Author Agent responses for Round 2..N incremental review."},
+			{Name: "resolve", Usage: "cr resolve <session-id> --action uphold|overrule|exempt [--json]", Summary: "Human arbitration command for an escalated Review Session."},
+			{Name: "precedent", Usage: "cr precedent list|accept|reject [args]", Summary: "Inspect or promote Precedent candidates bound to path scopes."},
+			{Name: "lens", Usage: "cr lens list [--json]", Summary: "List configured Review Lenses, resolved sources, and compatibility warnings."},
+			{Name: "stats", Usage: "cr stats [--since <dur>] [--lens <id>] [--last <n>] [--json]", Summary: "Summarize local Review Session telemetry and attribution metrics."},
+		},
+		WorkflowLoop: []string{
+			"1. Run `cr guide --json` (or `cr guide`) when starting to align with the installed binary contract.",
+			"2. Run `cr start --json` to snapshot the workspace (real .git/index and HEAD are never modified) and start Round 1.",
+			"3. Exit code 0 means APPROVED (or empty diff); stop and summarize.",
+			"4. Exit code 10 means CHANGES_REQUESTED; address every open/partial blocking Finding (advisory Findings never block).",
+			"5. For action=fix on Findings with requires_verification=true, include verification.command and verification.output_summary (or verification.unverified_reason).",
+			"6. For action=rebut, include non-empty evidence_refs grounded in repo standards, specs, ADRs, or measured output.",
+			"7. Pipe the ReplyPayload JSON into `cr reply <session-id> --input - --json` and repeat based on the returned exit code.",
+			"8. Exit code 20 means ESCALATED; halt immediately and hand the session ID to a human for `cr resolve`.",
+		},
+		ReplySchemaExample: protocol.ReplyPayload{
+			Responses: []protocol.FindingResponse{
+				{
+					FindingID: "F-001",
+					Action:    protocol.ReplyActionFix,
+					Summary:   "Protected shared map accesses with sync.RWMutex.",
+					Verification: &protocol.VerificationEvidence{
+						Command:          "go test -race ./pkg/store",
+						OutputSummary:    "PASS ok pkg/store 0.41s",
+						UnverifiedReason: "",
+					},
+					EvidenceRefs: []string{},
+				},
+			},
+		},
+	}
+}
+
+func runGuide(_ context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, _ *Dependencies) int {
+	fs := flag.NewFlagSet("guide", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	asJSON := fs.Bool("json", false, "output structured JSON protocol guide")
+	if err := fs.Parse(args); err != nil {
+		return protocol.ExitRuntimeError
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "guide: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return protocol.ExitRuntimeError
+	}
+
+	env := buildGuideEnvelope()
+	if *asJSON {
+		if err := writeJSON(stdout, env); err != nil {
+			_, _ = fmt.Fprintf(stderr, "guide: %v\n", err)
+			return protocol.ExitRuntimeError
+		}
+		return protocol.ExitApproved
+	}
+
+	printGuideText(stdout, &env)
+	return protocol.ExitApproved
+}
+
+func printGuideText(w io.Writer, env *guideEnvelope) {
+	_, _ = fmt.Fprintf(w, "cr protocol guide (version %s, schema v%d)\n\n", env.Version, env.SchemaVersion)
+
+	_, _ = fmt.Fprintf(w, "Exit Codes:\n")
+	for _, ec := range env.ExitCodes {
+		_, _ = fmt.Fprintf(w, "  %-2d %-18s %s\n", ec.Code, ec.Name, ec.Meaning)
+	}
+
+	_, _ = fmt.Fprintf(w, "\nCommands:\n")
+	for _, cmd := range env.Commands {
+		_, _ = fmt.Fprintf(w, "  %-10s %s\n             %s\n", cmd.Name, cmd.Usage, cmd.Summary)
+	}
+
+	_, _ = fmt.Fprintf(w, "\nAuthor Agent Workflow Loop:\n")
+	for _, step := range env.WorkflowLoop {
+		_, _ = fmt.Fprintf(w, "  %s\n", step)
+	}
+
+	_, _ = fmt.Fprintf(w, "\ncr reply Payload Example:\n")
+	_ = writeJSON(w, env.ReplySchemaExample)
+}
