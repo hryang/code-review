@@ -15,6 +15,7 @@ var gatedPackages = []string{
 	"internal/cli",
 	"internal/config",
 	"internal/eval",
+	"internal/learn",
 	"internal/memory",
 	"internal/reviewer",
 	"internal/session",

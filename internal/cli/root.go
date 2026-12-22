@@ -72,9 +72,13 @@ var subcommands = map[string]commandFunc{
 	"status":    runStatus,
 	"reply":     runReply,
 	"resolve":   runResolve,
+	"learn":     runLearn,
 	"precedent": runPrecedent,
 	"lens":      runLens,
 	"stats":     runStats,
+	"doctor":    runDoctor,
+	"upgrade":   runUpgrade,
+	"version":   runVersion,
 }
 
 // Execute parses global flags, dispatches the requested cr subcommand,
@@ -108,9 +112,8 @@ func Execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	case "-h", flagHelp, cmdHelp:
 		printRootHelp(stdout)
 		return protocol.ExitApproved
-	case "version", "--version":
-		_, _ = fmt.Fprintf(stdout, "cr %s (schema v%d)\n", Version, protocol.SchemaVersion)
-		return protocol.ExitApproved
+	case "--version":
+		return runVersion(ctx, nil, stdin, stdout, stderr, &deps)
 	}
 
 	handler, ok := subcommands[cmd]
@@ -180,10 +183,12 @@ Commands:
   status      Inspect the active or specified Review Session
   reply       Submit structured Author Agent responses for the next round
   resolve     Resolve an escalated Finding (human arbitration)
-  precedent   List, accept, or reject Precedent candidates and active rules
+  learn       Mine PR rules and manage local staging precedents (list/accept/reject/rm)
   lens        Inspect resolved Review Lenses and compatibility warnings
   stats       Show local Review Session telemetry and attribution stats
-  version     Print CLI version and schema version
+  doctor      Run pure read-only environment and runner diagnostics
+  upgrade     Check for or install a verified static binary release
+  version     Print CLI version, commit, build date, and schema version
 
 Global Flags:
   --config <path>  Explicit path to config YAML (overrides CR_CONFIG and <CR_HOME>/config.yaml)
