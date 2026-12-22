@@ -87,7 +87,8 @@
 - 多透镜三级挂载引擎、**Lead Reviewer** 跨透镜优先级冲突消解与 `agy` / `codex` 无头只读 `Runner` 驱动实现（归属 **Spec 02**），以及内置 6 路 SOTA **Review Lens** 的去壳留核边界、专属上下文包与测试拓扑协同契约（归属 **Spec 05**）。
 - 人类对 **Escalation** 的裁决命令（`cr resolve`）、候选 **Precedent** 的自动草拟与审批命令（`cr precedent`）、`.review/precedents/` 路径匹配器以及运行期终态归因统计账本写入（归属 **Spec 03**）。
 - `cr skill setup|remove` 宿主技能自动安装器、版本解耦薄 Stub `SKILL.md` 文件以及离线黄金 Diff 样本与多轮对抗评测跑分器（归属 **Spec 04**）。
-- 多渠道预编译自动发版与 `cr upgrade`、`cr stats`、`cr eval`、`cr learn --from-prs`、`cr promote` 及 `cr doctor`（归属 **Phase 2** 后续规格）。
+- 本地运行期遥测事件流（`events.jsonl`）、终态归因（`outcomes.jsonl`）与只读报表命令 `cr stats`（归属 **Spec 06**）。
+- 多渠道预编译自动发版与 `cr upgrade`、`cr eval`、`cr learn --from-prs`、`cr promote` 及 `cr doctor`（归属 **Phase 2** 后续规格）。
 
 ## Further Notes
 

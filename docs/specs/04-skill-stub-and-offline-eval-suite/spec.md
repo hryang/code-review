@@ -65,9 +65,9 @@
 ## Out of Scope
 
 - GoReleaser 跨平台预编译打包流水线、`install.sh` 一键下载脚本、`cr upgrade` 在线自更新、Homebrew Tap 与 npm 平台二进制壳包发布（归属 **Phase 2** 分发规格）。
-- 将离线评测跑分器包装为供外部业务仓库评测自定义规则的公开 `cr eval` 子命令，以及基于 `outcomes.jsonl` 渲染聚合报表的 `cr stats` 子命令（归属 **Phase 2** 可观测与评测开放规格）。
+- 将离线评测跑分器包装为供外部业务仓库评测自定义规则的公开 `cr eval` 子命令（归属 **Phase 2** 评测开放规格）；本地零外发遥测与 `cr stats` 只读报表归属 **Spec 06**（**Phase 1**）。
 
 ## Further Notes
 
 - 本规格直接落实 [ADR-0006](../../adr/0006-go-static-binary-with-decoupled-skill-stub.md)（纯静态 Go 二进制配合版本解耦的双向 Stub Skill 分发）与 [ADR-0007](../../adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md)（构建期升级内置上游 SOTA `SKILL.md` 快照前必须通过本规格定义的离线黄金评测集门禁）。
-- 至此，**Phase 1 MVP** 的全部功能与架构均已具备一一对应的正式设计规格（**Spec 01 ～ Spec 05**），后续可直接通过 `/to-tickets` 将各规格拆解为带阻塞依赖边的垂直切片工单逐步实施。
+- 至此，**Phase 1 MVP** 的全部功能、可观测与测试基座均已具备一一对应的正式设计文档（**Spec 01 ～ Spec 06** 及 [docs/test-plan.md](../../test-plan.md)），后续可直接通过 `/to-tickets` 将各规格拆解为带阻塞依赖边的垂直切片工单逐步实施。

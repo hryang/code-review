@@ -102,7 +102,7 @@
 
 - **Review Session** 私有索引快照算法与多轮状态机前后置硬护栏（已由 **Spec 01** 定义）。
 - 通用三级挂载引擎、并发进程池、`Runner` 底层进程驱动与 **Lead Reviewer** 仲裁框架（已由 **Spec 02** 定义）。
-- `cr resolve` 人工裁决、`cr precedent` 判例审批及 `outcomes.jsonl` 写入管理（已由 **Spec 03** 定义）。
+- `cr resolve` 人工裁决与 `cr precedent` 判例审批（已由 **Spec 03** 定义），以及本地双流遥测 `events.jsonl` / `outcomes.jsonl` 与 `cr stats`（已由 **Spec 06** 定义）。
 - 版本解耦薄 Stub `SKILL.md` 与离线黄金/外部基线对标评测跑分器（已由 **Spec 04** 定义）。
 - 内置上游快照同步校验脚本的具体 CI 流水线配置（随 Phase 1/2 仓库工程化阶段按本规格契约落地）。
 

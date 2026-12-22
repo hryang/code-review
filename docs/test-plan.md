@@ -1,0 +1,103 @@
+# `cr` 系统测试计划与共享测试基座设计
+
+本文档是与 [architecture-blueprint.md](./architecture-blueprint.md) 平级的全局测试设计蓝图，统合 [CODING_STANDARDS.md](../CODING_STANDARDS.md) 第 4 节的工程红线与 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 06](./specs/06-local-telemetry-and-stats/spec.md) 各自的 `Testing Decisions`，定义**四层测试金字塔、跨规格共享测试基座、全链路 E2E 与混沌故障注入矩阵以及研发发版准出门禁**。
+
+---
+
+## 一、核心测试原则与三大安全不变量
+
+1. **最高层外部行为接缝优先（Behavior over Implementation）**：
+   - **主测试接缝（Primary Seam）**：在独立临时 Git 仓库与隔离临时 `HOME` 上直接驱动 `cr` 顶层 CLI 命令入口，仅在最外层外部智能体子进程边界替换 `Runner` 接口；断言范围严格限定于可观测外部契约（stdout JSON/文本、stderr 诊断告警、语义退出码 `0 / 10 / 20 / 1`、`.review/` 持久化终态及工作区文件完整性）。
+   - **子进程适配接缝（Adapter Seam）**：针对外部 CLI 驱动层（`agy`、`codex`），使用轻量伪可执行脚本离线验证管道、参数、沙箱隔离与进程组清理，禁止对内部辅助函数编写脆弱 Mock。
+2. **默认测试离线确定性秒级全绿**：
+   - 默认命令 `CGO_ENABLED=0 go test -race ./...` 必须在**零外网、零真实大模型调用、零污染宿主 `$HOME` 与全局 Git 配置**的前提下稳定快速通过。
+3. **每次主接缝用例强制校验的三大安全不变量**：
+   - **不变量 A（Git 零侵入）**：被审仓库真实的 `.git/index` 原始字节 SHA-256、`HEAD` 提交哈希与所有业务源码文件内容在多轮 `cr` 操作前后分毫不差。
+   - **不变量 B（零临时残留）**：每轮结束或异常退出后，私有临时索引（`tmp.index`）、排他锁文件与 `verification` **Review Lens** 的 `/tmp/cr-verify-*` 隔离副本 100% 回收清理。
+   - **不变量 C（Git 洁净与隐私隔离）**：`git status --porcelain` 绝不出现 `.review/sessions/`、`candidates/`、`stats/`；`.review/stats/*.jsonl` 绝不包含业务源码、Diff 正文或提示词明文。
+
+---
+
+## 二、四层测试金字塔、构建标签与执行矩阵
+
+| 层级 | 范围与目标 | 构建标签 / 触发命令 | 预算与网络 | 触发时机 |
+| :--- | :--- | :--- | :--- | :--- |
+| **L1 纯逻辑契约测** | 跨层 `**` Glob 匹配、Frontmatter 解析、行区间重叠判定（Delta Scope Lock）、`Precedent` 孤儿前缀探测、分位数与 `Precision @ Blocking` 数学计算 | 无标签（默认）<br>`CGO_ENABLED=0 go test -race ./...` | `< 2s`，离线 | 每次保存与提交必跑 |
+| **L2 顶层 CLI 主接缝 + 伪 CLI 适配测** | 覆盖 **Spec 01 ～ Spec 06** 全部外部行为契约、`512 KB` `stdin`、`--add-dir` 参数翻译、`-pgid` 孙进程级联回收、Schema 一次重试与故障注入 | 无标签（默认）<br>`CGO_ENABLED=0 go test -race ./...` | `< 15s`，离线 | 每次 PR / 工单合并必跑 |
+| **L3 真机异构 `Runner` 冒烟测** | 使用本机真实 `agy` 与 `codex` 对微型仓库挂载真实 `SKILL.md` 执行初审、次轮复核与 `/tmp` 隔离实证，验证零挂起、零改写与 JSON Schema 合规 | `live_runner`<br>`CGO_ENABLED=0 go test -v -tags=live_runner ./...` | `<= 120s`，需本机已登录 CLI | 修改 `Runner` / 沙箱驱动或发版前按需运行 |
+| **L4 黄金样本与多轮对抗评测门禁** | 基于 `testdata/eval/` 至少 15 个基准样本（正样本、干净负样本、3 组对抗剧本、判例消融对）与外部原版工具同题对标跑分 | `eval_suite`<br>`CGO_ENABLED=0 go test -v -tags=eval_suite ./...` | 按样本集计，需真实 `Runner` | 更新内置 SOTA 透镜快照、**Lead Reviewer** 提示词或阶段发版前必跑 |
+
+### L4 黄金评测硬性准出指标（与 [Spec 04](./specs/04-skill-stub-and-offline-eval-suite/spec.md) 对齐）
+
+- **缺陷与动态实证正样本**（`>= 6` 个，含 `>= 2` 个需 `/tmp` 沙箱探针证实的运行时缺陷）：`Recall @ Blocking >= 85%`，且不低于同模型外部单轮基线；
+- **干净代码负样本**（`>= 3` 个）：`Clean-Diff Zero-Blocking Rate == 100%`；
+- **多轮对抗仿真剧本**（3 组）：空头 **Rebuttal** 驳回率 `100%`、未动旧代码增量锁零越界率 `100%`、有据 `ADR` 抗辩收敛率 `100%`；
+- **`Precedent` 消融对比**（`>= 3` 对 / 6 次运行）：加载判例后目标豁免误报消除率 `100%`。
+
+---
+
+## 三、跨规格共享测试基座（Shared Test Harness）
+
+为防止后续按工单拆分实现时各自重复造测试辅助代码，统一沉淀以下四组共享夹具（置于测试支撑包中供全部 **Spec 01 ～ Spec 06** 用例复用）：
+
+1. **`RepoFixture`（多态真实临时 Git 仓库 + 隔离 `HOME`）**
+   - 一键构造混合工作区态：已提交分支分叉、已暂存改动、未暂存改动、未 `git rm` 的直接删除、重命名、`.gitignore` 忽略项、超过 `1 MiB` 未追踪大文件、含 `\x00` 的未追踪二进制文件；
+   - 提供隔离临时 `HOME` 目录模拟 `~/.agents/skills/`、`.gemini/config/` 与 `.claude/`（精确控制哪些宿主目录存在）；
+   - 内建 `SnapshotRealGitState()` 与 `AssertWorkspaceUntouched()` 自动断言真实 `.git/index` 字节 SHA-256、`HEAD` 与工作区内容零变动。
+2. **`ScriptedRunner`（主接缝确定性录放替身）**
+   - 按 `(round, role)` 返回预设原生 Markdown（模拟 **Review Lens**）或结构化 JSON（模拟 **Lead Reviewer**），支持注入延迟超时、`env_unavailable`、首次损坏 JSON + 次次合规 JSON（测重试）、Token 用量字段以及错误退出；
+   - 全量记录收到的 `RunRequest`（`WorkDir`、`SandboxMode`、`ReadOnlyDirs`、`Prompt`、`JSONSchema`、`ResumeToken`、`Model`），供测试用例精确断言 `<cr_context>`、`<cr_test_topology>`、`axis_focus` 与 `--add-dir` 挂载树。
+3. **`FakeAgentCLI`（适配接缝跨进程伪可执行脚本/小程序）**
+   - 离线模拟 `agy` 与 `codex` CLI 契约：校验 `argv` 中不含大体积 Diff/Prompt、无损接收并回显 `> 512 KB` `stdin` 载荷、验证 `--add-dir` 目录可读、派生后台睡眠孙进程以验证超时/中断时按 `-pgid` 整树级联清理无残留、并验证 `JSONSchema` 模式与原生 Markdown 模式切换。
+4. **`SandboxProbe`（隔离沙箱逃逸与回收断言器）**
+   - 验证 `ephemeral-worktree-exec` 模式下工作目录位于 `/tmp/cr-verify-*` 且允许编译运行测试与临时探针，同时校验真实业务仓库目录未被写入任何探针文件，并在 `cr start` 返回后断言临时副本目录已被彻底销毁。
+
+---
+
+## 四、分规格（Spec 01 ～ Spec 06）核心验收矩阵
+
+| 规格 | 必测外部行为用例组 | 关键断言 |
+| :--- | :--- | :--- |
+| **[Spec 01](./specs/01-review-session-and-cli/spec.md)** | 零侵入快照与双粒度 Diff、基准解析（`--base` / `merge-base` / `HEAD`）、空 Diff 短路、大/二进制跳过、6 轮分批修复收敛、行为修复验证门禁、空头 **Rebuttal** 拦截、Delta Scope Lock、`>40%` 重度改写终审补验、单点停滞（2 次抗辩驳回 / 3 次停滞 / 12 轮）与 `cr status` / `cr guide` | `0 / 10 / 20 / 1` 语义退出码准确；`.git/index` 与 `HEAD` 零变动；未触碰旧代码零新阻塞；`advisory` 永不阻塞 |
+| **[Spec 02](./specs/02-multi-lens-arbitration-and-runners/spec.md)** | 三级零联网挂载解析（仓库 > `~/.agents/skills/` > 内置快照）、`source: vendored` 锁回、`source: external` 缺失报错、原生命令（`codex review`）挂载、**Lead Reviewer** 本仓优先压制与去重、证据 `evidence` 强约束、单透镜超时降级 vs 全败 `exit 1`、伪 CLI `512 KB` `stdin` 与 `-pgid` 清理 | 透镜不加 JSON Schema；主审 Schema 损坏最多重试 1 次；异构 `runner`/`model` 路由生效；孙进程零孤儿残留 |
+| **[Spec 03](./specs/03-escalation-precedents-and-attribution/spec.md)** | `.review/` 物理隔离与 `.gitignore` 自动维护、`scope` 跨层 `**` 匹配、未 `accept` 候选草稿隔离、孤儿 `scope` 路径告警、`cr resolve` 三分支（`uphold` / `overrule` / `exempt`）、高价值 **Rebuttal** 提名草稿、`cr precedent list/accept/reject` | `git status --porcelain` 仅含共享层转正判例；`exempt` 转正后新会话即刻压制同类误报 |
+| **[Spec 04](./specs/04-skill-stub-and-offline-eval-suite/spec.md)** | `cr skill setup/remove` 临时 `HOME` 软链创建与宿主机目录克制、默认 `/cr` 与 `/code-review` 安全并存、非 `cr` 同名技能防误删保护、评测跑分器在预设替身下的满分/漏报/误报/顺从/越界计分准确性 | 不创建本机未装宿主的父配置目录；`remove` 仅删 `cr` 托管项；计分引擎数学误差为 `0` |
+| **[Spec 05](./specs/05-builtin-sota-lens-contracts/spec.md)** | 四级全仓广谱规格嗅探（非标路径 `rfcs/` 命中与回显 `resolved_spec_path`）、无规格跳过并输出 `spec_source_not_found` 与 `/to-spec` 引导、静态四镜专属 `<cr_context>` 与 `--add-dir`（`checklist.md`、`references/**`、`ponytail` 原则、信任边界、`focus_ranges`、依赖变更高亮）、`verification` `<cr_test_topology>` 窄目标映射与三步证伪、`env_unavailable` 降级、`cr lens list` 外部兼容性体检 | 绝不看代码逆向编造假规格；`standards` 纯 Fowler 异味仅 `advisory`；`simplification` 锁定 `full` 档位不挑战 `Spec`；`verification` 原仓零探针残留 |
+| **[Spec 06](./specs/06-local-telemetry-and-stats/spec.md)** | `events.jsonl` 与 `outcomes.jsonl` 字段完整性、零源码/Diff/提示词明文泄漏扫描、故障会话 `session_aborted` 留存、`.review/stats/` 只读降级、`telemetry.enabled: false` 与 `--no-telemetry` 关闭、单文件体积轮转 `.1` 跨文件聚合、`cr stats`（`--since` / `--lens` / `--last` / `--json`）及空仓库 `exit 0` | 遥测失败绝不改变主流程退出码；`session_id` 去重无重记；损坏尾行容错跳过；僵尸零命中判例准确标出 |
+
+---
+
+## 五、跨规格全链路 E2E 剧本与故障注入清单
+
+### 1. 主干全链路 E2E 剧本（端到端单测覆盖，离线 `ScriptedRunner` 驱动）
+
+1. 在干净临时 `HOME` 执行 `cr skill setup` → 验证 `/cr` Stub 就位且与模拟既有 `/code-review` 并存；
+2. 执行 `cr guide` → 验证协议指令包含最新退出码与 JSON 格式；
+3. 在含混合未提交改动与 `src/hot-path/` 敏感文件的真实临时 Git 仓库运行 `cr lens list --json` → 验证 6 路透镜来源解析正确；
+4. 运行 `cr start --json`（退出码 `10`）→ 验证 `spec`/`standards`/`correctness`/`simplification`/`verification`/`security` 并发接收各自专属上下文包与 `--add-dir`；
+5. 连续运行 6 轮 `cr reply --json`：中间依次覆盖“无验证证据被拦截”“空依据 **Rebuttal** 被驳回”“增量锁定拦截未动旧代码新挑刺”“有据 **Rebuttal** 采纳”“累计改写 `> 40%` 触发终审补验”“同一 **Finding** 连续 2 次抗辩被拒触发 `ESCALATED`（退出码 `20`）”；
+6. 人类运行 `cr resolve <session-id> --action exempt` → 会话直达 `APPROVED`（退出码 `0`）并在候选目录自动生成 `exemption` 草稿；
+7. 运行 `cr precedent accept <id>` → 草稿原子移入正式 `.review/precedents/`；
+8. 发起第二场 `cr start --json` → 验证新 **Precedent** 即刻命中并压制同类原始发现；
+9. 运行 `cr stats --json` → 验证会话数、平均收敛轮数、P50/P95 耗时、护栏拦截计数、`Precision @ Blocking` 与新判例压制命中数全部精确闭合，且工作区 `.git/index` 字节 SHA-256 自始至终零变动。
+
+### 2. 八类故障与混沌注入用例表
+
+| # | 故障/极端场景 | 期望系统可观测行为 |
+| :--- | :--- | :--- |
+| 1 | 同一仓库并发启动两个 `cr reply` | 后入进程被排他文件锁安全拦截，返回退出码 `1`，先入进程状态零损坏 |
+| 2 | 状态落盘途中模拟中断/重启 | `session.json` 保持前一轮原子完整快照，重跑 `cr reply` 可无缝衔接 |
+| 3 | `Runner` 运行期收到 `SIGINT` / `SIGTERM` 或超时 | 整棵子进程树（含派生孙进程）按 `-pgid` 回收，`tmp.index` 与 `/tmp/cr-verify-*` 销毁，`events.jsonl` 记录 `session_aborted` / `timeout` |
+| 4 | 并发 5 路透镜中 1 路超时/崩溃，4 路成功 | 记入 `warnings` 与 `events.jsonl`，用其余 4 路结果继续由 **Lead Reviewer** 仲裁完成；仅全败时返回退出码 `1` |
+| 5 | **Lead Reviewer** 首次返回非法 JSON | 自动附带校验错误信息发起 1 次修正重试：成功记 `schema_retry_ok` 继续，二次失败记 `schema_retry_failed` 并返回退出码 `1` |
+| 6 | `.review/stats/` 被设为只读无写权限 | 主命令 `stderr` 打印单行告警，评审结果与退出码 `0 / 10 / 20` 不受任何影响 |
+| 7 | 工作区存在 `> 1 MiB` 或含 `\x00` 的未追踪新文件 | 快照跳过写入 Git 对象库并记录跳过清单，不撑爆 `.git/objects` |
+| 8 | 工作区相对基准为空 Diff | `cr start` 短路退出，零外部 `Runner` 子进程被拉起 |
+
+---
+
+## 六、研发与发版准出门禁清单
+
+- **常规工单合入（PR / Ticket Done）**：`CGO_ENABLED=0 go test -race ./...`（L1 + L2）全绿 + `git status` 检查无临时测试产物残留。
+- **涉及 `Runner` 驱动或沙箱变更**：在 L1 + L2 全绿基础上，额外执行 `CGO_ENABLED=0 go test -v -tags=live_runner ./...`（L3）验证真实 `agy` 与 `codex`。
+- **涉及内置 SOTA 透镜快照同步、去壳规则或 **Lead Reviewer** 仲裁提示词变更**：必须通过 `CGO_ENABLED=0 go test -v -tags=eval_suite ./...`（L4）全部红线指标并附前后对比报告。

@@ -2,7 +2,7 @@
 
 本文档汇总 `cr` 的端到端系统架构、多轮状态机协议、目录与数据契约、执行后端以及评测与分期路线。领域核心术语定义以 [GLOSSARY.md](../GLOSSARY.md) 为准，关键架构取舍背景见 [docs/adr/](./adr/)。
 
-- **文档分工**：[GLOSSARY.md](../GLOSSARY.md) 定义领域概念“是什么”；[docs/adr/](./adr/) 记录关键非显而易见决策“为什么这么选”；本文档定义系统“整体怎么拼装、流转与验收”。
+- **文档分工**：[GLOSSARY.md](../GLOSSARY.md) 定义领域概念“是什么”；[docs/adr/](./adr/) 记录关键非显而易见决策“为什么这么选”；本文档定义系统“整体怎么拼装、流转与验收”；跨模块共享的 CLI JSON 载荷、状态枚举与配置文件键树以 [protocol-and-config-schema.md](./protocol-and-config-schema.md) 为准，全局测试方案见 [test-plan.md](./test-plan.md)。
 
 ---
 
@@ -16,7 +16,7 @@
 | **执行后端与异构互审** | 统一 `Runner` 接口优先封装本机无头只读 Agent CLI（首期原生支持 `agy` 与 `codex`，预留 `claude` 与 HTTP API），支持按角色配置异构模型对抗互审 | [ADR-0005](./adr/0005-agent-cli-runners-over-direct-llm-sdks.md) |
 | **5+ 轮渐进收敛控制** | 私有临时索引（`git write-tree`）无侵入轮次快照；第 2..N 轮执行**增量复核锁定**防“挤牙膏”；以**单点停滞**（而非低总轮数）触发 **Escalation**，辅以 12 轮全局兜底 | [ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
 | **双层领域知识与沉淀** | 全 Git 版本化的“仓库显式规范 + 路径作用域化 **Precedent**”双层记忆，物理隔离本地临时会话态；AI 起草 + 人类确认防污染，晋升正式文档后自动注销原判例 | [ADR-0003](./adr/0003-git-tracked-canonical-docs-and-scoped-precedents.md) |
-| **质量度量与评测** | 会话结束自动记录 **Finding** / **Review Lens** / **Precedent** 终态归因账本（支撑 `cr stats`）；仓库内建黄金 Diff 集与多轮对抗剧本离线评测套件 | — |
+| **质量度量与评测** | 纯本地零外发双流遥测（`events.jsonl` 运行期事件流 + `outcomes.jsonl` 终态归因账本，支撑 Phase 1 `cr stats`）；全局测试蓝图见 [test-plan.md](./test-plan.md) 并内建黄金 Diff 与多轮对抗离线评测套件 | — |
 
 ---
 
@@ -135,7 +135,7 @@
     ├── precedents/                 # [共享层 - Git] 经人类确认的作用域化评审判例 (*.md)
     ├── sessions/                   # [本地层 - Ignored] 多轮会话状态机 JSON、tmp.index 与轮次摘要
     ├── candidates/                 # [本地层 - Ignored] AI 自动起草待人类确认的候选 Precedent
-    └── stats/                      # [本地层 - Ignored] 本地会话终态归因统计账本
+    └── stats/                      # [本地层 - Ignored] 本地零外发运行期遥测事件流与终态归因账本
 ```
 
 #### `Precedent` 文件契约示例（`.review/precedents/hot-path-manual-sql.md`）
@@ -196,6 +196,7 @@ type RunRequest struct {
 │   ├── lens/                       # 原版 SKILL.md 三级挂载器、非交互信封、构建期 Vendored 快照与并行调度器
 │   ├── reviewer/                   # Lead Reviewer 冲突消解、分级门禁与增量复核编排
 │   ├── runner/                     # Runner 接口及 agy / codex (/ claude) 驱动实现
+│   ├── telemetry/                  # 本地零外发遥测事件流、终态归因与 cr stats 聚合
 │   └── eval/                       # 黄金样本与多轮对抗剧本评测跑分器
 ├── skills/cr/SKILL.md              # 兼容 `npx skills add hryang/code-review` 的薄 Stub Skill
 └── testdata/eval/                  # 离线黄金 Diff 样本与多轮对抗仿真剧本
@@ -210,10 +211,10 @@ type RunRequest struct {
   - `cr resolve <session-id>`：人类裁决 **Escalation**（确认阻塞有效、推翻误报或豁免），并自动生成候选 **Precedent**。
   - `cr precedent list|accept|reject`：查看与确认入库候选 **Precedent**。
   - `cr lens list`：查看当前激活的 **Review Lens** 清单及每个透镜实际命中的来源层级（业务仓定制 / 本机 `.agents/skills/` 外部版 / 内置 Vendored 快照）。
+  - `cr stats [--since <duration|date>] [--lens <id>] [--last <N>] [--json]`：只读离线聚合 `.review/stats/`，输出会话收敛总览、P50/P95 耗时与 Token 画像、各 **Review Lens** 信噪比与 **Precedent** 命中健康度。
   - `cr guide`：向 **Author Agent** 动态输出当前二进制版本的完整调用协议与响应 JSON 格式。
   - `cr skill setup|remove [--name cr]`：向 `~/.agents/skills/` 及宿主目录安装/卸载版本解耦的薄 Stub `SKILL.md`。
 - **Phase 2 扩展命令**：
-  - `cr stats`：按 **Review Lens** 与 **Precedent** 输出真实采纳率、被反驳/推翻率与收敛轮数报表。
   - `cr eval`：在自定义样本集上评测透镜与判例质量。
   - `cr learn --from-prs`：拉取已合并 PR 人工评审对话批量提炼候选 **Precedent**。
   - `cr promote` / `cr doctor`：辅助高频判例晋升并清理失效 `scope` 判例。
@@ -221,9 +222,10 @@ type RunRequest struct {
 
 ---
 
-## 五、效果评估体系（运行期归因 + 离线对抗评测）
+## 五、效果评估与可观测体系（本地遥测归因 + 离线对抗评测）
 
-1. **运行期自动归因指标（零人工打标成本）**：
+1. **纯本地零外发遥测与自动归因（见 [Spec 06](./specs/06-local-telemetry-and-stats/spec.md)，零人工打标成本）**：
+   - **运行期事件流（`events.jsonl`）**：逐轮逐次记录快照/预编译耗时、各 **Review Lens** 与 **Lead Reviewer** 延迟（P50/P95）、Token 消耗、超时/`env_unavailable`/Schema 重试、护栏拦截与中止现场；
    - **阻塞有效率（Precision @ Blocking）**：`(Fixed + Escalation Ruled Valid) / Total Blocking Findings`，按 **Review Lens** 拆解信噪比；
    - **领域进化曲线**：特定目录沉淀 **Precedent** 后，同类问题的被反驳率与人类推翻率是否单调下降；
    - **判例健康度**：每条 **Precedent** 的命中频次与争议率，识别高频待晋升规则与长期零命中的僵尸规则；
@@ -245,6 +247,6 @@ type RunRequest struct {
 | :--- | :--- | :--- |
 | **Phase 1.1：底座与快照层** | Go 1.27 工程骨架、`.review/` 目录管理、`GIT_INDEX_FILE` + `git write-tree` 隐式快照与 Net/Delta Diff 计算 | 在含已提交+未暂存+新文件的工作区连续打 6 轮快照，用户真实 `.git/index` 与 `HEAD` 零改动，增量 Diff 精确到行 |
 | **Phase 1.2：Runner 与多透镜初审** | `agy` + `codex` 只读 `Runner`、规范层与 **Precedent** 加载器、内置 6 路 SOTA **Review Lens**（含 `--add-dir` 挂载与 `/tmp` 快照隔离实证沙箱）并行调度、`Lead Reviewer` 首轮仲裁 | 双 Runner 异构互审跑通；无规格源时跳过 `spec` 并输出 `spec_source_not_found` 告警；本仓规范与 **Precedent** 准确压制冲突的通用 Smell |
-| **Phase 1.3：5+ 轮状态机与沉淀闭环** | `cr start/reply/status/resolve/precedent`、验证证据门禁、增量锁、单点停滞熔断、终态归因落盘、`cr guide` + `cr skill setup` | 跑通 5+ 轮分批渐进修复直至 `APPROVED`；连续 2 次无效抗辩准确触发 `ESCALATED` 并经 `cr resolve` 沉淀为新 **Precedent** |
+| **Phase 1.3：5+ 轮状态机与沉淀闭环** | `cr start/reply/status/resolve/precedent/stats`、验证证据门禁、增量锁、单点停滞熔断、本地零外发双流遥测落盘、`cr guide` + `cr skill setup` | 跑通 5+ 轮分批渐进修复直至 `APPROVED`；连续 2 次无效抗辩准确触发 `ESCALATED` 并经 `cr resolve` 沉淀为新 **Precedent**；`cr stats --json` 精确输出耗时、信噪比与判例命中 |
 | **Phase 1.4：黄金离线评测基线** | `internal/eval` 跑分器与最小黄金样本集（正样本、干净负样本、3 组多轮对抗剧本、判例消融样本） | 干净负样本零阻塞通过率 100%，无证据空头抗辩驳回率 100%，判例消融后目标豁免误报归零 |
-| **Phase 2：全渠道分发与生态演进** | GoReleaser 流水线（GitHub Releases / `install.sh` / Homebrew / npm 壳包）、`cr stats`、`cr eval`、`cr learn --from-prs`、`cr promote/doctor` | 单 Tag 自动产出全平台二进制与安装包；业务仓库可独立运行 `cr stats` 与历史 PR 判例挖掘 |
+| **Phase 2：全渠道分发与生态演进** | GoReleaser 流水线（GitHub Releases / `install.sh` / Homebrew / npm 壳包）、`cr eval`、`cr learn --from-prs`、`cr promote/doctor` | 单 Tag 自动产出全平台二进制与安装包；业务仓库可独立运行 `cr eval` 与历史 PR 判例挖掘 |

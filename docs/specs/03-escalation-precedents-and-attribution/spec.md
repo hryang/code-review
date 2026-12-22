@@ -57,7 +57,7 @@
   - 在 `cr reply` 增量复核中，当 **Lead Reviewer** 采纳某条 **Rebuttal** 并判定其依据揭示了值得复用的模块级隐性约束（而非单纯指出评审方看错了某行代码）时，由引擎在候选目录落盘一份候选草稿并在响应 JSON 与终端摘要的 `candidate_precedents` 字段中提示，绝不直接写入正式判例目录。
   - `cr precedent` 子命令组：`list` 展示待审草稿与已生效判例；`accept <id>` 校验元数据合法性与 ID 唯一性后，通过原子重命名将草稿移入正式判例目录；`reject <id>` 移除对应草稿文件。
 - **运行期终态归因账本（`outcomes.jsonl`）契约**：
-  - 采用单行追加式 JSON Lines 格式记录每场抵达终态的 **Review Session**，字段包含：会话标识、结束时间戳、总轮数、最终状态、每条 **Finding** 的归因条目（来源 `lenses`、严重度、关联规范或 **Precedent** ID、最终关闭方式 `fixed | rebuttal_accepted | upheld_then_fixed | overruled | exempted | open_aborted`、经历轮数），以及本场会话中被用于压制原始发现的 `exemption` **Precedent** 命中计数。该账本只写本地忽略目录，为后续 `cr stats` 提供零打标数据源。
+  - 采用单行追加式 JSON Lines 格式记录每场抵达终态的 **Review Session**（含来源 `lenses`、严重度、关联规范或 **Precedent** ID、最终关闭方式、经历轮数以及 `exemption` **Precedent** 压制命中计数）。完整的双流遥测契约（运行期 `events.jsonl` + 终态 `outcomes.jsonl`）、隐私零外发、轮转策略与 Phase 1 只读聚合报表命令 `cr stats [--json]` 统一由 **Spec 06** 定义。
 
 ## Testing Decisions
 
@@ -77,7 +77,8 @@
 ## Out of Scope
 
 - `cr skill setup|remove` 宿主技能安装器与离线黄金样本基准评测跑分器（归属 **Spec 04**）。
-- 从远端已合并 PR 批量抓取人类评审对话自动聚类挖掘候选判例（`cr learn --from-prs`）、交互式将高频判例自动改写合入 `CODING_STANDARDS.md`/`ADR` 并批量删除原判例（`cr promote` / `cr doctor`），以及可视化汇总报表命令（`cr stats`，Phase 1 仅完成底层 `outcomes.jsonl` 数据采集，报表聚合视图归属 **Phase 2**）。
+- 统一双流本地遥测（`events.jsonl`）、隐私零外发/体积轮转契约与 `cr stats [--json]` 聚合报表命令（归属 **Spec 06**，同样在 **Phase 1** 交付）。
+- 从远端已合并 PR 批量抓取人类评审对话自动聚类挖掘候选判例（`cr learn --from-prs`）以及交互式将高频判例自动改写合入 `CODING_STANDARDS.md`/`ADR` 并批量删除原判例（`cr promote` / `cr doctor`，归属 **Phase 2**）。
 
 ## Further Notes
 

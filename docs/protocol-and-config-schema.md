@@ -1,0 +1,253 @@
+# `cr` 跨模块协议、状态枚举与配置文件键树速查表
+
+本文档冻结 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 06](./specs/06-local-telemetry-and-stats/spec.md) 之间共享的**退出码、状态枚举、`.review/` 持久化文件名、配置文件键树、CLI `--json` 载荷及 `Lead Reviewer` 输出 Schema**，避免多工单并行实施时出现字段名或枚举值漂移。
+
+---
+
+## 一、退出码与全局标准枚举字典
+
+### CLI 语义退出码
+
+| 退出码 | 语义名 | 触发条件与 **Author Agent** 后续动作 |
+| :--- | :--- | :--- |
+| `0` | `APPROVED` | 会话通过（0 条未关闭 `blocking` **Finding**），或 `cr start` 检出空 Diff 短路返回，或只读/管理命令（`status` / `guide` / `lens list` / `stats` / `precedent` / `skill`）成功完成 |
+| `10` | `CHANGES_REQUESTED` | 会话处于 `ACTIVE`，仍有 `open` 或 `partial` 状态的 `blocking` **Finding**；**Author Agent** 应修改验证或提交 **Rebuttal** 后继续调用 `cr reply` |
+| `20` | `ESCALATED` | 触发 **Escalation**；**Author Agent** 必须立即停止自动循环，交由人类运行 `cr resolve` |
+| `1` | `RUNTIME_ERROR` | 参数/载荷校验失败、并发文件锁冲突、显式 `source: external` 透镜缺失、所有激活 **Review Lens** 均失败或 **Lead Reviewer** Schema 重试后仍失败 |
+
+### 核心枚举字典
+
+| 字段 | 合法值 |
+| :--- | :--- |
+| `session_status` | `"ACTIVE"` \| `"APPROVED"` \| `"ESCALATED"` \| `"ABORTED"` |
+| `Finding.severity` | `"blocking"` \| `"advisory"` |
+| `Finding.status` | `"open"` \| `"partial"` \| `"fixed"` \| `"rebuttal_accepted"` \| `"escalated"` \| `"overruled"` \| `"exempted"` |
+| `cr reply` `action` | `"fix"` \| `"rebut"` \| `"escalate"` |
+| `cr resolve` `action` | `"uphold"` \| `"overrule"` \| `"exempt"` |
+| `Precedent.kind` | `"rule"` \| `"exemption"` |
+| 透镜 `source` 配置 | `"auto"` \| `"external"` \| `"vendored"` |
+| 透镜 `resolved_source` | `"repo"` \| `"external"` \| `"vendored"` \| `"native_cmd"` |
+| `sandbox_mode` | `"repo-read-only"` \| `"ephemeral-worktree-exec"` |
+
+---
+
+## 二、`.review/` 本地持久化路径与文件名约定
+
+配置覆盖优先级：`CLI 标志` **>** `<repo>/.review/config.yaml` **>** `~/.config/cr/config.yaml` **>** 内置默认值。
+
+- **共享层（Git 追踪）**：
+  - `.review/config.yaml`：仓库级评审配置
+  - `.review/.gitignore`：自动确保忽略 `sessions/`、`candidates/`、`stats/` 与 `*.lock`
+  - `.review/lenses/<lens-id>.md`：仓内自定义 **Review Lens**
+  - `.review/precedents/<precedent-id>.md`：经人类确认转正的 **Precedent**
+- **本地层（Git 忽略）**：
+  - `.review/sessions/workspace.lock`：会话写操作非阻塞排他文件锁
+  - `.review/sessions/<session-id>/session.json`：会话与 **Finding** 账本（同目录临时文件 + `os.Rename` 原子替换）
+  - `.review/sessions/<session-id>/round-<k>.patch`：`Net Diff`；`round-<k>.delta.patch`：`Round Delta Diff`（`k >= 2`）
+  - `.review/sessions/<session-id>/tmp.index`：当轮临时 `GIT_INDEX_FILE`（`defer` 清理）
+  - `.review/candidates/<candidate-id>.md`：待人类 `cr precedent accept|reject` 的候选判例草稿
+  - `.review/stats/events.jsonl`（及轮转备份 `.1`）、`.review/stats/outcomes.jsonl`（及轮转备份 `.1`）
+
+---
+
+## 三、`.review/config.yaml` 完整键树
+
+```yaml
+version: 1
+session:
+  max_rounds: 12
+  heavy_rewrite_ratio: 0.40
+  max_untracked_file_bytes: 1048576   # 1 MiB
+  rebuttal_reject_limit: 2
+  stalled_fix_limit: 3
+spec_paths: []                        # 可选显式规格文档路径列表
+concurrency: 4
+lead_reviewer:
+  runner: agy                         # agy | codex
+  model: ""                           # 空则沿用 Runner 默认模型
+  timeout: 120s
+lenses:
+  spec:
+    enabled: true
+    source: auto                      # auto | external | vendored
+    skill: code-review                # 1:1 映射外部 ~/.agents/skills/<name>
+    axis_focus: spec                  # spec | standards（多子轴 Skill 专用）
+    sandbox_mode: repo-read-only
+    runner: agy
+    model: ""
+    timeout: 90s
+  security:
+    enabled: true
+    always: false                     # false 时仅在命中 paths 敏感 Glob 时激活
+    paths: ["**/auth/**", "**/sql/**", "**/api/**", "go.mod", "package.json", "Cargo.toml"]
+    sandbox_mode: repo-read-only
+  verification:
+    enabled: true
+    sandbox_mode: ephemeral-worktree-exec
+    timeout: 90s
+  native_codex:                       # 示例：挂载原生只读评审子命令
+    enabled: false
+    command: ["codex", "review"]
+verification:
+  test_cmd: ""                        # 可选显式覆盖测试命令
+  env: {}                             # 可选只读测试环境变量
+  timeout: 90s
+telemetry:
+  enabled: true
+  max_file_bytes: 20971520            # 20 MiB
+```
+
+---
+
+## 四、CLI `--json` 输入与输出载荷契约
+
+开启 `--json` 时，`stdout` 仅输出单一合法 JSON 对象，诊断与进度日志一律输出至 `stderr`。`cr guide` 动态打印的协议必须与本节保持一致。
+
+### 4.1 会话主响应信封（`cr start` / `cr reply` / `cr status` / `cr resolve --json`）
+
+```json
+{
+  "schema_version": 1,
+  "session_id": "sess_20261222_01",
+  "session_status": "ACTIVE",
+  "exit_code": 10,
+  "round": 1,
+  "base_ref": "origin/main",
+  "tree_sha": "<40-char-sha>",
+  "empty_diff": false,
+  "resolved_spec_path": "docs/specs/01-review-session-and-cli/spec.md",
+  "counts": {
+    "blocking_open": 1,
+    "blocking_fixed": 0,
+    "blocking_escalated": 0,
+    "advisory_total": 1
+  },
+  "escalation_reason": null,
+  "findings": [
+    {
+      "id": "F-001",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": ["correctness", "verification"],
+      "file": "pkg/store/cache.go",
+      "start_line": 42,
+      "end_line": 58,
+      "title": "并发写入 map 未加锁导致竞态崩溃",
+      "summary": "Write 路径直接操作共享 map。",
+      "evidence": "go test -race ./pkg/store 触发 WARNING: DATA RACE at cache.go:47",
+      "rule_or_spec_ref": "CODING_STANDARDS.md#3",
+      "requires_verification": true,
+      "rebuttal_reject_count": 0,
+      "stalled_fix_count": 0,
+      "human_guidance": null,
+      "last_reviewer_note": null
+    }
+  ],
+  "suppressed_by_precedent": [
+    { "precedent_id": "hot-path-manual-sql", "lens": "standards", "reason": "命中作用域豁免判例" }
+  ],
+  "candidate_precedents": [
+    { "id": "cand_001", "kind": "exemption", "scope": ["src/hot-path/**"], "source": "rebuttal" }
+  ],
+  "lens_runs": [
+    { "lens": "spec", "status": "ok", "resolved_source": "vendored", "duration_ms": 18200 }
+  ],
+  "warnings": [
+    { "code": "spec_source_not_found", "message": "...", "lens": "spec" }
+  ],
+  "next_action_hint": "请修复 F-001 并运行测试，通过 cr reply 提交验证输出或附依据的 Rebuttal。"
+}
+```
+
+标准 `warnings[].code` 枚举：`"spec_source_not_found"`、`"lens_timeout"`、`"lens_failed"`、`"verification_env_unavailable"`、`"orphan_precedent_scope"`、`"skipped_untracked_files"`、`"corrupt_telemetry_lines"`。
+
+### 4.2 `cr reply <session-id> --input <file|->` 请求载荷
+
+```json
+{
+  "responses": [
+    {
+      "finding_id": "F-001",
+      "action": "fix",
+      "summary": "改用 sync.RWMutex 保护共享 map 读写。",
+      "verification": {
+        "command": "go test -race ./pkg/store",
+        "output_summary": "PASS ok pkg/store 0.41s",
+        "unverified_reason": ""
+      },
+      "evidence_refs": []
+    }
+  ]
+}
+```
+
+前置硬门禁：① 必须覆盖全部 `open` / `partial` 状态的 `blocking` **Finding**；② `action: "fix"` 且 `requires_verification: true` 时，`verification.command` + `output_summary` 或 `unverified_reason` 至少一侧非空；③ `action: "rebut"` 时 `evidence_refs` 必须非空。
+
+### 4.3 `cr lens list --json` 与 `cr stats --json` 顶层键
+
+- **`cr lens list --json`**：`{ schema_version, lenses: [{ id, enabled, always, paths, resolved_source, origin_path, runner, model, sandbox_mode, axis_focus, compatibility_warnings: [{ code, message }] }] }`
+- **`cr stats --json`**：`{ schema_version, window: { since, lens, last }, warnings, sessions: { total, approved, escalated, aborted, avg_rounds, p95_rounds }, latency: { snapshot_p50_ms, context_compile_p50_ms, by_role: [{ role, runs, skipped, timeout_rate, env_unavailable_rate, schema_retry_rate, p50_ms, p95_ms, input_tokens, output_tokens }] }, lenses: [{ lens, blocking_total, fixed, upheld_then_fixed, rebuttal_accepted, overruled, exempted, precision_at_blocking }], precedents: [{ id, kind, hits, zero_hit }] }`
+
+---
+
+## 五、`Lead Reviewer` 强制结构化输出 Schema
+
+`id` 与停滞计数一律由 Go 状态机分配维护，禁止交由模型自编。
+
+- **首轮归一化仲裁（Round 1）**：
+  ```json
+  {
+    "new_findings": [
+      {
+        "lenses": ["correctness"],
+        "severity": "blocking",
+        "file": "path/to/file.go",
+        "start_line": 10,
+        "end_line": 20,
+        "title": "...",
+        "summary": "...",
+        "evidence": "非空源码位置/调用链/报错堆栈引用",
+        "rule_or_spec_ref": "...",
+        "requires_verification": true
+      }
+    ],
+    "suppressed_by_precedent": [
+      { "precedent_id": "...", "lens": "...", "reason": "..." }
+    ]
+  }
+  ```
+- **第 2..N 轮增量复核（Round 2..N）**：
+  ```json
+  {
+    "finding_updates": [
+      {
+        "finding_id": "F-001",
+        "next_status": "fixed",
+        "reviewer_note": "...",
+        "nominate_precedent": {
+          "suggested_id": "...",
+          "kind": "exemption",
+          "suggested_scope": ["..."],
+          "rationale": "..."
+        }
+      }
+    ],
+    "delta_new_findings": [
+      {
+        "lenses": ["lead_reviewer"],
+        "severity": "blocking",
+        "file": "...",
+        "start_line": 1,
+        "end_line": 5,
+        "title": "...",
+        "summary": "...",
+        "evidence": "...",
+        "rule_or_spec_ref": "...",
+        "requires_verification": true,
+        "is_downstream_breakage": false
+      }
+    ],
+    "suppressed_by_precedent": []
+  }
+  ```
+  `delta_new_findings` 返回后仍须经过引擎后置 **Delta Scope Lock** 行区间硬过滤。

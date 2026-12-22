@@ -87,7 +87,7 @@
 
 - **Review Session** 快照算法与多轮前后置硬护栏状态机本身（已由 **Spec 01** 定义）。
 - 6 路内置 SOTA **Review Lens** 各自的去壳留核边界、专属 `<cr_context>` 知识包、`<cr_test_topology>` 窄测试拓扑预编译与逐镜定级仲裁矩阵（归属 **Spec 05**）。
-- `cr resolve` 人工裁决、`cr precedent` 判例审批及 `outcomes.jsonl` 写入管理（已由 **Spec 03** 定义）。
+- `cr resolve` 人工裁决与 `cr precedent` 判例审批（已由 **Spec 03** 定义），以及本地双流遥测 `events.jsonl` / `outcomes.jsonl` 与 `cr stats`（已由 **Spec 06** 定义）。
 - 运行期联网下载或更新第三方 Skill 的包管理命令（明确不设运行时 `cr lens sync`，外部安装升级复用标准 `npx skills` 生态）。
 - `cr skill setup|remove` 宿主 Stub 安装与离线黄金评测跑分套件（归属 **Spec 04**）。
 

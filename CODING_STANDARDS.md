@@ -10,7 +10,7 @@
 
 1. **领域概念变更**：引入新领域概念或调整既有概念边界前，必须先更新 [GLOSSARY.md](./GLOSSARY.md)（保持纯领域定义，严禁混入实现细节）。
 2. **架构取舍变更**：满足“难以逆转、无上下文会困惑、真实权衡”的架构变化，必须先新增或替换 [docs/adr/](./docs/adr/) 中的 ADR，并同步更新 [docs/architecture-blueprint.md](./docs/architecture-blueprint.md)。
-3. **功能与行为契约变更**：任何新功能或对外协议（CLI 子命令、标志位、退出码、JSON Schema、`.review/` 文件格式）变更前，必须先在 `docs/specs/<feature-slug>/spec.md` 完成或更新正式规格说明书（可通过 `/to-spec` 生成，再经 `/to-tickets` 在 `.scratch/<feature-slug>/issues/` 拆解垂直切片执行）。无对应 Spec / ADR 支撑的功能或架构变更在代码评审中视为 `Blocking` **Finding**。
+3. **功能与行为契约变更**：任何新功能或对外协议（CLI 子命令、标志位、退出码、JSON Schema、`.review/` 文件格式）变更前，必须先在 `docs/specs/<feature-slug>/spec.md` 完成或更新正式规格说明书（可通过 `/to-spec` 生成，再经 `/to-tickets` 在 `.scratch/<feature-slug>/issues/` 拆解垂直切片执行），跨模块共享的 JSON 字段、状态枚举与 `.review/config.yaml` 键树以 [docs/protocol-and-config-schema.md](./docs/protocol-and-config-schema.md) 为准。无对应 Spec / ADR 支撑的功能或架构变更在代码评审中视为 `Blocking` **Finding**。
 
 ---
 
@@ -38,6 +38,8 @@
 ---
 
 ## 4. 测试与质量门禁红线
+
+全局四层测试金字塔（`L1–L4`）、共享测试夹具契约、跨规格全链路 E2E 剧本与故障注入清单见 [docs/test-plan.md](./docs/test-plan.md)。
 
 1. **只测最高层外部行为接缝（Behavior over Implementation）**：
    - **主测试接缝（Primary Seam）**：在真实临时 Git 仓库（`t.TempDir()`）上直接驱动 `cr` 顶层命令处理入口，仅在最外层外部智能体进程边界替换 `Runner` 接口（注入确定性替身），通过外部可观测结果（stdout JSON/文本、语义退出码 `0/10/20/1`、`.review/` 落盘产物及真实 `.git/index` 字节零变化）断言行为；禁止对内部子包建繁琐 mock 或断言私有实现细节。
