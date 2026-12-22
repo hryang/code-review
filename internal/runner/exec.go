@@ -5,6 +5,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,13 +13,15 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hryang/code-review/internal/protocol"
 )
 
 const (
-	defaultWaitDelay   = 2 * time.Second
-	maxStderrErrorSize = 1024
+	defaultWaitDelay    = 2 * time.Second
+	maxStderrErrorSize  = 1024
+	maxErrorDetailBytes = 512
 )
 
 // Sentinel errors returned by runners so callers can classify failures accurately.
@@ -163,6 +166,57 @@ func truncateForError(data []byte, limit int) string {
 		return text
 	}
 	return text[:limit] + "..."
+}
+
+// sanitizeErrorDetail collapses runs of whitespace/newlines into single spaces,
+// trims surrounding whitespace, and truncates to at most maxErrorDetailBytes
+// bytes on a valid UTF-8 rune boundary.
+func sanitizeErrorDetail(raw string) string {
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	if len(collapsed) <= maxErrorDetailBytes {
+		return collapsed
+	}
+	const ellipsis = "..."
+	cut := maxErrorDetailBytes - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(collapsed[cut]) {
+		cut--
+	}
+	return strings.TrimRight(collapsed[:cut], " ") + ellipsis
+}
+
+func formatNonZeroExitError(binary string, err error, detail string) error {
+	cleaned := sanitizeErrorDetail(detail)
+	if cleaned == "" {
+		return err
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return fmt.Errorf("%w: %s (%s): %w", ErrNonZeroExit, strings.TrimSpace(binary), cleaned, exitErr)
+	}
+	return fmt.Errorf("%w: %s (%s): %w", ErrNonZeroExit, strings.TrimSpace(binary), cleaned, err)
+}
+
+func extractJSONErrorMessage(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		ShortError string `json:"short_error"`
+		Message    string `json:"message"`
+		Error      string `json:"error"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err == nil {
+		for _, candidate := range []string{obj.ShortError, obj.Message, obj.Error} {
+			if trimmedCandidate := strings.TrimSpace(candidate); trimmedCandidate != "" {
+				return trimmedCandidate
+			}
+		}
+	}
+	return ""
 }
 
 func resolveSandboxMode(mode protocol.SandboxMode) (protocol.SandboxMode, error) {

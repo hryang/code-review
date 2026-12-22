@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -19,6 +20,7 @@ const (
 		"Do NOT call exit_plan_mode or any editing tool. Respond directly in your final message " +
 		"with ONLY a single valid JSON object conforming to this JSON Schema (no markdown code fences, no commentary):\n"
 	agyMaxStreamLineBytes = 4 * 1024 * 1024
+	agyErrorPrefix        = "AGY_ERROR:"
 )
 
 // AgyRunner executes headless Review Lens and Lead Reviewer invocations via agy.
@@ -109,6 +111,11 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 	result := parseAgyOutput(out.Stdout, hasSchema)
 	result.Duration = out.Duration
 	if err != nil {
+		if errors.Is(err, ErrNonZeroExit) && strings.TrimSpace(string(out.Stderr)) == "" {
+			if detail := extractAgyStdoutError(out.Stdout); detail != "" {
+				err = formatNonZeroExitError(r.Binary, err, detail)
+			}
+		}
 		return result, fmt.Errorf("agy run: %w", err)
 	}
 	return result, nil
@@ -128,6 +135,8 @@ func buildAgyPrompt(prompt, schema string) string {
 type agyEnvelope struct {
 	ConversationID   string          `json:"conversation_id"`
 	SessionID        string          `json:"session_id"`
+	Status           string          `json:"status"`
+	Error            json.RawMessage `json:"error"`
 	Result           string          `json:"result"`
 	Response         string          `json:"response"`
 	Text             string          `json:"text"`
@@ -255,6 +264,64 @@ func populateFromAgyEnvelope(res *protocol.RunResult, env *agyEnvelope, expectJS
 	default:
 		res.Output = ""
 	}
+}
+
+func extractAgyStdoutError(stdout []byte) string {
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 {
+		return ""
+	}
+
+	var streamResultErr string
+	var agyErrLine string
+
+	scanner := bufio.NewScanner(bytes.NewReader(trimmed))
+	scanner.Buffer(make([]byte, 0, 64*1024), agyMaxStreamLineBytes)
+	for scanner.Scan() {
+		rawLine := bytes.TrimSpace(scanner.Bytes())
+		if len(rawLine) == 0 {
+			continue
+		}
+		var ev agyStreamEvent
+		if err := json.Unmarshal(rawLine, &ev); err == nil && ev.Event == "result" && ev.Result != nil {
+			if msg := extractJSONErrorMessage(ev.Result.Error); msg != "" {
+				streamResultErr = msg
+			}
+		}
+		if msg := extractAgyErrorLine(string(rawLine)); msg != "" {
+			agyErrLine = msg
+		}
+	}
+
+	if streamResultErr != "" {
+		return sanitizeErrorDetail(streamResultErr)
+	}
+	if agyErrLine != "" {
+		return sanitizeErrorDetail(agyErrLine)
+	}
+
+	var env agyEnvelope
+	if err := json.Unmarshal(trimmed, &env); err == nil {
+		if msg := extractJSONErrorMessage(env.Error); msg != "" {
+			return sanitizeErrorDetail(msg)
+		}
+	}
+	return ""
+}
+
+func extractAgyErrorLine(line string) string {
+	_, tail, ok := strings.Cut(line, agyErrorPrefix)
+	if !ok {
+		return ""
+	}
+	tail = strings.TrimSpace(tail)
+	if tail == "" {
+		return ""
+	}
+	if msg := extractJSONErrorMessage(json.RawMessage(tail)); msg != "" {
+		return msg
+	}
+	return tail
 }
 
 func cleanJSONPayload(raw []byte) []byte {

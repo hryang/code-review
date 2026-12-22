@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hryang/code-review/internal/protocol"
 )
@@ -666,4 +667,205 @@ func TestRunWithSchemaRetry(t *testing.T) {
 			t.Fatalf("calls = %d, want 1", sr.calls)
 		}
 	})
+}
+
+func TestSanitizeErrorDetail(t *testing.T) {
+	got := sanitizeErrorDetail("  line one\n\t line   two\r\nline three  ")
+	if got != "line one line two line three" {
+		t.Fatalf("sanitizeErrorDetail whitespace = %q", got)
+	}
+
+	// Place a 4-byte rune straddling byte 509 to verify UTF-8 boundary safety.
+	raw := strings.Repeat("a", 507) + "🚀" + strings.Repeat("b", 700)
+	truncated := sanitizeErrorDetail(raw)
+	if len(truncated) > maxErrorDetailBytes {
+		t.Fatalf("len(truncated) = %d, want <= %d", len(truncated), maxErrorDetailBytes)
+	}
+	if !strings.HasSuffix(truncated, "...") {
+		t.Fatalf("expected ellipsis suffix, got %q", truncated[len(truncated)-10:])
+	}
+	if !utf8.ValidString(truncated) {
+		t.Fatalf("truncated string is not valid UTF-8")
+	}
+	if strings.ContainsAny(truncated, "\r\n\t") {
+		t.Fatalf("truncated string contains uncollapsed whitespace")
+	}
+}
+
+func extractParenDetail(t *testing.T, errMsg string) string {
+	t.Helper()
+	start := strings.Index(errMsg, "(")
+	end := strings.LastIndex(errMsg, ")")
+	if start < 0 || end <= start {
+		t.Fatalf("expected parenthesized error detail in %q", errMsg)
+	}
+	return errMsg[start+1 : end]
+}
+
+func TestCodexRunnerStdoutErrorExtraction(t *testing.T) {
+	fake := newFakeCLI(t)
+	r := NewCodexRunner(fake)
+
+	tests := []struct {
+		name      string
+		stdout    string
+		stderr    string
+		wantParts []string
+		denyParts []string
+		checkCap  bool
+	}{
+		{
+			name: "extracts error event message when stderr is empty",
+			stdout: `{"type":"thread.started","thread_id":"thr-err-1"}` + "\n" +
+				`{"type":"error","message":"401 Unauthorized:\n  InvalidApiKey"}`,
+			wantParts: []string{"401", "InvalidApiKey"},
+		},
+		{
+			name: "prefers last turn.failed nested error.message",
+			stdout: `{"type":"error","message":"transient retry notice"}` + "\n" +
+				`{"type":"turn.failed","error":{"message":"401 InvalidApiKey: token expired"}}`,
+			wantParts: []string{"401", "InvalidApiKey", "token expired"},
+			denyParts: []string{"transient retry notice"},
+		},
+		{
+			name:      "truncates oversized error message to <= 512 bytes",
+			stdout:    fmt.Sprintf(`{"type":"turn.failed","error":{"message":"401 InvalidApiKey %s"}}`, strings.Repeat("detail\\n", 200)),
+			wantParts: []string{"401", "InvalidApiKey", "..."},
+			checkCap:  true,
+		},
+		{
+			name:      "preserves stderr when non-empty",
+			stdout:    `{"type":"error","message":"stdout error should not override"}`,
+			stderr:    "fatal: bad flag from stderr",
+			wantParts: []string{"fatal: bad flag from stderr"},
+			denyParts: []string{"stdout error should not override"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+			t.Setenv("CR_HELPER_EXIT", "1")
+			t.Setenv("CR_HELPER_STDOUT", tc.stdout)
+			t.Setenv("CR_HELPER_STDERR", tc.stderr)
+
+			_, err := r.Run(t.Context(), protocol.RunRequest{
+				WorkDir: t.TempDir(),
+				Prompt:  "review",
+				Timeout: 5 * time.Second,
+			})
+			if !errors.Is(err, ErrNonZeroExit) {
+				t.Fatalf("expected ErrNonZeroExit, got %v", err)
+			}
+			msg := err.Error()
+			if strings.ContainsAny(msg, "\r\n") {
+				t.Fatalf("expected single-line error message, got %q", msg)
+			}
+			for _, want := range tc.wantParts {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q missing %q", msg, want)
+				}
+			}
+			for _, deny := range tc.denyParts {
+				if strings.Contains(msg, deny) {
+					t.Errorf("error %q unexpectedly contains %q", msg, deny)
+				}
+			}
+			if tc.checkCap {
+				detail := extractParenDetail(t, msg)
+				if len(detail) > maxErrorDetailBytes {
+					t.Errorf("detail length = %d, want <= %d", len(detail), maxErrorDetailBytes)
+				}
+			}
+		})
+	}
+}
+
+func TestAgyRunnerStdoutErrorExtraction(t *testing.T) {
+	fake := newFakeCLI(t)
+	r := NewAgyRunner(fake)
+
+	tests := []struct {
+		name      string
+		stdout    string
+		stderr    string
+		wantParts []string
+		denyParts []string
+		checkCap  bool
+	}{
+		{
+			name: "stream-json result.error takes priority over AGY_ERROR line",
+			stdout: `AGY_ERROR: {"short_error":"fallback agy error"}` + "\n" +
+				`{"event":"result","result":{"status":"ERROR","error":"401 InvalidApiKey\nfrom result"}}`,
+			wantParts: []string{"401", "InvalidApiKey", "from result"},
+			denyParts: []string{"fallback agy error"},
+		},
+		{
+			name:      "AGY_ERROR json short_error",
+			stdout:    `AGY_ERROR: {"short_error":"401 InvalidApiKey","message":"ignored long msg"}`,
+			wantParts: []string{"401", "InvalidApiKey"},
+			denyParts: []string{"ignored long msg"},
+		},
+		{
+			name:      "AGY_ERROR plain trailing text",
+			stdout:    `AGY_ERROR: 401 InvalidApiKey credential missing`,
+			wantParts: []string{"401", "InvalidApiKey", "credential missing"},
+		},
+		{
+			name:      "single envelope error field fallback",
+			stdout:    `{"conversation_id":"conv-err","error":"401 InvalidApiKey envelope"}`,
+			wantParts: []string{"401", "InvalidApiKey", "envelope"},
+		},
+		{
+			name:      "truncates oversized stream-json result.error to <= 512 bytes",
+			stdout:    fmt.Sprintf(`{"event":"result","result":{"status":"ERROR","error":"401 InvalidApiKey %s"}}`, strings.Repeat("segment\\n", 200)),
+			wantParts: []string{"401", "InvalidApiKey", "..."},
+			checkCap:  true,
+		},
+		{
+			name:      "preserves stderr when non-empty",
+			stdout:    `{"event":"result","result":{"status":"ERROR","error":"stdout error ignored"}}`,
+			stderr:    "agy stderr detail",
+			wantParts: []string{"agy stderr detail"},
+			denyParts: []string{"stdout error ignored"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+			t.Setenv("CR_HELPER_EXIT", "1")
+			t.Setenv("CR_HELPER_STDOUT", tc.stdout)
+			t.Setenv("CR_HELPER_STDERR", tc.stderr)
+
+			_, err := r.Run(t.Context(), protocol.RunRequest{
+				WorkDir: t.TempDir(),
+				Prompt:  "review",
+				Timeout: 5 * time.Second,
+			})
+			if !errors.Is(err, ErrNonZeroExit) {
+				t.Fatalf("expected ErrNonZeroExit, got %v", err)
+			}
+			msg := err.Error()
+			if strings.ContainsAny(msg, "\r\n") {
+				t.Fatalf("expected single-line error message, got %q", msg)
+			}
+			for _, want := range tc.wantParts {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q missing %q", msg, want)
+				}
+			}
+			for _, deny := range tc.denyParts {
+				if strings.Contains(msg, deny) {
+					t.Errorf("error %q unexpectedly contains %q", msg, deny)
+				}
+			}
+			if tc.checkCap {
+				detail := extractParenDetail(t, msg)
+				if len(detail) > maxErrorDetailBytes {
+					t.Errorf("detail length = %d, want <= %d", len(detail), maxErrorDetailBytes)
+				}
+			}
+		})
+	}
 }

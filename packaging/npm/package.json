@@ -1,0 +1,30 @@
+{
+  "name": "@hryang/cr",
+  "version": "0.1.0",
+  "description": "Thin npm launcher for the cr static binary (multi-lens, multi-round local code review CLI)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hryang/code-review.git"
+  },
+  "homepage": "https://github.com/hryang/code-review#readme",
+  "bin": {
+    "cr": "bin/cr.js"
+  },
+  "files": [
+    "bin",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ]
+}
