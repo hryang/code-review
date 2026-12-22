@@ -364,6 +364,13 @@ func BuildLensPrompt(in *LensPromptInput) string {
 		b.WriteString("\n</cr_lens_instructions>\n")
 	}
 
+	b.WriteString("\n<cr_execution_override>\n")
+	b.WriteString("- Headless read-only single-process review: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")
+	b.WriteString("- Do NOT spawn nested subagents or workflows (invoke_subagent, define_subagent, run_workflow).\n")
+	b.WriteString("- Do NOT edit, create, delete, or stage any files in the reviewed repository.\n")
+	b.WriteString("- Output your review directly as free-form Markdown in your final message.\n")
+	b.WriteString("</cr_execution_override>\n")
+
 	return b.String()
 }
 

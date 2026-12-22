@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -73,6 +74,11 @@ func (r *CodexRunner) Run(ctx context.Context, req protocol.RunRequest) (protoco
 	result := parseCodexOutput(out.Stdout, lastMsgBytes, hasSchema)
 	result.Duration = out.Duration
 	if err != nil {
+		if errors.Is(err, ErrNonZeroExit) && strings.TrimSpace(string(out.Stderr)) == "" {
+			if detail := extractCodexStdoutError(out.Stdout); detail != "" {
+				err = formatNonZeroExitError(r.Binary, err, detail)
+			}
+		}
 		return result, fmt.Errorf("codex run: %w", err)
 	}
 	return result, nil
@@ -115,13 +121,14 @@ func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, 
 }
 
 type codexEvent struct {
-	Type      string         `json:"type"`
-	ThreadID  string         `json:"thread_id"`
-	SessionID string         `json:"session_id"`
-	Message   string         `json:"message"`
-	Text      string         `json:"text"`
-	Usage     *rawTokenUsage `json:"usage"`
-	Item      *codexItem     `json:"item"`
+	Type      string          `json:"type"`
+	ThreadID  string          `json:"thread_id"`
+	SessionID string          `json:"session_id"`
+	Message   string          `json:"message"`
+	Text      string          `json:"text"`
+	Error     json.RawMessage `json:"error"`
+	Usage     *rawTokenUsage  `json:"usage"`
+	Item      *codexItem      `json:"item"`
 }
 
 type codexItem struct {
@@ -193,4 +200,31 @@ func extractCodexEventText(ev *codexEvent) string {
 		return ev.Text
 	}
 	return ""
+}
+
+func extractCodexStdoutError(stdout []byte) string {
+	var lastErr string
+	scanner := bufio.NewScanner(bytes.NewReader(stdout))
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var ev codexEvent
+		if err := json.Unmarshal(line, &ev); err != nil {
+			continue
+		}
+		if ev.Type != "error" && ev.Type != "turn.failed" {
+			continue
+		}
+		if msg := strings.TrimSpace(ev.Message); msg != "" {
+			lastErr = msg
+			continue
+		}
+		if msg := extractJSONErrorMessage(ev.Error); msg != "" {
+			lastErr = msg
+		}
+	}
+	return sanitizeErrorDetail(lastErr)
 }
