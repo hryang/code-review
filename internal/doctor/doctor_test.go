@@ -1,0 +1,429 @@
+package doctor
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hryang/code-review/internal/memory"
+	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/testutil"
+)
+
+func fakeLookPath(available map[string]string) func(string) (string, error) {
+	return func(name string) (string, error) {
+		if path, ok := available[name]; ok {
+			return path, nil
+		}
+		return "", exec.ErrNotFound
+	}
+}
+
+func TestRunHealthyRepo(t *testing.T) {
+	fx := testutil.NewRepoFixture(t)
+	snap := fx.SnapshotRealGitState()
+
+	report := Run(t.Context(), &Options{
+		RepoRoot: fx.RepoDir,
+		HomeDir:  fx.HomeDir,
+		CRHome:   fx.CRHome,
+		LookPath: fakeLookPath(map[string]string{
+			"git": "/usr/bin/git",
+			"agy": "/usr/local/bin/agy",
+		}),
+	})
+
+	if report.SchemaVersion != protocol.SchemaVersion {
+		t.Errorf("schema_version = %d, want %d", report.SchemaVersion, protocol.SchemaVersion)
+	}
+	if report.CRHome != fx.CRHome {
+		t.Errorf("cr_home = %q, want %q", report.CRHome, fx.CRHome)
+	}
+	if report.RepoStateDir != fx.RepoStateDir() {
+		t.Errorf("repo_state_dir = %q, want %q", report.RepoStateDir, fx.RepoStateDir())
+	}
+	if report.Summary.Errors != 0 {
+		t.Fatalf("expected 0 errors, got %d; checks=%+v", report.Summary.Errors, report.Checks)
+	}
+	if report.Summary.Warnings != 0 {
+		t.Fatalf("expected 0 warnings, got %d; checks=%+v", report.Summary.Warnings, report.Checks)
+	}
+
+	seenCats := make(map[string]bool)
+	for _, c := range report.Checks {
+		seenCats[c.Category] = true
+	}
+	for _, want := range []string{
+		CategoryGit,
+		CategoryConfig,
+		CategoryRunners,
+		CategoryLenses,
+		CategoryPrecedents,
+		CategoryStateAndSandbox,
+	} {
+		if !seenCats[want] {
+			t.Errorf("missing category %q in report", want)
+		}
+	}
+
+	fx.AssertWorkspaceUntouched(snap)
+}
+
+func TestRunNonGitDir(t *testing.T) {
+	dir := t.TempDir()
+	crHome := t.TempDir()
+	homeDir := t.TempDir()
+
+	report := Run(t.Context(), &Options{
+		RepoRoot: dir,
+		HomeDir:  homeDir,
+		CRHome:   crHome,
+		LookPath: fakeLookPath(map[string]string{
+			"git": "/usr/bin/git",
+			"agy": "/usr/local/bin/agy",
+		}),
+	})
+
+	if report.RepoStateDir != "" {
+		t.Errorf("expected empty repo_state_dir outside git repo, got %q", report.RepoStateDir)
+	}
+	if report.Summary.Errors == 0 {
+		t.Fatalf("expected git error outside repo, got checks=%+v", report.Checks)
+	}
+	if !hasCheck(report.Checks, CategoryGit, "git_workspace", StatusError) {
+		t.Errorf("missing git_workspace error check: %+v", report.Checks)
+	}
+	if !hasCheck(report.Checks, CategoryConfig, "config_load", StatusOK) {
+		t.Errorf("expected config check to still succeed: %+v", report.Checks)
+	}
+	if !hasCheck(report.Checks, CategoryStateAndSandbox, "cr_home", StatusOK) {
+		t.Errorf("expected state_and_sandbox check to still succeed: %+v", report.Checks)
+	}
+}
+
+func TestRunRunnerAvailability(t *testing.T) {
+	t.Run("missing lead_reviewer is error", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		report := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{"git": "/usr/bin/git"}),
+		})
+		if report.Summary.Errors == 0 {
+			t.Fatalf("expected error for missing lead_reviewer binary")
+		}
+		if !hasCheck(report.Checks, CategoryRunners, "runner:agy", StatusError) {
+			t.Errorf("expected runner:agy error, got %+v", report.Checks)
+		}
+	})
+
+	t.Run("all enabled lens runners missing is error", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig(`
+lead_reviewer:
+  runner: agy
+lenses:
+  spec:
+    runner: codex
+  standards:
+    runner: codex
+  correctness:
+    runner: codex
+  simplification:
+    runner: codex
+  verification:
+    runner: codex
+  security:
+    runner: codex
+`)
+		report := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+		})
+		if report.Summary.Errors == 0 {
+			t.Fatalf("expected error when all enabled lens runners are missing")
+		}
+		if !hasCheck(report.Checks, CategoryRunners, "runner:codex", StatusError) {
+			t.Errorf("expected runner:codex error, got %+v", report.Checks)
+		}
+	})
+
+	t.Run("only optional lens runner missing is warn", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig(`
+lenses:
+  security:
+    runner: codex
+`)
+		report := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+		})
+		if report.Summary.Errors != 0 {
+			t.Fatalf("expected 0 errors, got %d; checks=%+v", report.Summary.Errors, report.Checks)
+		}
+		if !hasCheck(report.Checks, CategoryRunners, "runner:codex", StatusWarn) {
+			t.Errorf("expected runner:codex warn, got %+v", report.Checks)
+		}
+	})
+}
+
+func TestRunProbeRunners(t *testing.T) {
+	t.Run("probe failure sanitizes error", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		runnerStub := testutil.NewScriptedRunner()
+		runnerStub.SetDefault(testutil.ScriptedResponse{
+			Err: errors.New("401 InvalidApiKey\n  detail line  "),
+		})
+
+		report := Run(t.Context(), &Options{
+			RepoRoot:     fx.RepoDir,
+			HomeDir:      fx.HomeDir,
+			CRHome:       fx.CRHome,
+			ProbeRunners: true,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+			RunnerFactory: func(_ string) (protocol.Runner, error) {
+				return runnerStub, nil
+			},
+		})
+		if report.Summary.Errors == 0 {
+			t.Fatalf("expected probe error, got checks=%+v", report.Checks)
+		}
+		c := findCheck(report.Checks, CategoryRunners, "runner_probe:agy")
+		if c == nil || c.Status != StatusError {
+			t.Fatalf("expected runner_probe:agy error, got %+v", c)
+		}
+		if !strings.Contains(c.Message, "401 InvalidApiKey detail line") {
+			t.Errorf("expected sanitized message, got %q", c.Message)
+		}
+		if strings.Contains(c.Message, "\n") {
+			t.Errorf("expected single-line message, got %q", c.Message)
+		}
+		reqs := runnerStub.Requests()
+		if len(reqs) != 1 {
+			t.Fatalf("expected 1 probe call, got %d", len(reqs))
+		}
+		if reqs[0].SandboxMode != protocol.SandboxRepoReadOnly {
+			t.Errorf("probe sandbox_mode = %q, want %q", reqs[0].SandboxMode, protocol.SandboxRepoReadOnly)
+		}
+	})
+
+	t.Run("probe success", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		runnerStub := testutil.NewScriptedRunner()
+		runnerStub.SetDefault(testutil.ScriptedResponse{
+			Result: protocol.RunResult{Output: "OK"},
+		})
+
+		report := Run(t.Context(), &Options{
+			RepoRoot:     fx.RepoDir,
+			HomeDir:      fx.HomeDir,
+			CRHome:       fx.CRHome,
+			ProbeRunners: true,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+			RunnerFactory: func(_ string) (protocol.Runner, error) {
+				return runnerStub, nil
+			},
+		})
+		if report.Summary.Errors != 0 {
+			t.Fatalf("expected 0 errors, got %d; checks=%+v", report.Summary.Errors, report.Checks)
+		}
+		if !hasCheck(report.Checks, CategoryRunners, "runner_probe:agy", StatusOK) {
+			t.Errorf("expected runner_probe:agy ok, got %+v", report.Checks)
+		}
+	})
+}
+
+func TestRunConfigAndPrecedentsAndStateChecks(t *testing.T) {
+	t.Run("invalid config yaml", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig("session: [broken\n")
+
+		report := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{"git": "/usr/bin/git"}),
+		})
+		if !hasCheck(report.Checks, CategoryConfig, "config_load", StatusError) {
+			t.Errorf("expected config_load error, got %+v", report.Checks)
+		}
+	})
+
+	t.Run("missing explicit config", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		report := Run(t.Context(), &Options{
+			RepoRoot:   fx.RepoDir,
+			HomeDir:    fx.HomeDir,
+			CRHome:     fx.CRHome,
+			ConfigPath: filepath.Join(fx.CRHome, "does-not-exist.yaml"),
+			LookPath:   fakeLookPath(map[string]string{"git": "/usr/bin/git"}),
+		})
+		if !hasCheck(report.Checks, CategoryConfig, "config_load", StatusError) {
+			t.Errorf("expected config_load error, got %+v", report.Checks)
+		}
+	})
+
+	t.Run("invalid config fields", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig("session:\n  max_rounds: 0\n  heavy_rewrite_ratio: 1.5\nlenses:\n  spec:\n    sandbox_mode: invalid-mode\n")
+		report := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{"git": "/usr/bin/git"}),
+		})
+		if !hasCheck(report.Checks, CategoryConfig, "config_validate", StatusError) {
+			t.Errorf("expected config_validate error, got %+v", report.Checks)
+		}
+	})
+
+	t.Run("precedent warnings stay read-only", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		snap := fx.SnapshotRealGitState()
+		pPath := fx.WritePrecedent(memory.Precedent{
+			ID:        "orphan-rule",
+			Kind:      protocol.PrecedentKindRule,
+			Scope:     []string{"nonexistent/dir/**"},
+			Source:    "test",
+			CreatedAt: "2026-12-20T00:00:00Z",
+			Body:      "Must keep this file untouched.",
+		})
+		before, err := os.ReadFile(pPath)
+		if err != nil {
+			t.Fatalf("read precedent: %v", err)
+		}
+
+		report := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+		})
+		if report.Summary.Errors != 0 {
+			t.Fatalf("expected 0 errors, got %d; checks=%+v", report.Summary.Errors, report.Checks)
+		}
+		orphan := findCheck(report.Checks, CategoryPrecedents, protocol.WarningOrphanPrecedentScope)
+		if orphan == nil || orphan.Status != StatusWarn || !strings.Contains(orphan.Hint, "cr learn rm --orphans") {
+			t.Fatalf("unexpected orphan check: %+v", orphan)
+		}
+		unpromoted := findCheck(report.Checks, CategoryPrecedents, protocol.WarningUnpromotedPrecedents)
+		if unpromoted == nil || unpromoted.Status != StatusWarn || !strings.Contains(unpromoted.Hint, "cr learn rm <id>") {
+			t.Fatalf("unexpected unpromoted check: %+v", unpromoted)
+		}
+
+		after, err := os.ReadFile(pPath)
+		if err != nil {
+			t.Fatalf("re-read precedent: %v", err)
+		}
+		if !bytes.Equal(after, before) {
+			t.Fatalf("precedent file modified by doctor")
+		}
+		fx.AssertWorkspaceUntouched(snap)
+	})
+
+	t.Run("non-dir cr_home is error and missing cr_home checks parent", func(t *testing.T) {
+		filePath := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+		if _, err := probeDirWritable(filePath); err == nil {
+			t.Fatalf("expected error for non-directory path")
+		}
+
+		missing := filepath.Join(t.TempDir(), "future", "cache", "lenses")
+		msg, err := probeDirWritable(missing)
+		if err != nil {
+			t.Fatalf("expected writable parent probe to succeed, got %v", err)
+		}
+		if !strings.Contains(msg, "does not exist yet") {
+			t.Errorf("unexpected message: %q", msg)
+		}
+		if _, statErr := os.Stat(missing); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("probeDirWritable must not create missing directory %s", missing)
+		}
+	})
+
+	t.Run("external lens compatibility warnings reported as warn", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		skillPath := filepath.Join(fx.HomeDir, ".agents", "skills", "review", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(skillPath), 0o750); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(skillPath, []byte("Run AskUserQuestion and AUTO-FIX.\n"), 0o600); err != nil {
+			t.Fatalf("write skill: %v", err)
+		}
+
+		report := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+		})
+		if report.Summary.Errors != 0 {
+			t.Fatalf("expected 0 errors, got %d; checks=%+v", report.Summary.Errors, report.Checks)
+		}
+		foundWarn := false
+		for _, c := range report.Checks {
+			if c.Category == CategoryLenses && c.Status == StatusWarn && strings.HasPrefix(c.Name, "lens:correctness:") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Errorf("expected compatibility warning for correctness lens, got %+v", report.Checks)
+		}
+	})
+}
+
+func TestSanitizeDetailTruncatesUTF8(t *testing.T) {
+	input := strings.Repeat("\u00e9", 300) // 600 bytes of multi-byte UTF-8
+	got := sanitizeDetail(input)
+	if len(got) > maxDetailBytes {
+		t.Fatalf("len(got) = %d, want <= %d", len(got), maxDetailBytes)
+	}
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("expected ellipsis suffix, got %q", got)
+	}
+}
+
+func findCheck(checks []Check, category, name string) *Check {
+	for i := range checks {
+		if checks[i].Category == category && checks[i].Name == name {
+			return &checks[i]
+		}
+	}
+	return nil
+}
+
+func hasCheck(checks []Check, category, name, status string) bool {
+	c := findCheck(checks, category, name)
+	return c != nil && c.Status == status
+}
