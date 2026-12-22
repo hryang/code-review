@@ -22,7 +22,8 @@
 
 | 层级 | 范围与目标 | 构建标签 / 触发命令 | 预算与网络 | 触发时机 |
 | :--- | :--- | :--- | :--- | :--- |
-| **L1 纯逻辑契约测** | 跨层 `**` Glob 匹配、Frontmatter 解析、行区间重叠判定（Delta Scope Lock）、`Precedent` 孤儿前缀探测、分位数与 `Precision @ Blocking` 数学计算 | 无标签（默认）<br>`CGO_ENABLED=0 go test -race ./...` | `< 2s`，离线 | 每次保存与提交必跑 |
+| **L0 静态分析与格式门禁** | `golangci-lint` v2（`default: all` 80 项活跃分析器，含 `exhaustive` / `tagliatelle` `snake_case` / `gosec` / `iface` / `tparallel`）+ `gofumpt`/`gci` 格式零差异 + Uber `nilaway` 跨函数空指针静态证明 | 无标签（默认）<br>`make lint` | `< 10s`，离线 | **每次编码完成后第 1 步必跑**（先于测试） |
+| **L1 纯逻辑契约测** | 跨层 `**` Glob 匹配、Frontmatter 解析、行区间重叠判定（Delta Scope Lock）、`Precedent` 孤儿前缀探测、分位数与 `Precision @ Blocking` 数学计算 | 无标签（默认）<br>`CGO_ENABLED=0 go test -race ./...` | `< 2s`，离线 | Lint 通过后必跑 |
 | **L2 顶层 CLI 主接缝 + 伪 CLI 适配测** | 覆盖 **Spec 01 ～ Spec 06** 全部外部行为契约、`512 KB` `stdin`、`--add-dir` 参数翻译、`-pgid` 孙进程级联回收、Schema 一次重试与故障注入 | 无标签（默认）<br>`CGO_ENABLED=0 go test -race ./...` | `< 15s`，离线 | 每次 PR / 工单合并必跑 |
 | **L3 真机异构 `Runner` 冒烟测** | 使用本机真实 `agy` 与 `codex` 对微型仓库挂载真实 `SKILL.md` 执行初审、次轮复核与 `/tmp` 隔离实证，验证零挂起、零改写与 JSON Schema 合规 | `live_runner`<br>`CGO_ENABLED=0 go test -v -tags=live_runner ./...` | `<= 120s`，需本机已登录 CLI | 修改 `Runner` / 沙箱驱动或发版前按需运行 |
 | **L4 黄金样本与多轮对抗评测门禁** | 基于 `testdata/eval/` 至少 15 个基准样本（正样本、干净负样本、3 组对抗剧本、判例消融对）与外部原版工具同题对标跑分 | `eval_suite`<br>`CGO_ENABLED=0 go test -v -tags=eval_suite ./...` | 按样本集计，需真实 `Runner` | 更新内置 SOTA 透镜快照、**Lead Reviewer** 提示词或阶段发版前必跑 |
@@ -98,6 +99,6 @@
 
 ## 六、研发与发版准出门禁清单
 
-- **常规工单合入（PR / Ticket Done）**：`CGO_ENABLED=0 go test -race ./...`（L1 + L2）全绿 + `git status` 检查无临时测试产物残留。
+- **每次编码完成与常规工单合入（PR / Ticket Done）**：**1. 先执行 `make lint`（L0 零告警、格式零差异）** → **2. 再执行 `make test`（`CGO_ENABLED=0 go test -race ./...`，L1 + L2 全绿）**（或一键运行 `make check`）+ `git status` 检查无临时测试产物残留。
 - **涉及 `Runner` 驱动或沙箱变更**：在 L1 + L2 全绿基础上，额外执行 `CGO_ENABLED=0 go test -v -tags=live_runner ./...`（L3）验证真实 `agy` 与 `codex`。
 - **涉及内置 SOTA 透镜快照同步、去壳规则或 **Lead Reviewer** 仲裁提示词变更**：必须通过 `CGO_ENABLED=0 go test -v -tags=eval_suite ./...`（L4）全部红线指标并附前后对比报告。

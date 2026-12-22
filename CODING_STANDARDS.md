@@ -37,9 +37,15 @@
 
 ---
 
-## 4. 测试与质量门禁红线
+## 4. 静态检查、测试与质量门禁红线
 
-全局四层测试金字塔（`L1–L4`）、共享测试夹具契约、跨规格全链路 E2E 剧本与故障注入清单见 [docs/test-plan.md](./docs/test-plan.md)。
+全局四层测试金字塔（`L0–L4`）、共享测试夹具契约、跨规格全链路 E2E 剧本与故障注入清单见 [docs/test-plan.md](./docs/test-plan.md)。
+
+### 静态检查与编码后 Lint 先行门禁（Lint-First Gate）
+
+- 仓库使用 `.golangci.yml`（`golangci-lint` v2，采用 `linters.default: all` 实开 80 项活跃分析器——含 `exhaustive`/`gochecksumtype` 枚举穷举、`tagliatelle` `json`/`yaml` `snake_case` 契约锁死、`gosec`、`forbidigo`、`iface`、`tparallel` 等——以及 `gofumpt` + `gci` 格式化器）、Uber `nilaway`（跨函数空指针 Panic 静态证明器）与 `Makefile` 统一驱动检查。
+- **硬性执行顺序**：每次完成代码编写或修改后（无论人类开发者还是 **Author Agent**），**第一步必须先执行并全绿通过 `make lint`**（`golangci-lint config verify` + `gofumpt`/`gci` 零差异 + `CGO_ENABLED=0 golangci-lint run ./...` + `CGO_ENABLED=0 nilaway`），之后才能运行测试、提交工单或标记任务完成；亦可直接运行 `make check`（强制串行先 `lint` 后 `test`）。
+- 禁止使用裸 `//nolint` 吞没告警：`nolintlint` 强制要求指明具体分析器名称与原因（`//nolint:<linter> // <reason>`），并禁止为凑绿灯随意弱化 `.golangci.yml`。
 
 1. **只测最高层外部行为接缝（Behavior over Implementation）**：
    - **主测试接缝（Primary Seam）**：在真实临时 Git 仓库（`t.TempDir()`）上直接驱动 `cr` 顶层命令处理入口，仅在最外层外部智能体进程边界替换 `Runner` 接口（注入确定性替身），通过外部可观测结果（stdout JSON/文本、语义退出码 `0/10/20/1`、`.review/` 落盘产物及真实 `.git/index` 字节零变化）断言行为；禁止对内部子包建繁琐 mock 或断言私有实现细节。

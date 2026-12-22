@@ -1,0 +1,173 @@
+version: "2"
+
+run:
+  timeout: 3m
+  tests: true
+  build-tags: []
+
+formatters:
+  enable:
+    - gofumpt
+    - gci
+  settings:
+    gofumpt:
+      extra:
+        group-params: true
+        clothe-returns: true
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/hryang/code-review)
+      custom-order: true
+
+linters:
+  # Default ALL active analyzers (~75 enabled after excluding unused frameworks
+  # and contradictory/anti-idiomatic rules); automatically picks up new v2 linters.
+  default: all
+  disable:
+    # Unused third-party client/framework linters
+    - arangolint
+    - clickhouselint
+    - ginkgolinter
+    - promlinter
+    - protogetter
+    - spancheck
+    - testifylint
+    - zerologlint
+
+    # Deprecated aliases replaced by *_v2/*_v5 or disabled above
+    - exhaustruct
+    - gomodguard
+    - wsl
+
+    # Contradictory, crash-inducing, or anti-idiomatic Go rules
+    - cyclop              # overlaps with gocyclo + gocognit
+    - decorder            # rigid declaration ordering adds churn
+    - depguard            # no blanket import denylist needed (CGO banned by build)
+    - err113              # forces sentinel vars for every formatted context error
+    - exhaustruct_v5      # requires listing zero fields on stdlib structs like exec.Cmd
+    - funcorder           # overly rigid method ordering
+    - funlen              # line-count limit duplicates complexity checks
+    - gochecknoglobals    # conflicts with idiomatic package sentinel errors (var Err...)
+    - godot               # clashes with Chinese/concise inline comments
+    - godox               # allow temporary TODO/FIXME comments during WIP
+    - goheader            # no mandatory copyright header per file
+    - ireturn             # conflicts with Go factory functions returning interfaces
+    - lll                 # rigid line-length limit conflicts with URLs/error strings
+    - maintidx            # overlaps with gocognit/gocyclo
+    - mnd                 # noisy on test data, exit codes, and byte thresholds
+    - nlreturn            # conflicts with gofumpt formatting conventions
+    - noinlineerr         # forbids idiomatic `if err := fn(); err != nil`
+    - nonamedreturns      # named returns improve clarity on defer cleanup paths
+    - paralleltest        # panics when tests use t.Setenv() / t.Chdir()
+    - tagalign            # unnecessary vertical whitespace churn in struct tags
+    - testpackage         # internal white-box tests are allowed where clearer
+    - varnamelen          # forbids idiomatic short Go names (i, r, w, ok, err)
+    - wrapcheck           # noisy across internal subpackages inside the same module
+    - wsl_v5              # rigid blank-line opinions clash with gofumpt
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    exhaustive:
+      default-signifies-exhaustive: true
+    gocognit:
+      min-complexity: 25
+    gocyclo:
+      min-complexity: 20
+    dupl:
+      threshold: 150
+    nestif:
+      min-complexity: 5
+    nakedret:
+      max-func-lines: 0
+    interfacebloat:
+      max: 8
+    gomoddirectives:
+      replace-local: false
+    tagliatelle:
+      case:
+        rules:
+          json: snake
+          yaml: snake
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - style
+        - performance
+        - experimental
+        - opinionated
+      disabled-checks:
+        - whyNoLint
+    nolintlint:
+      allow-unused: false
+      require-explanation: true
+      require-specific: true
+    forbidigo:
+      forbid:
+        - pattern: ^fmt\.Print.*$
+          msg: "do not write directly to stdout outside cmd/ and internal/cli/ to preserve --json purity"
+        - pattern: ^(print|println)$
+          msg: "do not use built-in print/println debug statements"
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: empty-block
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: exported
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: range
+        - name: receiver-naming
+        - name: redefines-builtin-id
+        - name: superfluous-else
+        - name: time-naming
+        - name: unexported-return
+        - name: unreachable-code
+        - name: unused-parameter
+        - name: unused-receiver
+        - name: var-declaration
+        - name: var-naming
+    usetesting:
+      os-temp-dir: true
+      os-setenv: true
+      os-mkdir-temp: true
+      os-chdir: true
+      context-background: true
+      context-todo: true
+
+  exclusions:
+    generated: lax
+    warn-unused: false
+    presets:
+      - comments
+      - std-error-handling
+      - common-false-positives
+    rules:
+      - path: _test\.go
+        linters:
+          - dupl
+          - errchkjson
+          - forbidigo
+          - forcetypeassert
+          - gocognit
+          - goconst
+          - gocyclo
+      - path: ^(cmd|internal/cli)/
+        linters:
+          - forbidigo
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
