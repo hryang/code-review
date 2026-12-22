@@ -1,0 +1,439 @@
+package lens
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/pathglob"
+	"github.com/hryang/code-review/internal/protocol"
+)
+
+const (
+	reviewLensesSubdir = ".review/lenses"
+	agentsSkillsSubdir = ".agents/skills"
+)
+
+var canonicalLensOrder = []string{
+	"spec",
+	"standards",
+	"correctness",
+	"simplification",
+	"verification",
+	"security",
+}
+
+var defaultSkillNames = map[string]string{
+	"spec":           "code-review",
+	"standards":      "code-review",
+	"correctness":    "review",
+	"simplification": "ponytail-review",
+	"verification":   "interrogate",
+	"security":       "security-review",
+}
+
+var companionSkillMap = map[string][]string{
+	"ponytail-review": {"ponytail"},
+	"interrogate":     {"principle-prove-it-works"},
+}
+
+// ResolvedLens represents a single Review Lens after three-tier resolution,
+// companion directory discovery, and compatibility linting.
+type ResolvedLens struct {
+	ID                    string
+	Enabled               bool
+	Always                bool
+	Paths                 []string
+	ResolvedSource        protocol.LensResolvedSource
+	OriginPath            string
+	Runner                string
+	Model                 string
+	SandboxMode           protocol.SandboxMode
+	AxisFocus             string
+	Command               []string
+	SkillContent          string
+	VendoredSubdir        string
+	ExternalDir           string
+	CompanionDirs         []string
+	CompatibilityWarnings []protocol.CompatibilityWarning
+}
+
+// ResolveAll resolves all configured Review Lenses and custom .review/lenses/*.md
+// definitions using zero-network three-tier resolution (repo > external > vendored).
+func ResolveAll(repoRoot, homeDir string, cfg *config.Config) ([]ResolvedLens, error) {
+	if cfg == nil {
+		return nil, errors.New("config must not be nil")
+	}
+
+	repoLensFiles, err := discoverRepoLensFiles(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := orderedLensIDs(cfg.Lenses, repoLensFiles)
+	resolved := make([]ResolvedLens, 0, len(ids))
+
+	for _, id := range ids {
+		lensCfg, hasCfg := cfg.Lenses[id]
+		if !hasCfg {
+			lensCfg = config.LensConfig{
+				Enabled:     true,
+				Always:      true,
+				Source:      protocol.LensSourceAuto,
+				SandboxMode: protocol.SandboxRepoReadOnly,
+				Runner:      config.DefaultRunner,
+			}
+		}
+
+		repoFile := repoLensFiles[id]
+		item, err := resolveOne(id, repoRoot, homeDir, &lensCfg, repoFile)
+		if err != nil {
+			return nil, err
+		}
+		resolved = append(resolved, item)
+	}
+
+	return resolved, nil
+}
+
+// ToListEnvelope converts resolved lenses into the cr lens list --json wire payload.
+func ToListEnvelope(lenses []ResolvedLens) protocol.LensListEnvelope {
+	items := make([]protocol.LensListItem, 0, len(lenses))
+	for i := range lenses {
+		l := &lenses[i]
+		paths := l.Paths
+		if paths == nil {
+			paths = make([]string, 0)
+		} else {
+			paths = slices.Clone(paths)
+		}
+		warns := l.CompatibilityWarnings
+		if warns == nil {
+			warns = make([]protocol.CompatibilityWarning, 0)
+		} else {
+			warns = slices.Clone(warns)
+		}
+		items = append(items, protocol.LensListItem{
+			ID:                    l.ID,
+			Enabled:               l.Enabled,
+			Always:                l.Always,
+			Paths:                 paths,
+			ResolvedSource:        l.ResolvedSource,
+			OriginPath:            l.OriginPath,
+			Runner:                l.Runner,
+			Model:                 l.Model,
+			SandboxMode:           l.SandboxMode,
+			AxisFocus:             l.AxisFocus,
+			CompatibilityWarnings: warns,
+		})
+	}
+	return protocol.LensListEnvelope{
+		SchemaVersion: protocol.SchemaVersion,
+		Lenses:        items,
+	}
+}
+
+// ShouldActivate reports whether lens should run for the given changed file paths.
+func ShouldActivate(lens *ResolvedLens, changedFiles []string) bool {
+	if lens == nil || !lens.Enabled {
+		return false
+	}
+	if lens.Always || len(lens.Paths) == 0 {
+		return true
+	}
+	for _, file := range changedFiles {
+		for _, pattern := range lens.Paths {
+			matched, err := pathglob.Match(pattern, file)
+			if err == nil && matched {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func discoverRepoLensFiles(repoRoot string) (map[string]string, error) {
+	result := make(map[string]string)
+	if repoRoot == "" {
+		return result, nil
+	}
+
+	dir := filepath.Clean(filepath.Join(repoRoot, reviewLensesSubdir))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return result, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", dir, err)
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".md")
+		if id == "" {
+			continue
+		}
+		result[id] = filepath.Join(dir, entry.Name())
+	}
+	return result, nil
+}
+
+func orderedLensIDs(cfgLenses map[string]config.LensConfig, repoFiles map[string]string) []string {
+	seen := make(map[string]bool, len(cfgLenses)+len(repoFiles))
+	ids := make([]string, 0, len(cfgLenses)+len(repoFiles))
+
+	for _, id := range canonicalLensOrder {
+		_, inCfg := cfgLenses[id]
+		_, inRepo := repoFiles[id]
+		if inCfg || inRepo {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+
+	var extras []string
+	for id := range cfgLenses {
+		if !seen[id] {
+			seen[id] = true
+			extras = append(extras, id)
+		}
+	}
+	for id := range repoFiles {
+		if !seen[id] {
+			seen[id] = true
+			extras = append(extras, id)
+		}
+	}
+	sort.Strings(extras)
+	return append(ids, extras...)
+}
+
+func resolveOne(id, repoRoot, homeDir string, lensCfg *config.LensConfig, repoFile string) (ResolvedLens, error) {
+	item := newBaseResolvedLens(id, lensCfg)
+
+	if len(lensCfg.Command) > 0 {
+		item.ResolvedSource = protocol.LensResolvedNativeCmd
+		item.Command = slices.Clone(lensCfg.Command)
+		item.OriginPath = strings.Join(lensCfg.Command, " ")
+		return item, nil
+	}
+
+	source := lensCfg.Source
+	if source == "" {
+		source = protocol.LensSourceAuto
+	}
+	if !source.Valid() {
+		return ResolvedLens{}, fmt.Errorf("lens %q: invalid source %q (expected auto, external, or vendored)", id, source)
+	}
+
+	skillName := lensCfg.Skill
+	if skillName == "" {
+		skillName = defaultSkillNames[id]
+	}
+
+	if source == protocol.LensSourceVendored {
+		return resolveVendored(&item)
+	}
+
+	// Tier 1: repo-local .review/lenses/<id>.md
+	if repoFile != "" {
+		return resolveRepoMarkdown(&item, repoFile, repoRoot, homeDir, source)
+	}
+
+	// Tier 1b: repo-local .agents/skills/<skill>/SKILL.md
+	if skillName != "" && repoRoot != "" {
+		if found, ok, err := trySkillDir(&item, filepath.Join(repoRoot, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedRepo); err != nil {
+			return ResolvedLens{}, err
+		} else if ok {
+			return found, nil
+		}
+	}
+
+	// Tier 2: user-global ~/.agents/skills/<skill>/SKILL.md
+	if skillName != "" && homeDir != "" {
+		if found, ok, err := trySkillDir(&item, filepath.Join(homeDir, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedExternal); err != nil {
+			return ResolvedLens{}, err
+		} else if ok {
+			return found, nil
+		}
+	}
+
+	if source == protocol.LensSourceExternal {
+		return ResolvedLens{}, missingExternalError(id, skillName)
+	}
+
+	// Tier 3: built-in vendored baseline (auto mode only)
+	if HasVendored(id) {
+		return resolveVendored(&item)
+	}
+
+	return ResolvedLens{}, fmt.Errorf("lens %q: no repo, external skill (%q), or vendored baseline found", id, skillName)
+}
+
+func newBaseResolvedLens(id string, lensCfg *config.LensConfig) ResolvedLens {
+	sandbox := lensCfg.SandboxMode
+	if sandbox == "" {
+		sandbox = protocol.SandboxRepoReadOnly
+	}
+	paths := make([]string, 0)
+	if len(lensCfg.Paths) > 0 {
+		paths = slices.Clone(lensCfg.Paths)
+	}
+	return ResolvedLens{
+		ID:                    id,
+		Enabled:               lensCfg.Enabled,
+		Always:                lensCfg.Always,
+		Paths:                 paths,
+		Runner:                lensCfg.Runner,
+		Model:                 lensCfg.Model,
+		SandboxMode:           sandbox,
+		AxisFocus:             lensCfg.AxisFocus,
+		CompatibilityWarnings: make([]protocol.CompatibilityWarning, 0),
+	}
+}
+
+func resolveVendored(item *ResolvedLens) (ResolvedLens, error) {
+	content, ok := VendoredSkillContent(item.ID)
+	if !ok {
+		return ResolvedLens{}, fmt.Errorf("lens %q: no built-in vendored baseline available", item.ID)
+	}
+	res := *item
+	res.ResolvedSource = protocol.LensResolvedVendored
+	res.OriginPath = "vendored://" + item.ID
+	res.VendoredSubdir = vendoredRootDir + "/" + item.ID
+	res.SkillContent = content
+	res.CompatibilityWarnings = CheckCompatibility(content)
+	return res, nil
+}
+
+func resolveRepoMarkdown(item *ResolvedLens, repoFile, repoRoot, homeDir string, source protocol.LensSourceConfig) (ResolvedLens, error) {
+	cleanPath := filepath.Clean(repoFile)
+	data, err := os.ReadFile(cleanPath)
+	if err != nil {
+		return ResolvedLens{}, fmt.Errorf("lens %q: read %s: %w", item.ID, cleanPath, err)
+	}
+
+	fm, body, err := parseFrontmatter(string(data))
+	if err != nil {
+		return ResolvedLens{}, fmt.Errorf("lens %q: %w", item.ID, err)
+	}
+
+	applyFrontmatter(item, &fm)
+	item.ResolvedSource = protocol.LensResolvedRepo
+	item.OriginPath = cleanPath
+	item.ExternalDir = filepath.Dir(cleanPath)
+
+	if fm.Skill != "" {
+		if attached, ok, err := tryAttachExternalSkill(item, repoRoot, homeDir, fm.Skill); err != nil {
+			return ResolvedLens{}, err
+		} else if ok {
+			return attached, nil
+		}
+		if source == protocol.LensSourceExternal {
+			return ResolvedLens{}, missingExternalError(item.ID, fm.Skill)
+		}
+	}
+
+	item.SkillContent = body
+	item.CompatibilityWarnings = CheckCompatibility(body)
+	return *item, nil
+}
+
+func applyFrontmatter(item *ResolvedLens, fm *Frontmatter) {
+	if fm.Enabled != nil {
+		item.Enabled = *fm.Enabled
+	}
+	if fm.Always != nil {
+		item.Always = *fm.Always
+	} else if fm.Paths != nil {
+		item.Always = len(fm.Paths) == 0
+	}
+	if fm.Paths != nil {
+		item.Paths = slices.Clone(fm.Paths)
+	}
+	if fm.AxisFocus != "" {
+		item.AxisFocus = fm.AxisFocus
+	}
+	if fm.SandboxMode != "" {
+		item.SandboxMode = fm.SandboxMode
+	}
+	if fm.Runner != "" {
+		item.Runner = fm.Runner
+	}
+	if fm.Model != "" {
+		item.Model = fm.Model
+	}
+}
+
+func tryAttachExternalSkill(item *ResolvedLens, repoRoot, homeDir, skillName string) (ResolvedLens, bool, error) {
+	if repoRoot != "" {
+		if found, ok, err := trySkillDir(item, filepath.Join(repoRoot, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedRepo); err != nil {
+			return ResolvedLens{}, false, err
+		} else if ok {
+			return found, true, nil
+		}
+	}
+	if homeDir != "" {
+		if found, ok, err := trySkillDir(item, filepath.Join(homeDir, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedRepo); err != nil {
+			return ResolvedLens{}, false, err
+		} else if ok {
+			return found, true, nil
+		}
+	}
+	return ResolvedLens{}, false, nil
+}
+
+func trySkillDir(item *ResolvedLens, skillDir, skillName string, resolvedSource protocol.LensResolvedSource) (ResolvedLens, bool, error) {
+	cleanDir := filepath.Clean(skillDir)
+	skillPath := filepath.Join(cleanDir, skillFileName)
+	data, err := os.ReadFile(skillPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ResolvedLens{}, false, nil
+		}
+		return ResolvedLens{}, false, fmt.Errorf("lens %q: read %s: %w", item.ID, skillPath, err)
+	}
+
+	content := string(data)
+	res := *item
+	res.ResolvedSource = resolvedSource
+	res.OriginPath = skillPath
+	res.ExternalDir = cleanDir
+	res.CompanionDirs = detectCompanionDirs(cleanDir, skillName)
+	res.SkillContent = content
+	res.CompatibilityWarnings = CheckCompatibility(content)
+	return res, true, nil
+}
+
+func detectCompanionDirs(skillDir, skillName string) []string {
+	companions := companionSkillMap[skillName]
+	if len(companions) == 0 {
+		return nil
+	}
+
+	parent := filepath.Dir(skillDir)
+	var found []string
+	for _, comp := range companions {
+		candidate := filepath.Join(parent, comp)
+		info, err := os.Stat(candidate)
+		if err == nil && info.IsDir() {
+			found = append(found, candidate)
+		}
+	}
+	return found
+}
+
+func missingExternalError(id, skillName string) error {
+	if skillName != "" {
+		return fmt.Errorf("lens %q requires external skill %q, but it was not found in .review/lenses/%s.md, .agents/skills/%s/SKILL.md, or ~/.agents/skills/%s/SKILL.md (install via npx skills add or set source: vendored in .review/config.yaml)",
+			id, skillName, id, skillName, skillName)
+	}
+	return fmt.Errorf("lens %q requires source: external, but .review/lenses/%s.md was not found (set source: vendored in .review/config.yaml or create the external lens file)", id, id)
+}
