@@ -273,8 +273,8 @@ func validateSessionConfig(s *config.SessionConfig) []string {
 
 func validateLensConfig(id string, l *config.LensConfig) []string {
 	var errs []string
-	if !l.Source.Valid() {
-		errs = append(errs, fmt.Sprintf("lenses.%s.source invalid: %q", id, l.Source))
+	if len(l.Command) > 0 && strings.TrimSpace(l.Command[0]) == "" {
+		errs = append(errs, fmt.Sprintf("lenses.%s.command[0] must not be empty", id))
 	}
 	if !l.SandboxMode.Valid() {
 		errs = append(errs, fmt.Sprintf("lenses.%s.sandbox_mode invalid: %q", id, l.SandboxMode))
@@ -490,7 +490,7 @@ func checkLenses(report *Report, cfg *config.Config, opts *Options) {
 			"lenses_resolve",
 			StatusError,
 			sanitizeDetail(err.Error()),
-			"check external skill paths or set \"source: vendored\" in <CR_HOME>/config.yaml",
+			"check configured \"skill:\" / \"command:\" paths in <CR_HOME>/config.yaml or remove \"skill:\" to use the built-in vendored baseline",
 		)
 		return
 	}
@@ -509,7 +509,7 @@ func checkLenses(report *Report, cfg *config.Config, opts *Options) {
 				"lens:"+l.ID+":"+w.Code,
 				StatusWarn,
 				sanitizeDetail(w.Message),
-				"set \"source: vendored\" in <CR_HOME>/config.yaml to lock back to the built-in shell-stripped baseline",
+				"runtime <cr_execution_override> mitigates this; remove \"skill:\" in <CR_HOME>/config.yaml (or <CR_HOME>/lenses/<id>.md) to use the built-in vendored baseline",
 			)
 		}
 	}

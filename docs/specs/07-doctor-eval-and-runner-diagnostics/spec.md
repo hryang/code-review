@@ -58,7 +58,7 @@ Phase 1 完成并经过本机端到端实机冒烟验证后，在研发、排查
   - 统一经由净化函数压缩换行与空白并截断至 `<= 512` 字节，拼入 `ErrNonZeroExit` 错误链，确保不含大段 Diff 或敏感 Prompt 回显。
 
 - **`<cr_execution_override>` 封底约束**：
-  - 在 `internal/reviewer/context.go` 的 `BuildLensPrompt` 末尾（`</cr_lens_instructions>` 之后）追加简短固定封底块 `<cr_execution_override>`，显式禁止调用 `ask_question` / `AskUserQuestion`、禁止调用 `invoke_subagent` / `define_subagent` / `run_workflow`、禁止修改被审仓库文件，并重申当前为只读单进程无头审查。
+  - 在 `internal/reviewer/context.go` 的 `BuildLensPrompt` 末尾（`</cr_lens_instructions>` 之后）追加简短固定封底块 `<cr_execution_override>`，显式禁止调用 `ask_question` / `AskUserQuestion`、禁止调用 `invoke_subagent` / `define_subagent` / `run_workflow`、禁止修改被审仓库文件，并重申当前为只读单进程无头审查；当自定义 `command` 与 `skill` 组合时在 `<cr_context>` 附带 `skill_dir` 与 `companion_dirs`。
 
 ## Testing Decisions
 

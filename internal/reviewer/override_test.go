@@ -70,4 +70,26 @@ func TestBuildLensPromptExecutionOverride(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("emits skill_dir and companion_dirs for custom command plus skill", func(t *testing.T) {
+		prompt := BuildLensPrompt(&LensPromptInput{
+			Lens: &lens.ResolvedLens{
+				ID:            "custom_combo",
+				Command:       []string{"custom-cli", "-p"},
+				ExternalDir:   "/tmp/skills/review",
+				CompanionDirs: []string{"/tmp/skills/companion"},
+				SkillContent:  "# Custom Skill\nInspect carefully.",
+			},
+		})
+
+		if !strings.Contains(prompt, "skill_dir: /tmp/skills/review") {
+			t.Errorf("expected skill_dir in prompt:\n%s", prompt)
+		}
+		if !strings.Contains(prompt, "companion_dirs: /tmp/skills/companion") {
+			t.Errorf("expected companion_dirs in prompt:\n%s", prompt)
+		}
+		if !strings.Contains(prompt, "<cr_lens_instructions>") || !strings.Contains(prompt, "<cr_execution_override>") {
+			t.Errorf("expected both lens instructions and execution override:\n%s", prompt)
+		}
+	})
 }

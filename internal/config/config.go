@@ -96,19 +96,18 @@ type LeadReviewerConfig struct {
 	Timeout Duration `yaml:"timeout"`
 }
 
-// LensConfig configures a single Review Lens or native review command.
+// LensConfig configures a single Review Lens or custom command executor.
 type LensConfig struct {
-	Enabled     bool                      `yaml:"enabled"`
-	Always      bool                      `yaml:"always"`
-	Paths       []string                  `yaml:"paths"`
-	Source      protocol.LensSourceConfig `yaml:"source"`
-	Skill       string                    `yaml:"skill"`
-	AxisFocus   string                    `yaml:"axis_focus"`
-	SandboxMode protocol.SandboxMode      `yaml:"sandbox_mode"`
-	Runner      string                    `yaml:"runner"`
-	Model       string                    `json:"model"        yaml:"model"`
-	Timeout     Duration                  `yaml:"timeout"`
-	Command     []string                  `yaml:"command"`
+	Enabled     bool                 `yaml:"enabled"`
+	Always      bool                 `yaml:"always"`
+	Paths       []string             `yaml:"paths"`
+	Skill       string               `yaml:"skill"`
+	AxisFocus   string               `yaml:"axis_focus"`
+	SandboxMode protocol.SandboxMode `yaml:"sandbox_mode"`
+	Runner      string               `yaml:"runner"`
+	Model       string               `json:"model"        yaml:"model"`
+	Timeout     Duration             `yaml:"timeout"`
+	Command     []string             `yaml:"command"`
 }
 
 // VerificationConfig configures optional test command overrides for verification.
@@ -150,17 +149,16 @@ type leadReviewerConfigPatch struct {
 }
 
 type lensConfigPatch struct {
-	Enabled     *bool                      `yaml:"enabled"`
-	Always      *bool                      `yaml:"always"`
-	Paths       *[]string                  `yaml:"paths"`
-	Source      *protocol.LensSourceConfig `yaml:"source"`
-	Skill       *string                    `yaml:"skill"`
-	AxisFocus   *string                    `yaml:"axis_focus"`
-	SandboxMode *protocol.SandboxMode      `yaml:"sandbox_mode"`
-	Runner      *string                    `yaml:"runner"`
-	Model       *string                    `yaml:"model"`
-	Timeout     *Duration                  `yaml:"timeout"`
-	Command     *[]string                  `yaml:"command"`
+	Enabled     *bool                 `yaml:"enabled"`
+	Always      *bool                 `yaml:"always"`
+	Paths       *[]string             `yaml:"paths"`
+	Skill       *string               `yaml:"skill"`
+	AxisFocus   *string               `yaml:"axis_focus"`
+	SandboxMode *protocol.SandboxMode `yaml:"sandbox_mode"`
+	Runner      *string               `yaml:"runner"`
+	Model       *string               `yaml:"model"`
+	Timeout     *Duration             `yaml:"timeout"`
+	Command     *[]string             `yaml:"command"`
 }
 
 type verificationConfigPatch struct {
@@ -196,8 +194,6 @@ func Default() Config {
 			"spec": {
 				Enabled:     true,
 				Always:      true,
-				Source:      protocol.LensSourceAuto,
-				Skill:       "code-review",
 				AxisFocus:   "spec",
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
@@ -206,8 +202,6 @@ func Default() Config {
 			"standards": {
 				Enabled:     true,
 				Always:      true,
-				Source:      protocol.LensSourceAuto,
-				Skill:       "code-review",
 				AxisFocus:   "standards",
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
@@ -216,7 +210,6 @@ func Default() Config {
 			"correctness": {
 				Enabled:     true,
 				Always:      true,
-				Source:      protocol.LensSourceAuto,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
 				Timeout:     Duration(DefaultLensTimeout),
@@ -224,7 +217,6 @@ func Default() Config {
 			"simplification": {
 				Enabled:     true,
 				Always:      true,
-				Source:      protocol.LensSourceAuto,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
 				Timeout:     Duration(DefaultLensTimeout),
@@ -232,7 +224,6 @@ func Default() Config {
 			"verification": {
 				Enabled:     true,
 				Always:      true,
-				Source:      protocol.LensSourceAuto,
 				SandboxMode: protocol.SandboxEphemeralWorktreeExec,
 				Runner:      DefaultRunner,
 				Timeout:     Duration(DefaultLensTimeout),
@@ -248,7 +239,6 @@ func Default() Config {
 					"package.json",
 					"Cargo.toml",
 				},
-				Source:      protocol.LensSourceAuto,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
 				Timeout:     Duration(DefaultLensTimeout),
@@ -388,7 +378,6 @@ func mergeLenses(dst map[string]LensConfig, src map[string]*lensConfigPatch) {
 			base = LensConfig{
 				Enabled:     true,
 				Always:      patch.Paths == nil || len(*patch.Paths) == 0,
-				Source:      protocol.LensSourceAuto,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Timeout:     Duration(DefaultLensTimeout),
 			}
@@ -407,9 +396,6 @@ func applyLensPatch(dst *LensConfig, src *lensConfigPatch) {
 	}
 	if src.Paths != nil {
 		dst.Paths = append([]string{}, (*src.Paths)...)
-	}
-	if src.Source != nil {
-		dst.Source = *src.Source
 	}
 	if src.Skill != nil {
 		dst.Skill = *src.Skill

@@ -378,6 +378,22 @@ func TestRunConfigAndPrecedentsAndStateChecks(t *testing.T) {
 			t.Fatalf("write skill: %v", err)
 		}
 
+		// Default config uses vendored baseline -> 0 compatibility warnings despite external skill on disk.
+		defaultReport := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+		})
+		if defaultReport.Summary.Errors != 0 || defaultReport.Summary.Warnings != 0 {
+			t.Fatalf("expected 0 errors and 0 warnings with default vendored lenses, got %+v checks=%+v", defaultReport.Summary, defaultReport.Checks)
+		}
+
+		// Explicitly opting into skill: review emits compatibility warning.
+		fx.WriteConfig("lenses:\n  correctness:\n    skill: review\n")
 		report := Run(t.Context(), &Options{
 			RepoRoot: fx.RepoDir,
 			HomeDir:  fx.HomeDir,

@@ -201,28 +201,6 @@ func (h EnforcementHint) Valid() bool {
 	}
 }
 
-// LensSourceConfig configures how a Review Lens asset is resolved.
-type LensSourceConfig string
-
-const (
-	// LensSourceAuto resolves repo > external > vendored.
-	LensSourceAuto LensSourceConfig = "auto"
-	// LensSourceExternal requires an external skill asset and errors when absent.
-	LensSourceExternal LensSourceConfig = "external"
-	// LensSourceVendored locks resolution to the built-in vendored baseline.
-	LensSourceVendored LensSourceConfig = "vendored"
-)
-
-// Valid reports whether c is a recognized LensSourceConfig.
-func (c LensSourceConfig) Valid() bool {
-	switch c {
-	case LensSourceAuto, LensSourceExternal, LensSourceVendored:
-		return true
-	default:
-		return false
-	}
-}
-
 // LensResolvedSource identifies the effective origin from which a Review Lens loaded.
 type LensResolvedSource string
 

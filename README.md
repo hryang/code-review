@@ -140,12 +140,13 @@ lead_reviewer:
 lenses:
   spec:
     enabled: true
-    source: auto          # auto | external | vendored
-    skill: code-review
     axis_focus: spec
     sandbox_mode: repo-read-only
     runner: agy
     timeout: 90s
+    # Optional: opt in to an external skill or custom command (orthogonal)
+    # skill: code-review
+    # command: ["custom-cli", "-p"]
   security:
     enabled: true
     always: false

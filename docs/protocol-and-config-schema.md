@@ -15,7 +15,7 @@
 | `0` | `APPROVED` | 会话通过（0 条未关闭 `blocking` **Finding**），或 `cr start` 检出空 Diff 短路返回，或只读/管理命令（`status` / `guide` / `lens list` / `stats` / `doctor` 无 error / `eval` 达标 / `learn` / `skill` / `upgrade` / `version`）成功完成 |
 | `10` | `CHANGES_REQUESTED` | 会话处于 `ACTIVE`，仍有 `open` 或 `partial` 状态的 `blocking` **Finding**（**Author Agent** 应修改验证或提交 **Rebuttal** 后继续调用 `cr reply`）；或 `cr eval` 黄金评测红线门禁未达标（`passed: false`） |
 | `20` | `ESCALATED` | 触发 **Escalation**；**Author Agent** 必须立即停止自动循环，交由人类运行 `cr resolve` |
-| `1` | `RUNTIME_ERROR` | 参数/载荷校验失败、并发文件锁冲突、显式 `source: external` 透镜缺失、所有激活 **Review Lens** 均失败或 **Lead Reviewer** Schema 重试后仍失败 |
+| `1` | `RUNTIME_ERROR` | 参数/载荷校验失败、并发文件锁冲突、显式配置的 `skill` 路径/名称缺失、所有激活 **Review Lens** 均失败或 **Lead Reviewer** Schema 重试后仍失败 |
 
 ### 核心枚举字典
 
@@ -27,7 +27,6 @@
 | `cr reply` `action` | `"fix"` \| `"rebut"` \| `"escalate"` |
 | `cr resolve` `action` | `"uphold"` \| `"overrule"` \| `"exempt"` |
 | `Precedent.kind` | `"rule"` \| `"exemption"` |
-| 透镜 `source` 配置 | `"auto"` \| `"external"` \| `"vendored"` |
 | 透镜 `resolved_source` | `"repo"` \| `"external"` \| `"vendored"` \| `"native_cmd"` |
 | `sandbox_mode` | `"repo-read-only"` \| `"ephemeral-worktree-exec"` |
 
@@ -73,13 +72,15 @@ lead_reviewer:
 lenses:
   spec:
     enabled: true
-    source: auto                      # auto | external | vendored
-    skill: code-review                # 1:1 映射外部 ~/.agents/skills/<name>
     axis_focus: spec                  # spec | standards（多子轴 Skill 专用）
     sandbox_mode: repo-read-only
     runner: agy
     model: ""
     timeout: 90s
+    # 默认使用内置静态去壳 vendored 基线（若存在 ~/.cr/lenses/<id>.md 则优先加载）。
+    # skill 与 command 两个维度完全正交，可独立或组合配置：
+    # skill: code-review              # 显式挂载外部 Skill 名称（.agents/skills/<name>）或直接文件路径
+    # command: ["custom-cli", "-p"]   # 自定义执行器进程（不配 skill 时为独立原生审查命令，配 skill 时经 stdin 传 <cr_lens_instructions>）
   security:
     enabled: true
     always: false                     # false 时仅在命中 paths 敏感 Glob 时激活
@@ -89,7 +90,7 @@ lenses:
     enabled: true
     sandbox_mode: ephemeral-worktree-exec
     timeout: 90s
-  native_codex:                       # 示例：挂载原生只读评审子命令
+  native_codex:                       # 示例：挂载原生只读评审子命令（command 单独使用）
     enabled: false
     command: ["codex", "review"]
 verification:

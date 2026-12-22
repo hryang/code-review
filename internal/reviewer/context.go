@@ -338,6 +338,12 @@ func BuildLensPrompt(in *LensPromptInput) string {
 	if in.Lens.AxisFocus != "" {
 		_, _ = fmt.Fprintf(&b, "axis_focus: %s\n", in.Lens.AxisFocus)
 	}
+	if len(in.Lens.Command) > 0 && in.Lens.ExternalDir != "" {
+		_, _ = fmt.Fprintf(&b, "skill_dir: %s\n", in.Lens.ExternalDir)
+		if len(in.Lens.CompanionDirs) > 0 {
+			_, _ = fmt.Fprintf(&b, "companion_dirs: %s\n", strings.Join(in.Lens.CompanionDirs, ", "))
+		}
+	}
 
 	b.WriteString("\n[NON-INTERACTIVE HEADLESS CONSTRAINTS]\n")
 	b.WriteString("- Automated headless review: do NOT ask the user questions or wait for confirmation.\n")

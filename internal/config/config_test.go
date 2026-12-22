@@ -45,9 +45,18 @@ func TestDefaultConfig(t *testing.T) {
 		t.Fatalf("got %d default lenses, want %d", len(cfg.Lenses), len(wantLenses))
 	}
 	for _, id := range wantLenses {
-		if _, ok := cfg.Lenses[id]; !ok {
+		l, ok := cfg.Lenses[id]
+		if !ok {
 			t.Errorf("missing default lens %q", id)
+			continue
 		}
+		if l.Skill != "" {
+			t.Errorf("default lens %q Skill = %q, want empty (vendored default)", id, l.Skill)
+		}
+	}
+	if cfg.Lenses["spec"].AxisFocus != "spec" || cfg.Lenses["standards"].AxisFocus != "standards" {
+		t.Errorf("expected spec/standards axis_focus preserved, got spec=%q standards=%q",
+			cfg.Lenses["spec"].AxisFocus, cfg.Lenses["standards"].AxisFocus)
 	}
 	if cfg.Lenses["security"].Always {
 		t.Errorf("security lens should default to always=false")
@@ -73,7 +82,6 @@ lead_reviewer:
   timeout: 3m
 lenses:
   spec:
-    source: vendored
     timeout: 60s
 telemetry:
   enabled: false
@@ -140,7 +148,7 @@ verification:
 		t.Errorf("default RebuttalRejectLimit lost: %d", cfg.Session.RebuttalRejectLimit)
 	}
 	spec := cfg.Lenses["spec"]
-	if spec.Enabled || spec.Skill != "code-review" || spec.AxisFocus != "spec" {
+	if spec.Enabled || spec.Skill != "" || spec.AxisFocus != "spec" {
 		t.Errorf("spec partial merge mismatch: %+v", spec)
 	}
 	native := cfg.Lenses["native_codex"]

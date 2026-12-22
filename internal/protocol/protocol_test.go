@@ -103,11 +103,6 @@ func TestEnumValidation(t *testing.T) {
 	if WarningUnpromotedPrecedents != "unpromoted_precedents" {
 		t.Errorf("WarningUnpromotedPrecedents = %q", WarningUnpromotedPrecedents)
 	}
-	for _, c := range []LensSourceConfig{LensSourceAuto, LensSourceExternal, LensSourceVendored} {
-		if !c.Valid() {
-			t.Errorf("LensSourceConfig %q invalid", c)
-		}
-	}
 	for _, s := range []LensResolvedSource{LensResolvedRepo, LensResolvedExternal, LensResolvedVendored, LensResolvedNativeCmd} {
 		if !s.Valid() {
 			t.Errorf("LensResolvedSource %q invalid", s)

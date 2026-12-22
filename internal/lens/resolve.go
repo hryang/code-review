@@ -28,15 +28,6 @@ var canonicalLensOrder = []string{
 	"security",
 }
 
-var defaultSkillNames = map[string]string{
-	"spec":           "code-review",
-	"standards":      "code-review",
-	"correctness":    "review",
-	"simplification": "ponytail-review",
-	"verification":   "interrogate",
-	"security":       "security-review",
-}
-
 var companionSkillMap = map[string][]string{
 	"ponytail-review": {"ponytail"},
 	"interrogate":     {"principle-prove-it-works"},
@@ -64,7 +55,8 @@ type ResolvedLens struct {
 }
 
 // ResolveAll resolves all configured Review Lenses and custom <CR_HOME>/lenses/*.md
-// definitions using zero-network three-tier resolution (global/repo > external > vendored).
+// definitions using zero-network resolution: built-in vendored baseline by default
+// (unless <CR_HOME>/lenses/<id>.md exists), with orthogonal skill and command overrides.
 func ResolveAll(repoRoot, homeDir, crHome string, cfg *config.Config) ([]ResolvedLens, error) {
 	if cfg == nil {
 		return nil, errors.New("config must not be nil")
@@ -84,7 +76,6 @@ func ResolveAll(repoRoot, homeDir, crHome string, cfg *config.Config) ([]Resolve
 			lensCfg = config.LensConfig{
 				Enabled:     true,
 				Always:      true,
-				Source:      protocol.LensSourceAuto,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      config.DefaultRunner,
 			}
@@ -217,64 +208,42 @@ func orderedLensIDs(cfgLenses map[string]config.LensConfig, repoFiles map[string
 
 func resolveOne(id, repoRoot, homeDir string, lensCfg *config.LensConfig, globalFile string) (ResolvedLens, error) {
 	item := newBaseResolvedLens(id, lensCfg)
+	skillSpec := strings.TrimSpace(lensCfg.Skill)
+	hasCmd := len(lensCfg.Command) > 0
 
-	if len(lensCfg.Command) > 0 {
+	switch {
+	// Quadrant 1: standalone native command (no skill).
+	case hasCmd && skillSpec == "":
 		item.ResolvedSource = protocol.LensResolvedNativeCmd
 		item.Command = slices.Clone(lensCfg.Command)
 		item.OriginPath = strings.Join(lensCfg.Command, " ")
 		return item, nil
-	}
 
-	source := lensCfg.Source
-	if source == "" {
-		source = protocol.LensSourceAuto
-	}
-	if !source.Valid() {
-		return ResolvedLens{}, fmt.Errorf("lens %q: invalid source %q (expected auto, external, or vendored)", id, source)
-	}
-
-	skillName := lensCfg.Skill
-	if skillName == "" {
-		skillName = defaultSkillNames[id]
-	}
-
-	if source == protocol.LensSourceVendored {
-		return resolveVendored(&item)
-	}
-
-	// Tier 1: user-global <CR_HOME>/lenses/<id>.md
-	if globalFile != "" {
-		return resolveGlobalMarkdown(&item, globalFile, repoRoot, homeDir, source)
-	}
-
-	// Tier 1b: repo-local .agents/skills/<skill>/SKILL.md
-	if skillName != "" && repoRoot != "" {
-		if found, ok, err := trySkillDir(&item, filepath.Join(repoRoot, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedRepo); err != nil {
+	// Quadrant 2: custom command executing an explicit external skill.
+	case hasCmd && skillSpec != "":
+		ext, err := resolveExternalSkill(&item, repoRoot, homeDir, skillSpec)
+		if err != nil {
 			return ResolvedLens{}, err
-		} else if ok {
-			return found, nil
 		}
-	}
+		ext.ResolvedSource = protocol.LensResolvedNativeCmd
+		ext.Command = slices.Clone(lensCfg.Command)
+		ext.OriginPath = fmt.Sprintf("%s (skill=%s)", strings.Join(lensCfg.Command, " "), ext.OriginPath)
+		return ext, nil
 
-	// Tier 2: user-global ~/.agents/skills/<skill>/SKILL.md
-	if skillName != "" && homeDir != "" {
-		if found, ok, err := trySkillDir(&item, filepath.Join(homeDir, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedExternal); err != nil {
-			return ResolvedLens{}, err
-		} else if ok {
-			return found, nil
+	// Quadrant 3: built-in runner executing an explicit external skill.
+	case skillSpec != "":
+		return resolveExternalSkill(&item, repoRoot, homeDir, skillSpec)
+
+	// Quadrant 4: default (cr-specific <CR_HOME>/lenses/<id>.md, else built-in vendored baseline).
+	default:
+		if globalFile != "" {
+			return resolveGlobalMarkdown(&item, globalFile, repoRoot, homeDir)
 		}
+		if HasVendored(id) {
+			return resolveVendored(&item)
+		}
+		return ResolvedLens{}, fmt.Errorf("lens %q has no built-in vendored baseline; configure \"skill:\" or \"command:\" in config.yaml, or create <CR_HOME>/lenses/%s.md", id, id)
 	}
-
-	if source == protocol.LensSourceExternal {
-		return ResolvedLens{}, missingExternalError(id, skillName)
-	}
-
-	// Tier 3: built-in vendored baseline (auto mode only)
-	if HasVendored(id) {
-		return resolveVendored(&item)
-	}
-
-	return ResolvedLens{}, fmt.Errorf("lens %q: no repo, external skill (%q), or vendored baseline found", id, skillName)
 }
 
 func newBaseResolvedLens(id string, lensCfg *config.LensConfig) ResolvedLens {
@@ -313,7 +282,7 @@ func resolveVendored(item *ResolvedLens) (ResolvedLens, error) {
 	return res, nil
 }
 
-func resolveGlobalMarkdown(item *ResolvedLens, globalFile, repoRoot, homeDir string, source protocol.LensSourceConfig) (ResolvedLens, error) {
+func resolveGlobalMarkdown(item *ResolvedLens, globalFile, repoRoot, homeDir string) (ResolvedLens, error) {
 	cleanPath := filepath.Clean(globalFile)
 	data, err := os.ReadFile(cleanPath)
 	if err != nil {
@@ -330,15 +299,8 @@ func resolveGlobalMarkdown(item *ResolvedLens, globalFile, repoRoot, homeDir str
 	item.OriginPath = cleanPath
 	item.ExternalDir = filepath.Dir(cleanPath)
 
-	if fm.Skill != "" {
-		if attached, ok, err := tryAttachExternalSkill(item, repoRoot, homeDir, fm.Skill); err != nil {
-			return ResolvedLens{}, err
-		} else if ok {
-			return attached, nil
-		}
-		if source == protocol.LensSourceExternal {
-			return ResolvedLens{}, missingExternalError(item.ID, fm.Skill)
-		}
+	if strings.TrimSpace(fm.Skill) != "" {
+		return resolveExternalSkill(item, repoRoot, homeDir, strings.TrimSpace(fm.Skill))
 	}
 
 	item.SkillContent = body
@@ -372,22 +334,71 @@ func applyFrontmatter(item *ResolvedLens, fm *Frontmatter) {
 	}
 }
 
-func tryAttachExternalSkill(item *ResolvedLens, repoRoot, homeDir, skillName string) (ResolvedLens, bool, error) {
+func resolveExternalSkill(item *ResolvedLens, repoRoot, homeDir, skillSpec string) (ResolvedLens, error) {
+	if isSkillPathSpec(skillSpec) {
+		return resolveExternalSkillPath(item, repoRoot, skillSpec)
+	}
 	if repoRoot != "" {
-		if found, ok, err := trySkillDir(item, filepath.Join(repoRoot, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedRepo); err != nil {
-			return ResolvedLens{}, false, err
+		if found, ok, err := trySkillDir(item, filepath.Join(repoRoot, agentsSkillsSubdir, skillSpec), skillSpec, protocol.LensResolvedRepo); err != nil {
+			return ResolvedLens{}, err
 		} else if ok {
-			return found, true, nil
+			return found, nil
 		}
 	}
 	if homeDir != "" {
-		if found, ok, err := trySkillDir(item, filepath.Join(homeDir, agentsSkillsSubdir, skillName), skillName, protocol.LensResolvedExternal); err != nil {
-			return ResolvedLens{}, false, err
+		if found, ok, err := trySkillDir(item, filepath.Join(homeDir, agentsSkillsSubdir, skillSpec), skillSpec, protocol.LensResolvedExternal); err != nil {
+			return ResolvedLens{}, err
 		} else if ok {
-			return found, true, nil
+			return found, nil
 		}
 	}
-	return ResolvedLens{}, false, nil
+	return ResolvedLens{}, missingExternalSkillError(item.ID, skillSpec)
+}
+
+func isSkillPathSpec(spec string) bool {
+	return strings.ContainsAny(spec, `/\`) || strings.HasSuffix(strings.ToLower(spec), ".md")
+}
+
+func resolveExternalSkillPath(item *ResolvedLens, repoRoot, skillSpec string) (ResolvedLens, error) {
+	target := filepath.Clean(skillSpec)
+	if !filepath.IsAbs(target) && repoRoot != "" {
+		target = filepath.Join(repoRoot, target)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return ResolvedLens{}, fmt.Errorf("lens %q: configured skill path %q not found: %w (remove \"skill:\" from config.yaml to use the built-in vendored baseline)", item.ID, skillSpec, err)
+	}
+	skillPath := target
+	externalDir := filepath.Dir(target)
+	if info.IsDir() {
+		externalDir = target
+		skillPath = filepath.Join(target, skillFileName)
+	}
+	data, readErr := os.ReadFile(skillPath)
+	if readErr != nil {
+		return ResolvedLens{}, fmt.Errorf("lens %q: read configured skill %s: %w", item.ID, skillPath, readErr)
+	}
+	resolvedSource := protocol.LensResolvedExternal
+	if repoRoot != "" && isWithinDir(repoRoot, skillPath) {
+		resolvedSource = protocol.LensResolvedRepo
+	}
+	content := string(data)
+	res := *item
+	res.ResolvedSource = resolvedSource
+	res.OriginPath = skillPath
+	res.ExternalDir = externalDir
+	res.CompanionDirs = detectCompanionDirs(externalDir, filepath.Base(externalDir))
+	res.SkillContent = content
+	res.CompatibilityWarnings = CheckCompatibility(content)
+	return res, nil
+}
+
+func isWithinDir(baseDir, targetPath string) bool {
+	rel, err := filepath.Rel(filepath.Clean(baseDir), filepath.Clean(targetPath))
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func trySkillDir(item *ResolvedLens, skillDir, skillName string, resolvedSource protocol.LensResolvedSource) (ResolvedLens, bool, error) {
@@ -430,10 +441,7 @@ func detectCompanionDirs(skillDir, skillName string) []string {
 	return found
 }
 
-func missingExternalError(id, skillName string) error {
-	if skillName != "" {
-		return fmt.Errorf("lens %q requires external skill %q, but it was not found in <CR_HOME>/lenses/%s.md, .agents/skills/%s/SKILL.md, or ~/.agents/skills/%s/SKILL.md (install via npx skills add or set source: vendored in <CR_HOME>/config.yaml or via --config)",
-			id, skillName, id, skillName, skillName)
-	}
-	return fmt.Errorf("lens %q requires source: external, but <CR_HOME>/lenses/%s.md was not found (set source: vendored in <CR_HOME>/config.yaml or via --config, or create the external lens file)", id, id)
+func missingExternalSkillError(id, skillName string) error {
+	return fmt.Errorf("lens %q: configured skill %q was not found in .agents/skills/%s/SKILL.md or ~/.agents/skills/%s/SKILL.md (install via npx skills add or remove \"skill:\" from config.yaml to use the built-in vendored baseline)",
+		id, skillName, skillName, skillName)
 }

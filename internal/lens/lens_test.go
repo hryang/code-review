@@ -184,26 +184,42 @@ func TestMaterializeVendoredAssets(t *testing.T) {
 	}
 }
 
-func TestThreeTierResolutionAndCompanions(t *testing.T) {
+func TestDefaultVendoredIsolationAndOrthogonalResolution(t *testing.T) {
 	repoRoot := t.TempDir()
 	homeDir := t.TempDir()
 	crHome := t.TempDir()
 
-	// Tier 2: external skills in ~/.agents/skills/ including companion dir.
+	// Populate system ~/.agents/skills/ and repo .agents/skills/ with matching upstream names.
+	// With default config (no skill:), built-in lenses MUST stay locked to vendored with 0 warnings.
+	writeTestFile(t, filepath.Join(homeDir, ".agents", "skills", "code-review", "SKILL.md"),
+		"---\nname: code-review\n---\nAsk the user and spawn parallel sub-agents.\n")
 	writeTestFile(t, filepath.Join(homeDir, ".agents", "skills", "interrogate", "SKILL.md"),
 		"---\nname: interrogate\n---\nSpawn each adversary as a general-purpose subagent.\n")
 	writeTestFile(t, filepath.Join(homeDir, ".agents", "skills", "principle-prove-it-works", "SKILL.md"),
 		"---\nname: principle-prove-it-works\n---\nProve it.\n")
 	writeTestFile(t, filepath.Join(homeDir, ".agents", "skills", "review", "SKILL.md"),
 		"---\nname: review\n---\nRun ~/.claude/skills/gstack/bin/gstack-diff-scope and AskUserQuestion or AUTO-FIX.\n")
-
-	// Tier 1b: repo-level .agents/skills/ overrides ~/.agents/skills/.
 	writeTestFile(t, filepath.Join(repoRoot, ".agents", "skills", "ponytail-review", "SKILL.md"),
 		"---\nname: ponytail-review\n---\nProject lean review.\n")
 	writeTestFile(t, filepath.Join(repoRoot, ".agents", "skills", "ponytail", "SKILL.md"),
 		"---\nname: ponytail\n---\nCompanion ponytail.\n")
 
-	// Tier 1a: custom <CR_HOME>/lenses/*.md with frontmatter.
+	// First verify default isolation ignores ~/.agents/skills/ and repo .agents/skills/.
+	defaultCfg := config.Default()
+	defaultLenses, err := ResolveAll(repoRoot, homeDir, t.TempDir(), &defaultCfg)
+	if err != nil {
+		t.Fatalf("ResolveAll(default) error = %v", err)
+	}
+	for _, l := range defaultLenses {
+		if l.ResolvedSource != protocol.LensResolvedVendored {
+			t.Errorf("default lens %q source = %q, want vendored", l.ID, l.ResolvedSource)
+		}
+		if len(l.CompatibilityWarnings) != 0 {
+			t.Errorf("default lens %q unexpected compatibility warnings: %+v", l.ID, l.CompatibilityWarnings)
+		}
+	}
+
+	// Custom <CR_HOME>/lenses/*.md overrides default vendored when skill:/command: unset.
 	writeTestFile(t, filepath.Join(crHome, "lenses", "payments.md"), `---
 name: payments
 paths:
@@ -215,12 +231,41 @@ sandbox_mode: repo-read-only
 Verify idempotency keys on every charge mutation.
 `)
 
+	// Custom direct path skill file.
+	customSkillPath := filepath.Join(repoRoot, "custom-skills", "direct-sec.md")
+	writeTestFile(t, customSkillPath, "# Direct security skill\nCheck SSRF.\n")
+
 	cfg := config.Default()
-	// Native command lens.
+	// Quadrant 3: runner + explicit skill (home + companion, repo + companion, direct path).
+	verCfg := cfg.Lenses["verification"]
+	verCfg.Skill = "interrogate"
+	cfg.Lenses["verification"] = verCfg
+
+	corrCfg := cfg.Lenses["correctness"]
+	corrCfg.Skill = "review"
+	cfg.Lenses["correctness"] = corrCfg
+
+	simpCfg := cfg.Lenses["simplification"]
+	simpCfg.Skill = "ponytail-review"
+	cfg.Lenses["simplification"] = simpCfg
+
+	secCfg := cfg.Lenses["security"]
+	secCfg.Skill = "custom-skills/direct-sec.md"
+	cfg.Lenses["security"] = secCfg
+
+	// Quadrant 1: standalone native command (no skill).
 	cfg.Lenses["native_codex"] = config.LensConfig{
 		Enabled: true,
 		Always:  true,
 		Command: []string{"codex", "review"},
+	}
+
+	// Quadrant 2: custom command + explicit skill (orthogonal composition).
+	cfg.Lenses["custom_cmd_skill"] = config.LensConfig{
+		Enabled: true,
+		Always:  true,
+		Command: []string{"custom-cli", "-p"},
+		Skill:   "review",
 	}
 
 	lenses, err := ResolveAll(repoRoot, homeDir, crHome, &cfg)
@@ -229,15 +274,21 @@ Verify idempotency keys on every charge mutation.
 	}
 	byID := indexByID(lenses)
 
-	// spec & standards fall back to vendored.
+	// spec & standards stay vendored.
 	if got := byID["spec"].ResolvedSource; got != protocol.LensResolvedVendored {
 		t.Errorf("spec source = %q, want vendored", got)
 	}
-	if got := byID["security"].ResolvedSource; got != protocol.LensResolvedVendored {
-		t.Errorf("security source = %q, want vendored", got)
+	if got := byID["standards"].ResolvedSource; got != protocol.LensResolvedVendored {
+		t.Errorf("standards source = %q, want vendored", got)
 	}
 
-	// verification hits external + detects companion principle-prove-it-works.
+	// security uses direct relative path inside repo.
+	sec := byID["security"]
+	if sec.ResolvedSource != protocol.LensResolvedRepo || !strings.Contains(sec.SkillContent, "Check SSRF") {
+		t.Errorf("security direct path = (%q, %q), want repo direct-sec.md", sec.ResolvedSource, sec.OriginPath)
+	}
+
+	// verification hits explicit external + detects companion principle-prove-it-works.
 	ver := byID["verification"]
 	if ver.ResolvedSource != protocol.LensResolvedExternal {
 		t.Errorf("verification source = %q, want external", ver.ResolvedSource)
@@ -288,53 +339,73 @@ Verify idempotency keys on every charge mutation.
 		t.Errorf("payments runner/model = %s/%s, want codex/o3", pay.Runner, pay.Model)
 	}
 
-	// Native command lens
+	// Quadrant 1: standalone native command lens.
 	native := byID["native_codex"]
 	if native.ResolvedSource != protocol.LensResolvedNativeCmd {
 		t.Errorf("native_codex source = %q, want native_cmd", native.ResolvedSource)
 	}
-	if !slices.Equal(native.Command, []string{"codex", "review"}) {
-		t.Errorf("native_codex command = %v, want [codex review]", native.Command)
+	if !slices.Equal(native.Command, []string{"codex", "review"}) || native.SkillContent != "" {
+		t.Errorf("native_codex unexpected command/skill: cmd=%v skill=%q", native.Command, native.SkillContent)
+	}
+
+	// Quadrant 2: custom command + explicit skill.
+	combo := byID["custom_cmd_skill"]
+	if combo.ResolvedSource != protocol.LensResolvedNativeCmd {
+		t.Errorf("custom_cmd_skill source = %q, want native_cmd", combo.ResolvedSource)
+	}
+	if !slices.Equal(combo.Command, []string{"custom-cli", "-p"}) {
+		t.Errorf("custom_cmd_skill command = %v, want [custom-cli -p]", combo.Command)
+	}
+	if !strings.Contains(combo.SkillContent, "gstack-diff-scope") || combo.ExternalDir == "" {
+		t.Errorf("custom_cmd_skill missing loaded skill content/dir: dir=%q content=%q", combo.ExternalDir, combo.SkillContent)
+	}
+	if len(combo.CompatibilityWarnings) == 0 {
+		t.Errorf("custom_cmd_skill expected compatibility warnings from external skill")
 	}
 }
 
-func TestSourceVendoredLockbackAndExternalMissing(t *testing.T) {
+func TestExplicitSkillOverridesGlobalAndMissingErrors(t *testing.T) {
 	repoRoot := t.TempDir()
 	homeDir := t.TempDir()
+	crHome := t.TempDir()
 
-	// Put external review skill in HOME.
+	// Both <CR_HOME>/lenses/correctness.md and explicit skill exist -> explicit skill wins.
+	writeTestFile(t, filepath.Join(crHome, "lenses", "correctness.md"), "---\nname: correctness\n---\nGlobal fallback.\n")
 	writeTestFile(t, filepath.Join(homeDir, ".agents", "skills", "review", "SKILL.md"),
-		"---\nname: review\n---\nAUTO-FIX everything and AskUserQuestion.\n")
+		"---\nname: review\n---\nExplicit external skill.\n")
 
-	// Lock correctness back to vendored.
 	cfg := config.Default()
 	corrCfg := cfg.Lenses["correctness"]
-	corrCfg.Source = protocol.LensSourceVendored
+	corrCfg.Skill = "review"
 	cfg.Lenses["correctness"] = corrCfg
 
-	lenses, err := ResolveAll(repoRoot, homeDir, t.TempDir(), &cfg)
+	lenses, err := ResolveAll(repoRoot, homeDir, crHome, &cfg)
 	if err != nil {
 		t.Fatalf("ResolveAll() error = %v", err)
 	}
 	corr := indexByID(lenses)["correctness"]
-	if corr.ResolvedSource != protocol.LensResolvedVendored {
-		t.Errorf("correctness source = %q, want vendored", corr.ResolvedSource)
-	}
-	if len(corr.CompatibilityWarnings) != 0 {
-		t.Errorf("correctness warnings = %+v, want empty", corr.CompatibilityWarnings)
+	if corr.ResolvedSource != protocol.LensResolvedExternal || !strings.Contains(corr.SkillContent, "Explicit external skill") {
+		t.Errorf("expected explicit skill to override global lens, got source=%q content=%q", corr.ResolvedSource, corr.SkillContent)
 	}
 
-	// Require external skill that does not exist.
+	// Configured missing skill returns actionable error.
 	secCfg := cfg.Lenses["security"]
-	secCfg.Source = protocol.LensSourceExternal
+	secCfg.Skill = "does-not-exist"
 	cfg.Lenses["security"] = secCfg
 
-	_, err = ResolveAll(repoRoot, homeDir, t.TempDir(), &cfg)
+	_, err = ResolveAll(repoRoot, homeDir, crHome, &cfg)
 	if err == nil {
-		t.Fatalf("expected error when source: external skill is missing")
+		t.Fatalf("expected error when configured skill is missing")
 	}
 	if !strings.Contains(err.Error(), "npx skills add") {
 		t.Errorf("expected install hint in error, got %q", err.Error())
+	}
+
+	// Configured missing skill path returns error.
+	secCfg.Skill = "missing/custom.md"
+	cfg.Lenses["security"] = secCfg
+	if _, pathErr := ResolveAll(repoRoot, homeDir, crHome, &cfg); pathErr == nil {
+		t.Fatalf("expected error when configured skill path is missing")
 	}
 }
 

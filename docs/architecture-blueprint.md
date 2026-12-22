@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **载体与命名** | 最新稳定版 **Go 1.27**（`CGO_ENABLED=0` 纯静态单二进制 **`cr`**）+ 版本解耦薄 Stub Skill **`/cr`**（默认与现有 `/code-review` 并存） | [ADR-0001](./adr/0001-cli-engine-with-thin-skill-adapters.md)、[ADR-0006](./adr/0006-go-static-binary-with-decoupled-skill-stub.md) |
 | **进程驱动拓扑** | 本地 Pre-PR 闭环中由当前交互的 **Author Agent** 调用有状态 CLI（`cr start` / `cr reply`）主控循环；评审侧在严格只读的独立子进程中运行 | [ADR-0001](./adr/0001-cli-engine-with-thin-skill-adapters.md)、[ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
-| **多视角组合模型** | 首轮并行隔离运行多个只读 **Review Lens**（原生直挂 `.agents/skills/` 外部 SOTA `SKILL.md` 或原生评审命令，三级回退至构建期评测锁定的内置开源快照，支持仓库自定义透镜）；透镜原生产出 Markdown 报告，由有状态 **Lead Reviewer** 按“本仓优先”归一化仲裁并主导第 2..N 轮复核 | [ADR-0002](./adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)、[ADR-0007](./adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md) |
+| **多视角组合模型** | 首轮并行隔离运行多个只读 **Review Lens**（默认使用构建期静态去壳锁定的内置 `vendored` 快照；支持 `<CR_HOME>/lenses/<id>.md` 以及正交的显式 `skill` / `command` 挂载外部 Skill 或原生/自定义 CLI 命令）；透镜原生产出 Markdown 报告，由有状态 **Lead Reviewer** 按“本仓优先”归一化仲裁并主导第 2..N 轮复核 | [ADR-0002](./adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)、[ADR-0007](./adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md) |
 | **执行后端与异构互审** | 统一 `Runner` 接口优先封装本机无头只读 Agent CLI（首期原生支持 `agy` 与 `codex`，预留 `claude` 与 HTTP API），支持按角色配置异构模型对抗互审 | [ADR-0005](./adr/0005-agent-cli-runners-over-direct-llm-sdks.md) |
 | **5+ 轮渐进收敛控制** | 私有临时索引（`git write-tree`）无侵入轮次快照；第 2..N 轮执行**增量复核锁定**防“挤牙膏”；以**单点停滞**（而非低总轮数）触发 **Escalation**，辅以 12 轮全局兜底 | [ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
 | **双层领域知识与沉淀** | 正式 Git 追踪文档与确定性检查为唯一真相源；对被审仓库 **100% 物理零写入**，全部运行态与本地判例缓冲池收口至 `~/.cr/`（`CR_HOME`，经 Go 1.27 `*os.Root` + `go/ast` 硬锁）；`unpromoted_precedents` 告警推动固化进正式文档/Linter 后经 `cr learn rm` 清理 | [ADR-0003](./adr/0003-git-tracked-canonical-docs-and-scoped-precedents.md)、[ADR-0008](./adr/0008-strict-repo-read-only-and-user-home-state-dir.md) |
@@ -71,12 +71,14 @@
 
 ### 2. `Review Lens` 体系（原版 SOTA Skill 直挂）与 `Lead Reviewer` 仲裁优先级
 
-#### 三级零联网透镜挂载链与非交互执行信封
+#### 默认内置 `vendored` 与正交 `skill` / `command` 挂载模型
 
-- **三级挂载解析优先级（运行期全程零联网）**：
-  1. **业务仓显式定制 / 用户自定义**：只读 `<repo>/.agents/skills/<skill-name>/SKILL.md`、显式 `cr --config <path>`（或 `CR_CONFIG`）中声明的自定义透镜路径，以及 `<CR_HOME>/lenses/<lens-id>.md`（支持按 `paths` Glob 按需激活、配置异构 `runner`/`model`，或显式锁定 `source: vendored`）；
-  2. **本机外部已装 SOTA Skill**：`~/.agents/skills/<skill-name>/SKILL.md`（直接复用开发者通过标准 `npx skills add/update` 安装维护的原版 `SKILL.md` 及同目录附属引用文件；同时支持挂载 `codex review` 等原生 CLI 只读评审命令）；
-  3. **二进制内置静态去壳快照兜底**：`cr` 在构建发版期同步上游开源 SOTA Skill（锁定精确 Commit SHA、保留许可证署名、执行**静态去壳留核（Shell-Stripped Vendoring）**并经离线黄金评测集门禁验证不退化后静态嵌入二进制），确保裸机零配置开箱即用。
+- **零联网解析与 `2 × 2` 正交矩阵（无冗余 `source` 字段）**：
+  - `skill`（指令/知识源）与 `command`（执行器进程）完全正交，四种组合均有唯一确定语义：
+    1. **未配 `command`、未配 `skill`（默认）**：若 `<CR_HOME>/lenses/<id>.md` 存在则加载该 `cr` 专属定制透镜；否则**默认使用内置静态去壳 `vendored` 快照**（不自动抢占宿主 `~/.agents/skills/` 交互式同名技能，开箱零误撞、零警告）；
+    2. **未配 `command`、显式配 `skill`**（技能名或路径）：由 `runner`（`agy`/`codex`）挂载外部 `<repo>/.agents/skills/<name>/SKILL.md` → `~/.agents/skills/<name>/SKILL.md` 或直接文件路径，找不到立即报错退出 `1`；
+    3. **显式配 `command`、未配 `skill`**：独立原生只读审查命令（如 `["codex", "review"]`），`stdin` 仅传 `<cr_context>`，捕获 `stdout` 汇入主审；
+    4. **显式配 `command`、显式配 `skill`**：用自定义 Agent CLI 命令运行指定外部 `SKILL.md`（`<cr_context>` 附加 `skill_dir` 与 `companion_dirs`，`<cr_lens_instructions>` 经 `stdin` 传入）。
 - **确定性上下文包、测试拓扑预编译与双轨执行信封**：
   - `cr` 顶层引擎在拉起透镜前统一预编译 `<cr_context>`（私有快照补丁路径、含未追踪新文件的 `<cr_diff_manifest>`、四级全仓广谱嗅探的规格路径、本仓规范与命中路径 **Precedent**、Linter 清单、行级焦点区间及项目形态与信任边界摘要）以及供实证透镜使用的窄作用域 `<cr_test_topology>`；
   - 将透镜附属的 `checklist.md`、`references/**/*.md` 与伴生原则文件解包/定位至只读目录并通过 `Runner` 的 `--add-dir` 挂载，保留模型按需 `read_file` 懒加载查阅能力而不撑爆 `stdin`；

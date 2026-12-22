@@ -37,7 +37,7 @@
 16. 作为人类开发者，我希望 `verification` **Review Lens** 同时收到本轮被证伪的行为契约（已定位的 `Spec` 文档、编码规范与命中路径的 `rule` **Precedent**），从而不仅能测崩溃/竞态，还能编写一次性对抗探针验证代码行为是否真正满足规格与规范承诺。
 17. 作为 **Author Agent**，我希望 `verification` **Review Lens** 严格遵守“**Only findings proven by a real run survive**”铁律——只有携带真实失败命令、报错堆栈与预期对比的问题才能存活并作为高置信度 `blocking`（自动附带 `requires_verification: true`）；跑通的怀疑立即丢弃，因缺失外部服务无法执行的测试按 `env_unavailable` 写入 `warnings` 优雅降级。
 18. 作为人类开发者，我希望当我在本机 `~/.agents/skills/` 中通过 `npx skills` 安装了原版未去壳的 `SKILL.md`（例如多子轴 `code-review/SKILL.md` 或包含 `principle-prove-it-works` 的 `pstack` 技能）时，`cr` 能在运行期通过覆盖信封注入 `axis_focus` 子轴聚焦指令并自动 `--add-dir` 挂载同仓伴生原则目录，实现原版直挂可用。
-19. 作为人类开发者，我希望 `cr lens list`（含 `--json`）对当前命中的外部未去壳 `SKILL.md` 自动执行静态兼容性体检，识别硬编码私有脚本路径、交互提问工具、原地写文件指令与嵌套子进程派生并输出非阻塞告警，提示我必要时可切换 `source: vendored` 锁回内置静态去壳快照。
+19. 作为人类开发者，我希望 `cr lens list`（含 `--json`）对显式挂载的外部未去壳 `SKILL.md` 自动执行静态兼容性体检，识别硬编码私有脚本路径、交互提问工具、原地写文件指令与嵌套子进程派生并输出非阻塞告警，说明运行期已通过 `<cr_execution_override>` 压制，且移除 `skill:` 即可回到内置静态去壳快照。
 
 ## Implementation Decisions
 
@@ -79,9 +79,9 @@
     - 遇缺失外部基础设施（DB/Docker/外网）无法运行时，输出 `VERIFICATION_STATUS: env_unavailable (<reason>)` 交 `cr` 记入 `warnings`，严禁误报为业务代码缺陷。
 
 - **外部原版 `SKILL.md` 双轨兼容与 `cr lens list` 静态体检契约**：
-  - **内置快照轨道**：构建发版期执行静态去壳，零废指令、零私有脚本调用，通过 `source: vendored` 随时一键锁回。
-  - **外部 `.agents/skills/` 直挂轨道**：运行期包裹覆盖信封（明确告知 `<cr_context>` 已提供现成补丁、变更清单、规格与测试拓扑，要求跳过外部初始化与私有脚本），自动向多子轴 Skill 注入 `axis_focus`，并自动探测同仓伴生原则目录（如 `principle-prove-it-works`）一并加入 `--add-dir` `ReadOnlyDirs`。
-  - **`cr lens list` 静态兼容性体检**：对所有解析命中外部目录的 `SKILL.md` 执行轻量静态正则/规则扫描，检出以下四类风险特征时在表格与 `--json`（`compatibility_warnings`）中输出非阻塞告警：① 硬编码私有脚本或外部运行时路径（如 `bin/gstack-`）；② 交互提问工具指令（如 `AskUserQuestion`）；③ 原地文件编辑/重构指令；④ 嵌套子进程派生指令。告警同时提示开发者可在配置中显式指定 `source: vendored` 锁回内置静态去壳版。
+  - **内置快照轨道（默认）**：构建发版期执行静态去壳，零废指令、零私有脚本调用，不配置 `skill:` 时默认使用。
+  - **外部 `.agents/skills/` 显式挂载轨道**：显式配置 `skill:` 后启用，运行期包裹覆盖信封（含 `<cr_execution_override>` 封底约束），自动向多子轴 Skill 注入 `axis_focus`，并自动探测同仓伴生原则目录（如 `principle-prove-it-works`）一并加入 `--add-dir` `ReadOnlyDirs`。
+  - **`cr lens list` 静态兼容性体检**：对所有显式挂载外部目录的 `SKILL.md` 执行轻量静态正则/规则扫描，检出以下四类风险特征时在表格与 `--json`（`compatibility_warnings`）中输出非阻塞告警：① 硬编码私有脚本或外部运行时路径（如 `bin/gstack-`）；② 交互提问工具指令（如 `AskUserQuestion`）；③ 原地文件编辑/重构指令；④ 嵌套子进程派生指令。告警同时说明运行期 `<cr_execution_override>` 会压制这些冲突，移除 `skill:` 配置即可退回内置静态去壳版。
 
 ## Testing Decisions
 
@@ -92,7 +92,7 @@
      - **四级广谱规格嗅探测试**：在真实临时 Git 仓库中验证 ① 非标路径 `rfcs/auth-design.md` 随分支新增/修改或标题匹配分支名时自动命中并回显 `resolved_spec_path`；② 全仓确无规格文档时 `spec` 透镜未启动、`warnings` 精确输出 `spec_source_not_found` 及 `--spec` / `/to-spec` 补齐引导，且没有任何合成假规格被注入其他透镜。
      - **静态四镜专属上下文包与 `--add-dir` 挂载测试**：验证 ① `standards` 收到匹配的 `rule`/`exemption` **Precedent** 与 `.golangci.yml` 等 Linter 清单，且纯 Fowler 异味仅落为 `advisory`；② `correctness` 的 `ReadOnlyDirs` 包含可读 `checklist.md` 且收到提交摘要与 `rule` **Precedent**；③ `simplification` 收到精确 `focus_ranges` 行区间、已定位 `Spec` 边界约束、依赖清单变更高亮，且 `ReadOnlyDirs` 包含可读的伴生 `ponytail` 原则目录，默认产出 `advisory`；④ `security` 在普通 UI/文档变更下按 `path_filter` 跳过，在触及鉴权/SQL/依赖变更时自动激活、`ReadOnlyDirs` 包含可读 `references/` 树，且收到包含项目形态（如本地 CLI）的信任边界摘要。
      - **`verification` 窄测试拓扑与沙箱证伪测试**：验证修改单一 Go 子包时 `<cr_test_topology>` 精确锁定受影响包与新增测试函数（不注入全仓 `./...`）；模拟探针失败输出时产出携带复现命令与堆栈证据的 `blocking` **Finding** 且原仓库零残留临时探针文件；模拟 `VERIFICATION_STATUS: env_unavailable` 时记入 `warnings` 且零误报阻塞。
-     - **外部未去壳 `SKILL.md` 兼容与体检测试**：在隔离临时 `HOME` 的 `~/.agents/skills/` 中放置含私有脚本与交互提问指令的原版 `SKILL.md`、多子轴 `code-review/SKILL.md` 及伴生 `principle-prove-it-works/SKILL.md`，验证 `axis_focus` 注入、伴生目录自动挂载、`cr lens list --json` 精确输出 `compatibility_warnings`，以及切换 `source: vendored` 后告警消失且回退内置去壳快照。
+     - **外部未去壳 `SKILL.md` 兼容与体检测试**：在隔离临时 `HOME` 的 `~/.agents/skills/` 中放置含私有脚本与交互提问指令的原版 `SKILL.md`、多子轴 `code-review/SKILL.md` 及伴生 `principle-prove-it-works/SKILL.md`，验证未配 `skill:` 时保持 `vendored` 且零警告；显式配置 `skill:` 后验证 `axis_focus` 注入、伴生目录自动挂载、`cr lens list --json` 精确输出 `compatibility_warnings`。
   2. **子进程适配接缝（Adapter Seam）**：
      - 复用 **Spec 02** 的离线伪 CLI 契约测试与 `//go:build live_runner` 冒烟测试，验证 `ReadOnlyDirs` 正确翻译为底层 `agy` / `codex` 的 `--add-dir` 只读挂载参数，且 `ephemeral-worktree-exec` 仅允许写入 `/tmp` 副本目录。
 - **既有测试先例（Prior Art）**：

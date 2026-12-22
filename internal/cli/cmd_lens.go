@@ -129,7 +129,7 @@ func printLensListText(w io.Writer, env *protocol.LensListEnvelope) {
 		for _, line := range warningLines {
 			_, _ = fmt.Fprintln(w, line)
 		}
-		_, _ = fmt.Fprintln(w, "Hint: set \"source: vendored\" in <CR_HOME>/config.yaml (or via --config) to lock affected lenses back to the built-in shell-stripped baseline.")
+		_, _ = fmt.Fprintln(w, "Hint: runtime <cr_execution_override> mitigates these warnings; remove \"skill:\" in <CR_HOME>/config.yaml (or <CR_HOME>/lenses/<id>.md) to use the built-in vendored baseline.")
 	}
 }
 

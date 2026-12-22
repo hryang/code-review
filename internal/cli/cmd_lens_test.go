@@ -62,7 +62,16 @@ func TestLensListJSONAndText(t *testing.T) {
 			t.Fatalf("write: %v", err)
 		}
 
-		deps := Dependencies{WorkDir: repoRoot, HomeDir: homeDir}
+		crHome := t.TempDir()
+		cfgPath := filepath.Join(crHome, "config.yaml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+			t.Fatalf("mkdir config dir: %v", err)
+		}
+		if err := os.WriteFile(cfgPath, []byte("lenses:\n  correctness:\n    skill: review\n"), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		deps := Dependencies{WorkDir: repoRoot, HomeDir: homeDir, CRHome: crHome}
 
 		var jsonOut, jsonErr bytes.Buffer
 		code := Execute(ctx, []string{"lens", "list", "--json"}, nil, &jsonOut, &jsonErr, deps)
@@ -111,14 +120,14 @@ func TestLensListJSONAndText(t *testing.T) {
 			t.Fatalf("text exit code = %d, want 0; stderr=%s", code, textErr.String())
 		}
 		text := textOut.String()
-		for _, needle := range []string{"ID", "SOURCE", "correctness", "external", "Compatibility Warnings", "source: vendored"} {
+		for _, needle := range []string{"ID", "SOURCE", "correctness", "external", "Compatibility Warnings", "remove \"skill:\""} {
 			if !strings.Contains(text, needle) {
 				t.Errorf("text output missing %q:\n%s", needle, text)
 			}
 		}
 	})
 
-	t.Run("missing external source returns exit 1", func(t *testing.T) {
+	t.Run("missing configured skill returns exit 1", func(t *testing.T) {
 		repoRoot := t.TempDir()
 		homeDir := t.TempDir()
 		crHome := t.TempDir()
@@ -126,7 +135,7 @@ func TestLensListJSONAndText(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}
-		if err := os.WriteFile(cfgPath, []byte("lenses:\n  correctness:\n    source: external\n"), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, []byte("lenses:\n  correctness:\n    skill: missing-review\n"), 0o600); err != nil {
 			t.Fatalf("write config: %v", err)
 		}
 
@@ -136,8 +145,8 @@ func TestLensListJSONAndText(t *testing.T) {
 		if code != protocol.ExitRuntimeError {
 			t.Fatalf("exit code = %d, want %d; stdout=%s stderr=%s", code, protocol.ExitRuntimeError, stdout.String(), stderr.String())
 		}
-		if !strings.Contains(stderr.String(), "external") {
-			t.Errorf("expected missing external error message, got %q", stderr.String())
+		if !strings.Contains(stderr.String(), "missing-review") {
+			t.Errorf("expected missing skill error message, got %q", stderr.String())
 		}
 	})
 

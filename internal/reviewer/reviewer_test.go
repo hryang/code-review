@@ -168,7 +168,8 @@ diff --git a/go.mod b/go.mod
 		t.Fatalf("write patch: %v", err)
 	}
 
-	// Place external ponytail-review + companion ponytail dir in isolated HOME to verify companion mounting.
+	// Place external ponytail-review + companion ponytail dir in isolated HOME and opt in via skill:.
+	f.WriteConfig("lenses:\n  simplification:\n    skill: ponytail-review\n")
 	ponytailReviewDir := filepath.Join(f.HomeDir, ".agents", "skills", "ponytail-review")
 	ponytailCompDir := filepath.Join(f.HomeDir, ".agents", "skills", "ponytail")
 	for _, d := range []string{ponytailReviewDir, ponytailCompDir} {

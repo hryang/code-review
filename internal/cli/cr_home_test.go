@@ -14,9 +14,9 @@ import (
 
 func TestGlobalConfigFlagPrecedenceAndMissingError(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
-	f.WriteConfig("session:\n  max_rounds: 15\nlenses:\n  correctness:\n    source: vendored\n")
+	f.WriteConfig("session:\n  max_rounds: 15\n")
 	explicitPath := filepath.Join(t.TempDir(), "custom-cr.yaml")
-	f.WriteFile("docs/cr.yaml", []byte("lenses:\n  correctness:\n    source: external\n"))
+	f.WriteFile("docs/cr.yaml", []byte("lenses:\n  correctness:\n    skill: missing-skill\n"))
 	repoConfigPath := filepath.Join(f.RepoDir, "docs", "cr.yaml")
 	t.Setenv("CR_CONFIG", explicitPath)
 
@@ -43,7 +43,7 @@ func TestGlobalConfigFlagPrecedenceAndMissingError(t *testing.T) {
 	}
 
 	// Valid --config=<path> overrides missing CR_CONFIG and CR_HOME config.yaml.
-	// Here repoConfigPath forces correctness source: external which is missing -> proves it loaded!
+	// Here repoConfigPath configures correctness skill: missing-skill -> proves it loaded!
 	stdout.Reset()
 	stderr.Reset()
 	code = Execute(t.Context(), []string{"--config=" + repoConfigPath, "lens", "list", "--json"}, nil, &stdout, &stderr, Dependencies{
@@ -51,7 +51,7 @@ func TestGlobalConfigFlagPrecedenceAndMissingError(t *testing.T) {
 		HomeDir: f.HomeDir,
 		CRHome:  f.CRHome,
 	})
-	if code != protocol.ExitRuntimeError || !bytes.Contains(stderr.Bytes(), []byte("external")) {
+	if code != protocol.ExitRuntimeError || !bytes.Contains(stderr.Bytes(), []byte("missing-skill")) {
 		t.Fatalf("--config=%s did not take precedence: exit=%d stderr=%s", repoConfigPath, code, stderr.String())
 	}
 }

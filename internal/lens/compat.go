@@ -59,7 +59,7 @@ func CheckCompatibility(skillContent string) []protocol.CompatibilityWarning {
 		}
 		warnings = append(warnings, protocol.CompatibilityWarning{
 			Code:    rule.code,
-			Message: fmt.Sprintf("%s (matched %q); consider setting source: vendored", rule.summary, match),
+			Message: fmt.Sprintf("%s (matched %q); runtime <cr_execution_override> mitigates this, or remove \"skill:\" to use the built-in vendored baseline", rule.summary, match),
 		})
 	}
 	return warnings
