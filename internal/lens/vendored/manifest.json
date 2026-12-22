@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "lenses": [
+    {
+      "id": "spec",
+      "upstream_repo": "https://github.com/mattpocock/skills",
+      "commit_sha": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "upstream_path": "skills/engineering/code-review/SKILL.md",
+      "axis_focus": "spec",
+      "companion_assets": []
+    },
+    {
+      "id": "standards",
+      "upstream_repo": "https://github.com/mattpocock/skills",
+      "commit_sha": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "upstream_path": "skills/engineering/code-review/SKILL.md",
+      "axis_focus": "standards",
+      "companion_assets": []
+    },
+    {
+      "id": "correctness",
+      "upstream_repo": "https://github.com/garrytan/gstack",
+      "commit_sha": "fab7520ebf22c2d5fac7dbe51363b72f4098b49c",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "upstream_path": "review/SKILL.md",
+      "axis_focus": "",
+      "companion_assets": [
+        "checklist.md"
+      ]
+    },
+    {
+      "id": "simplification",
+      "upstream_repo": "https://github.com/DietrichGebert/ponytail",
+      "commit_sha": "c01848810e995f356b91dfcf5d1d24fa8c5dda67",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "upstream_path": "skills/ponytail-review/SKILL.md",
+      "axis_focus": "",
+      "companion_assets": [
+        "ponytail/SKILL.md"
+      ]
+    },
+    {
+      "id": "verification",
+      "upstream_repo": "https://github.com/backnotprop/pstack",
+      "commit_sha": "8dc8b6a4d148e04599f0f09ea5043e7a8f87a343",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "upstream_path": "skills/interrogate/SKILL.md",
+      "axis_focus": "",
+      "companion_assets": [
+        "principle-prove-it-works/SKILL.md"
+      ]
+    },
+    {
+      "id": "security",
+      "upstream_repo": "https://github.com/getsentry/skills",
+      "commit_sha": "c6bfe453920f579a497019f3b03e8adbf182c32d",
+      "license": "Apache-2.0",
+      "license_file": "LICENSE",
+      "upstream_path": "skills/security-review/SKILL.md",
+      "axis_focus": "",
+      "companion_assets": [
+        "LICENSE-REFERENCES",
+        "references",
+        "languages",
+        "infrastructure"
+      ]
+    }
+  ]
+}
