@@ -1,0 +1,48 @@
+# Coding & Engineering Standards
+
+本文件定义 `cr` 仓库的硬性研发治理、编码与测试规范。任何人工评审、`/code-review` 或 `cr` 自身的 `standards` / `spec` **Review Lens** 均以本文件为硬约束依据。
+
+---
+
+## 1. 设计先行门禁（Doc-First Change Governance）
+
+任何功能新增、外部行为契约调整或架构变化，**在编写业务代码前必须先落盘对应的设计文档**：
+
+1. **领域概念变更**：引入新领域概念或调整既有概念边界前，必须先更新 [GLOSSARY.md](./GLOSSARY.md)（保持纯领域定义，严禁混入实现细节）。
+2. **架构取舍变更**：满足“难以逆转、无上下文会困惑、真实权衡”的架构变化，必须先新增或替换 [docs/adr/](./docs/adr/) 中的 ADR，并同步更新 [docs/architecture-blueprint.md](./docs/architecture-blueprint.md)。
+3. **功能与行为契约变更**：任何新功能或对外协议（CLI 子命令、标志位、退出码、JSON Schema、`.review/` 文件格式）变更前，必须先在 `docs/specs/<feature-slug>/spec.md` 完成或更新正式规格说明书（可通过 `/to-spec` 生成，再经 `/to-tickets` 在 `.scratch/<feature-slug>/issues/` 拆解垂直切片执行）。无对应 Spec / ADR 支撑的功能或架构变更在代码评审中视为 `Blocking` **Finding**。
+
+---
+
+## 2. 领域统一语言（Ubiquitous Language）
+
+代码中的导出类型名、JSON/YAML 字段名、CLI 提示文案、测试命名与文档必须严格使用 [GLOSSARY.md](./GLOSSARY.md) 定义的标准术语（`Author Agent`、`Review Lens`、`Lead Reviewer`、`Review Session`、`Finding`、`Rebuttal`、`Escalation`、`Precedent`），严禁使用术语表中 `_Avoid_` 列出的同义词。
+
+---
+
+## 3. Go 构建、子进程与文件系统安全红线
+
+1. **纯静态单二进制与极简依赖**：
+   - 锁定 **Go 1.27** 与 `CGO_ENABLED=0`；严禁引入任何含 CGO 依赖的第三方包。
+   - 优先使用 Go 标准库；仅在 YAML Frontmatter 解析或 `**` 跨层级路径 Glob 匹配等标准库未覆盖处引入纯 Go 轻量依赖。
+2. **外部子进程大输入与进程组生命周期**：
+   - **大文本禁入 `argv`**：发往外部 Agent CLI（`agy`、`codex`、`claude`）的 Prompt 与 Diff 必须经由 `stdin` 管道或会话目录内的只读文件传递，严禁拼接进命令行参数（防操作系统 `ARG_MAX` 溢出）。
+   - **独立进程组级联清理**：启动外部子进程必须启用独立进程组（如 `Setpgid: true`），在 `context.Context` 超时或收到中断信号时按进程组清理整棵子进程树，禁止遗留孤儿进程。
+   - **只读沙箱硬约束**：调用外部 Agent CLI 执行 **Review Lens** 或 **Lead Reviewer** 时，必须显式开启宿主 CLI 的只读/沙箱模式，严禁授予被审工作区写权限。
+3. **Git 工作区零侵入不变量**：
+   - 多轮快照与 Diff 计算必须使用会话私有的临时索引文件（`GIT_INDEX_FILE`），**严禁修改被审仓库真实的 `.git/index`、`HEAD` 或用户工作区文件**。
+   - 快照遇到未追踪的二进制文件或超过大小阈值（默认 `1 MiB`）的大文件时，必须跳过 Git 对象写入并记录在跳过清单中；工具自身生成的 `.review/` 本地运行态文件绝不能混入待审 Diff。
+4. **持久化原子性与并发互斥**：
+   - 会话状态（`session.json`）等关键持久化文件必须通过“同目录写临时文件 + `os.Rename`”实现崩溃原子更新；会修改会话状态的命令必须通过文件锁防止并发写损坏。
+
+---
+
+## 4. 测试与质量门禁红线
+
+1. **只测最高层外部行为接缝（Behavior over Implementation）**：
+   - **主测试接缝（Primary Seam）**：在真实临时 Git 仓库（`t.TempDir()`）上直接驱动 `cr` 顶层命令处理入口，仅在最外层外部智能体进程边界替换 `Runner` 接口（注入确定性替身），通过外部可观测结果（stdout JSON/文本、语义退出码 `0/10/20/1`、`.review/` 落盘产物及真实 `.git/index` 字节零变化）断言行为；禁止对内部子包建繁琐 mock 或断言私有实现细节。
+   - **子进程适配接缝（Adapter Seam）**：针对 `Runner` 子进程驱动层，使用轻量伪可执行脚本离线验证大体积 `stdin`、JSON Schema 解析与进程组超时回收；涉及本机真实 `agy` / `codex` 的契约冒烟测试统一使用 `//go:build live_runner` 标签隔离。
+2. **离线确定性秒级全绿**：
+   - 默认测试命令 `CGO_ENABLED=0 go test ./...` 必须在**零外网、零真实大模型调用**条件下稳定秒级通过。
+3. **评审效果防退化红线**：
+   - 任何涉及内置 **Review Lens** 或 **Lead Reviewer** 提示词、分级门禁与仲裁规则的变更，合入前必须通过离线黄金评测集红线（干净负样本零阻塞率 `100%`、无硬依据空头抗辩驳回率 `100%`、判例豁免误报消除率 `100%`）。

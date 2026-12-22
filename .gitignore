@@ -1,0 +1,9 @@
+# Ephemeral implementation tickets and scratch files
+.scratch/
+
+# Local build artifacts
+/cr
+/dist/
+
+# macOS metadata
+.DS_Store
