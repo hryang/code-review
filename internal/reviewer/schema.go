@@ -1,0 +1,284 @@
+package reviewer
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/hryang/code-review/internal/memory"
+	"github.com/hryang/code-review/internal/protocol"
+)
+
+// LeadRound1JSONSchema is the canonical JSON Schema enforced on Lead Reviewer
+// Round 1 arbitration output (docs/protocol-and-config-schema.md Section 5).
+const LeadRound1JSONSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["new_findings", "suppressed_by_precedent"],
+  "properties": {
+    "new_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lenses", "severity", "file", "start_line", "end_line", "title", "summary", "evidence", "rule_or_spec_ref", "requires_verification"],
+        "properties": {
+          "lenses": { "type": "array", "items": { "type": "string" } },
+          "severity": { "type": "string", "enum": ["blocking", "advisory"] },
+          "file": { "type": "string" },
+          "start_line": { "type": "integer" },
+          "end_line": { "type": "integer" },
+          "title": { "type": "string" },
+          "summary": { "type": "string" },
+          "evidence": { "type": "string" },
+          "rule_or_spec_ref": { "type": "string" },
+          "requires_verification": { "type": "boolean" }
+        }
+      }
+    },
+    "suppressed_by_precedent": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["precedent_id", "lens", "reason"],
+        "properties": {
+          "precedent_id": { "type": "string" },
+          "lens": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}`
+
+// LeadRound2JSONSchema is the canonical JSON Schema enforced on Lead Reviewer
+// Round 2..N incremental verification output (docs/protocol-and-config-schema.md Section 5).
+const LeadRound2JSONSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["finding_updates", "delta_new_findings", "suppressed_by_precedent"],
+  "properties": {
+    "finding_updates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding_id", "next_status", "reviewer_note"],
+        "properties": {
+          "finding_id": { "type": "string" },
+          "next_status": { "type": "string", "enum": ["open", "partial", "fixed", "rebuttal_accepted", "escalated", "overruled", "exempted"] },
+          "reviewer_note": { "type": "string" },
+          "nominate_precedent": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["suggested_id", "kind", "suggested_scope", "rationale"],
+            "properties": {
+              "suggested_id": { "type": "string" },
+              "kind": { "type": "string", "enum": ["rule", "exemption"] },
+              "suggested_scope": { "type": "array", "items": { "type": "string" } },
+              "rationale": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "delta_new_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lenses", "severity", "file", "start_line", "end_line", "title", "summary", "evidence", "rule_or_spec_ref", "requires_verification", "is_downstream_breakage"],
+        "properties": {
+          "lenses": { "type": "array", "items": { "type": "string" } },
+          "severity": { "type": "string", "enum": ["blocking", "advisory"] },
+          "file": { "type": "string" },
+          "start_line": { "type": "integer" },
+          "end_line": { "type": "integer" },
+          "title": { "type": "string" },
+          "summary": { "type": "string" },
+          "evidence": { "type": "string" },
+          "rule_or_spec_ref": { "type": "string" },
+          "requires_verification": { "type": "boolean" },
+          "is_downstream_breakage": { "type": "boolean" }
+        }
+      }
+    },
+    "suppressed_by_precedent": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["precedent_id", "lens", "reason"],
+        "properties": {
+          "precedent_id": { "type": "string" },
+          "lens": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}`
+
+// LensReport stores the raw Markdown report returned by one successful Review Lens.
+type LensReport struct {
+	LensID string
+	Source protocol.LensResolvedSource
+	Report string
+}
+
+// LeadRound1PromptInput aggregates inputs sent to Lead Reviewer on Round 1.
+type LeadRound1PromptInput struct {
+	BaseRef          string
+	TreeSHA          string
+	NetDiff          string
+	ResolvedSpecPath string
+	SpecPaths        []string
+	CanonicalDocs    memory.CanonicalDocs
+	Precedents       []memory.Precedent
+	Reports          []LensReport
+	LensRuns         []protocol.LensRunSummary
+}
+
+// BuildLeadRound1Prompt renders the Lead Reviewer Round 1 arbitration prompt.
+func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
+	var b strings.Builder
+
+	b.WriteString("<cr_lead_reviewer round=\"1\">\n")
+	b.WriteString("You are the Lead Reviewer normalizing independent Review Lens reports into a single strict JSON verdict.\n")
+	_, _ = fmt.Fprintf(&b, "base_ref: %s\ntree_sha: %s\n", in.BaseRef, in.TreeSHA)
+	if in.ResolvedSpecPath != "" {
+		_, _ = fmt.Fprintf(&b, "resolved_spec_path: %s\n", in.ResolvedSpecPath)
+	} else {
+		b.WriteString("resolved_spec_path: (none — do NOT fabricate a synthetic spec)\n")
+	}
+
+	b.WriteString("\n[ARBITRATION PRIORITY & GRADING RULES]\n")
+	b.WriteString("1. Precedence hierarchy: repo canonical docs & active Precedents > Spec > generic best practices & Fowler smell baselines.\n")
+	b.WriteString("2. Non-empty evidence is MANDATORY for every finding; unsupported speculation MUST NOT be graded 'blocking'.\n")
+	b.WriteString("3. Deduplicate overlapping root causes across lenses into a single finding, merging all contributing lens IDs into lenses[].\n")
+	b.WriteString("4. Undocumented Fowler code smells and 'simplification' lens findings default to 'advisory'; upgrade to 'blocking' only when violating canonical docs, ADRs, rule Precedents, or Spec Out of Scope.\n")
+	b.WriteString("5. Logic, behavior, concurrency, security defects, and critical test gaps MUST set requires_verification: true.\n")
+	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, drop the finding from new_findings and record it in suppressed_by_precedent.\n")
+	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
+
+	if allDocs := in.CanonicalDocs.All(); len(allDocs) > 0 {
+		b.WriteString("\n<canonical_docs>\n")
+		for _, doc := range allDocs {
+			_, _ = fmt.Fprintf(&b, "- %s\n", doc)
+		}
+		b.WriteString("</canonical_docs>\n")
+	}
+
+	if len(in.SpecPaths) > 0 {
+		b.WriteString("\n<spec_paths>\n")
+		for _, sp := range in.SpecPaths {
+			_, _ = fmt.Fprintf(&b, "- %s\n", sp)
+		}
+		b.WriteString("</spec_paths>\n")
+	}
+
+	if len(in.Precedents) > 0 {
+		b.WriteString("\n<matched_precedents>\n")
+		writePrecedentsSection(&b, in.Precedents, "")
+		b.WriteString("</matched_precedents>\n")
+	}
+
+	b.WriteString("\n<lens_run_status>\n")
+	for _, run := range in.LensRuns {
+		_, _ = fmt.Fprintf(&b, "- %s: status=%s source=%s duration_ms=%d\n",
+			run.Lens, run.Status, run.ResolvedSource, run.DurationMs)
+	}
+	b.WriteString("</lens_run_status>\n")
+
+	b.WriteString("\n<lens_reports>\n")
+	for i := range in.Reports {
+		rep := &in.Reports[i]
+		_, _ = fmt.Fprintf(&b, "<lens_report id=%q source=%q>\n%s\n</lens_report>\n",
+			rep.LensID, rep.Source, strings.TrimSpace(rep.Report))
+	}
+	b.WriteString("</lens_reports>\n")
+
+	b.WriteString("\n<net_diff>\n")
+	b.WriteString(in.NetDiff)
+	if !strings.HasSuffix(in.NetDiff, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("</net_diff>\n")
+	b.WriteString("</cr_lead_reviewer>\n")
+
+	return b.String()
+}
+
+// BuildLeadRound2Prompt renders the Lead Reviewer Round 2..N incremental verification prompt.
+func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.CanonicalDocs, precedents []memory.Precedent) string {
+	var b strings.Builder
+
+	_, _ = fmt.Fprintf(&b, "<cr_lead_reviewer round=\"%d\" final_check=\"%t\">\n", req.Round, req.IsFinalCheck)
+	if req.IsFinalCheck {
+		b.WriteString("You are performing the ONE-TIME heavy-rewrite final sweep across the entire latest Net Diff.\n")
+	} else {
+		b.WriteString("You are the Lead Reviewer evaluating Author Agent responses and Delta Diff changes against the active Findings ledger.\n")
+	}
+	_, _ = fmt.Fprintf(&b, "session_id: %s\nbase_ref: %s\ntree_sha: %s\n", req.SessionID, req.BaseRef, req.TreeSHA)
+	if req.ResumeToken != "" {
+		_, _ = fmt.Fprintf(&b, "resume_token: %s\n", req.ResumeToken)
+	}
+
+	b.WriteString("\n[ROUND 2..N REVIEW RULES]\n")
+	b.WriteString("1. Precedence hierarchy: repo canonical docs & active Precedents > Spec > generic baselines.\n")
+	b.WriteString("2. Verify every eligible fix or evidence-backed Rebuttal in author_responses and emit finding_updates[].\n")
+	b.WriteString("3. Only accept a fix when the patch and verification evidence actually resolve the root cause; otherwise mark 'partial' or 'open'.\n")
+	b.WriteString("4. For accepted Rebuttals representing a durable repo convention or exception, populate nominate_precedent.\n")
+	b.WriteString("5. Report only regressions or new bugs introduced in delta_diff (set is_downstream_breakage: true only for broken callers outside delta lines); during final_check=true inspect all of net_diff.\n")
+	b.WriteString("6. Respond with ONLY a valid JSON object matching the required Round 2 schema.\n")
+
+	if docs != nil {
+		if allDocs := docs.All(); len(allDocs) > 0 {
+			b.WriteString("\n<canonical_docs>\n")
+			for _, doc := range allDocs {
+				_, _ = fmt.Fprintf(&b, "- %s\n", doc)
+			}
+			b.WriteString("</canonical_docs>\n")
+		}
+	}
+
+	if len(precedents) > 0 {
+		b.WriteString("\n<matched_precedents>\n")
+		writePrecedentsSection(&b, precedents, "")
+		b.WriteString("</matched_precedents>\n")
+	}
+
+	findingsJSON, err := json.MarshalIndent(req.Findings, "", "  ")
+	if err != nil {
+		findingsJSON = []byte("[]")
+	}
+	b.WriteString("\n<findings_ledger>\n")
+	b.Write(findingsJSON)
+	b.WriteString("\n</findings_ledger>\n")
+
+	responsesJSON, err := json.MarshalIndent(req.Responses, "", "  ")
+	if err != nil {
+		responsesJSON = []byte("[]")
+	}
+	b.WriteString("\n<author_responses>\n")
+	b.Write(responsesJSON)
+	b.WriteString("\n</author_responses>\n")
+
+	b.WriteString("\n<delta_diff>\n")
+	b.WriteString(req.DeltaDiff)
+	if req.DeltaDiff != "" && !strings.HasSuffix(req.DeltaDiff, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("</delta_diff>\n")
+
+	b.WriteString("\n<net_diff>\n")
+	b.WriteString(req.NetDiff)
+	if req.NetDiff != "" && !strings.HasSuffix(req.NetDiff, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("</net_diff>\n")
+	b.WriteString("</cr_lead_reviewer>\n")
+
+	return b.String()
+}

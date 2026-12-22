@@ -1,0 +1,122 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/testutil"
+)
+
+func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("rfcs/auth-flow.md", []byte("# Auth Flow Spec\nValidate tokens.\n"))
+	f.WriteFile("auth/token.go", []byte("package auth\n\n// Valid reports whether t is a non-empty token.\nfunc Valid(t string) bool {\n\treturn true\n}\n"))
+	realState := f.SnapshotRealGitState()
+
+	sr := testutil.NewScriptedRunner()
+	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+		sr.OnRole(role, testutil.ScriptedResponse{
+			Result: protocol.RunResult{Output: "## " + role + "\nChecked auth/token.go.\n"},
+		})
+	}
+	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON:        []byte(`{"new_findings":[{"lenses":["spec","correctness"],"severity":"blocking","file":"auth/token.go","start_line":5,"end_line":5,"title":"Always returns true","summary":"Token check is stubbed","evidence":"auth/token.go:5 return true","rule_or_spec_ref":"rfcs/auth-flow.md","requires_verification":true}],"suppressed_by_precedent":[]}`),
+			ResumeToken: "tok_cli_1",
+		},
+	})
+	sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON:        []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"fixed","reviewer_note":"verified"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
+			ResumeToken: "tok_cli_2",
+		},
+	})
+
+	now := time.Date(2026, 12, 22, 15, 0, 0, 0, time.UTC)
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: f.RepoDir,
+		HomeDir: f.HomeDir,
+		Runner:  sr,
+		Now:     func() time.Time { return now },
+	})
+	if code != protocol.ExitChangesRequested {
+		t.Fatalf("expected exit 10, got %d (stderr=%s)", code, stderr.String())
+	}
+
+	var startEnv protocol.SessionEnvelope
+	if err := json.Unmarshal(stdout.Bytes(), &startEnv); err != nil {
+		t.Fatalf("invalid start JSON: %v\nraw=%s", err, stdout.String())
+	}
+	if startEnv.ResolvedSpecPath != "rfcs/auth-flow.md" {
+		t.Fatalf("expected resolved_spec_path rfcs/auth-flow.md, got %q", startEnv.ResolvedSpecPath)
+	}
+	if len(startEnv.Findings) != 1 || startEnv.Findings[0].ID != "F-001" {
+		t.Fatalf("unexpected findings: %+v", startEnv.Findings)
+	}
+	if sr.CallCount("security") != 1 || sr.CallCount("spec") != 1 {
+		t.Fatalf("expected security and spec lenses to run, got security=%d spec=%d", sr.CallCount("security"), sr.CallCount("spec"))
+	}
+
+	// Verify no lens received a JSONSchema through the real CLI wiring.
+	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+		for _, req := range sr.RequestsForRole(role) {
+			if req.JSONSchema != "" {
+				t.Fatalf("lens %q unexpectedly received JSONSchema via CLI seam", role)
+			}
+		}
+	}
+
+	// Fix and reply using the default orchestrator (deps.Orchestrator == nil).
+	f.WriteFile("auth/token.go", []byte("package auth\n\n// Valid reports whether t is a non-empty token.\nfunc Valid(t string) bool {\n\treturn t != \"\"\n}\n"))
+	payload, err := json.Marshal(protocol.ReplyPayload{
+		Responses: []protocol.FindingResponse{
+			{
+				FindingID: "F-001",
+				Action:    protocol.ReplyActionFix,
+				Summary:   "Reject empty token",
+				Verification: &protocol.VerificationEvidence{
+					Command:       "go test ./auth/...",
+					OutputSummary: "PASS",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal reply payload: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	replyCode := Execute(t.Context(), []string{"reply", startEnv.SessionID, "--input", "-", "--json"}, bytes.NewReader(payload), &stdout, &stderr, Dependencies{
+		WorkDir: f.RepoDir,
+		HomeDir: f.HomeDir,
+		Runner:  sr,
+		Now:     func() time.Time { return now.Add(time.Minute) },
+	})
+	if replyCode != protocol.ExitApproved {
+		t.Fatalf("expected exit 0 after reply fix, got %d (stderr=%s)", replyCode, stderr.String())
+	}
+
+	var replyEnv protocol.SessionEnvelope
+	if err := json.Unmarshal(stdout.Bytes(), &replyEnv); err != nil {
+		t.Fatalf("invalid reply JSON: %v\nraw=%s", err, stdout.String())
+	}
+	if replyEnv.SessionStatus != protocol.SessionStatusApproved {
+		t.Fatalf("expected APPROVED, got %+v", replyEnv)
+	}
+
+	leadRound2 := sr.RequestsForRole("lead_reviewer")[1]
+	if leadRound2.ResumeToken != "tok_cli_1" {
+		t.Fatalf("expected resume token tok_cli_1 forwarded on reply, got %q", leadRound2.ResumeToken)
+	}
+	if !strings.Contains(leadRound2.Prompt, "F-001") {
+		t.Fatalf("expected F-001 in round 2 prompt")
+	}
+
+	f.AssertWorkspaceUntouched(realState)
+}

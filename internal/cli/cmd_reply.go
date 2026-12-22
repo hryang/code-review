@@ -43,12 +43,21 @@ func runReply(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		return protocol.ExitRuntimeError
 	}
 
+	orch := deps.Orchestrator
+	if orch == nil {
+		orch, err = defaultOrchestrator(repoRoot, deps, stderr)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "reply: %v\n", err)
+			return protocol.ExitRuntimeError
+		}
+	}
+
 	env, err := session.Reply(ctx, &session.ReplyOptions{
 		RepoRoot:     repoRoot,
 		HomeDir:      deps.HomeDir,
 		SessionID:    opts.sessionID,
 		Payload:      payload,
-		Orchestrator: deps.Orchestrator,
+		Orchestrator: orch,
 		NoTelemetry:  deps.NoTelemetry,
 		Stderr:       stderr,
 		Now:          deps.Now,

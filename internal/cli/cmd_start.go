@@ -32,13 +32,22 @@ func runStart(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 		return protocol.ExitRuntimeError
 	}
 
+	orch := deps.Orchestrator
+	if orch == nil {
+		orch, err = defaultOrchestrator(repoRoot, deps, stderr)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "start: %v\n", err)
+			return protocol.ExitRuntimeError
+		}
+	}
+
 	env, err := session.Start(ctx, &session.StartOptions{
 		RepoRoot:     repoRoot,
 		HomeDir:      deps.HomeDir,
 		BaseRef:      *baseRef,
 		SpecPath:     *specPath,
 		NoExecVerify: *noExecVerify,
-		Orchestrator: deps.Orchestrator,
+		Orchestrator: orch,
 		NoTelemetry:  deps.NoTelemetry,
 		Stderr:       stderr,
 		Now:          deps.Now,
