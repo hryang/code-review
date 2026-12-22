@@ -136,14 +136,14 @@ concurrency: 4
 lead_reviewer:
   runner: agy
   model: ""
-  timeout: 120s
+  timeout: 300s
 lenses:
   spec:
     enabled: true
     axis_focus: spec
     sandbox_mode: repo-read-only
     runner: agy
-    timeout: 90s
+    timeout: 300s
     # Optional: opt in to an external skill or custom command (orthogonal)
     # skill: code-review
     # command: ["custom-cli", "-p"]
@@ -155,7 +155,7 @@ lenses:
   verification:
     enabled: true
     sandbox_mode: ephemeral-worktree-exec
-    timeout: 90s
+    timeout: 300s
 telemetry:
   enabled: true
   max_file_bytes: 20971520

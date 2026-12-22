@@ -660,6 +660,45 @@ func TestOrchestratorVerificationSkippedWhenNilOrFlagged(t *testing.T) {
 	}
 }
 
+func TestStartRound1AllLensesFailedIncludesDetails(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("pkg/a.go", []byte("package pkg\n"))
+	f.CommitAll("seed")
+
+	sr := testutil.NewScriptedRunner()
+	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+		sr.OnRole(role, testutil.ScriptedResponse{
+			Err: context.DeadlineExceeded,
+		})
+	}
+	orch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir: f.HomeDir,
+		CRHome:  f.CRHome,
+		RunnerFactory: func(string) (protocol.Runner, error) {
+			return sr, nil
+		},
+		VerificationRunner: &fakeVerificationExecutor{err: errors.New("empty verification report")},
+		CacheRoot:          filepath.Join(t.TempDir(), "cache"),
+	})
+
+	_, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_all_fail",
+		BaseRef:      "HEAD~1",
+		NetDiff:      "diff --git a/pkg/a.go b/pkg/a.go\n",
+		ChangedFiles: []string{"pkg/a.go"},
+	})
+	if err == nil {
+		t.Fatal("expected error when all active review lenses fail")
+	}
+	msg := err.Error()
+	for _, want := range []string{"active review lens(es) failed", "standards/lens_timeout", "verification/lens_failed", "empty verification report"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error %q missing %q", msg, want)
+		}
+	}
+}
+
 func containsStr(slice []string, want string) bool {
 	for _, s := range slice {
 		if filepath.Clean(s) == filepath.Clean(want) {

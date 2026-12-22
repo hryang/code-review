@@ -165,7 +165,7 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	lensRuns := slices.Concat(prep.skippedSummaries, runSummaries)
 
 	if len(prep.runnable) > 0 && len(reports) == 0 {
-		return protocol.Round1Result{}, fmt.Errorf("all %d active review lens(es) failed", len(prep.runnable))
+		return protocol.Round1Result{}, formatAllLensesFailedError(len(prep.runnable), runWarnings)
 	}
 
 	leadOut, resumeToken, err := o.runLeadRound1(ctx, &req, prep, reports, lensRuns)
@@ -935,6 +935,22 @@ func existingSessionDirs(layout *statefs.Layout, sessionID string) []string {
 		return []string{dir}
 	}
 	return nil
+}
+
+func formatAllLensesFailedError(count int, warnings []protocol.Warning) error {
+	base := fmt.Sprintf("all %d active review lens(es) failed", count)
+	if len(warnings) == 0 {
+		return errors.New(base)
+	}
+	details := make([]string, 0, len(warnings))
+	for _, w := range warnings {
+		label := w.Code
+		if w.Lens != "" {
+			label = w.Lens + "/" + w.Code
+		}
+		details = append(details, fmt.Sprintf("[%s] %s", label, strings.TrimSpace(w.Message)))
+	}
+	return fmt.Errorf("%s: %s", base, strings.Join(details, "; "))
 }
 
 func appendExistingDir(dirs []string, extra string) []string {

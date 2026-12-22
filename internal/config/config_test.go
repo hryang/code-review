@@ -33,7 +33,7 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Concurrency != 4 {
 		t.Fatalf("Concurrency = %d, want 4", cfg.Concurrency)
 	}
-	if cfg.LeadReviewer.Runner != "agy" || cfg.LeadReviewer.Timeout.Std() != 120*time.Second {
+	if cfg.LeadReviewer.Runner != "agy" || cfg.LeadReviewer.Timeout.Std() != 300*time.Second {
 		t.Fatalf("unexpected LeadReviewer defaults: %+v", cfg.LeadReviewer)
 	}
 	if !cfg.Telemetry.Enabled || cfg.Telemetry.MaxFileBytes != 20971520 {

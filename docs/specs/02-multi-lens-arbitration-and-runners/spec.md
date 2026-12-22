@@ -69,7 +69,7 @@
   - 第 2..N 轮增量复核与重度改写终审：由有状态的 **Lead Reviewer**（优先利用底层 `Runner` 会话恢复标识，同时携带完整结构化未决账本、`Round Delta Diff` 与最新 `Net Diff`）直接完成，不在第 2..N 轮重复拉起全部外部重型 **Review Lens**。
 - **双模安全沙箱与隔离快照实证（Empirical Verification Sandbox）契约**：
   - `Runner` 支持两种工作区沙箱级别：**原仓库严格只读级（`repo-read-only`）**（用于所有静态 **Review Lens** 与 **Lead Reviewer**）与**临时快照副本隔离可写级（`ephemeral-worktree-exec`）**（专用于 `verification` 实证透镜）。
-  - `ephemeral-worktree-exec` 执行流程：从当轮已捕获的快照 `TreeSHA` 将代码树导出至系统临时目录下的会话专属一次性目录（按需对原仓库被忽略的本地只读依赖目录建立只读引用并复用本机语言构建缓存）；将子进程的工作目录绑定至该临时目录，开启操作系统无外网且仅该临时目录可写的沙箱策略（如 `codex exec -C <tmp_dir> -s workspace-write` 或绑定临时工作区的 `agy --sandbox`），赋予独立超时预算（默认 `90s`），允许编译受影响包、执行测试及编写临时证伪探针；若因缺失外部服务无法执行则输出 `env_unavailable` 优雅降级说明；调用结束后在 `defer` 中彻底销毁该临时副本目录。
+  - `ephemeral-worktree-exec` 执行流程：从当轮已捕获的快照 `TreeSHA` 将代码树导出至系统临时目录下的会话专属一次性目录（按需对原仓库被忽略的本地只读依赖目录建立只读引用并复用本机语言构建缓存）；将子进程的工作目录绑定至该临时目录，开启操作系统无外网且仅该临时目录可写的沙箱策略（如 `codex exec -C <tmp_dir> -s workspace-write` 或绑定临时工作区的 `agy --sandbox`），赋予独立超时预算（默认 `300s`），允许编译受影响包、执行测试及编写临时证伪探针；若因缺失外部服务无法执行则输出 `env_unavailable` 优雅降级说明；调用结束后在 `defer` 中彻底销毁该临时副本目录。
   - 支持两种输出模式请求：**原生文本报告模式**（供 **Review Lens** 使用）与**严格 JSON Schema 模式**（供 **Lead Reviewer** 使用）。
   - 支持 `ReadOnlyDirs` 参数：在 `agy` 与 `codex` 驱动层映射为只读 `--add-dir` 挂载列表，确保透镜可按需懒加载读取 `checklist.md`、`references/**` 与伴生原则文件。
   - `agy` 与 `codex` 驱动均禁用无关斜杠命令干扰、通过标准输入传提示词、提取会话标识支持 **Lead Reviewer** 跨轮恢复，并为全部外部子进程启用独立进程组在超时或取消时整树级联回收。

@@ -62,7 +62,9 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 
 	agyMode := "plan"
 	if sandboxMode == protocol.SandboxEphemeralWorktreeExec {
-		agyMode = "accept-edits"
+		// accept-edits rejects run_command in headless -p= mode without a TTY;
+		// auto lets verification run tests/probes inside --sandbox.
+		agyMode = "auto"
 	}
 
 	// agy v1.6+ requires `-p=` with `--input-format stream-json --output-format stream-json`

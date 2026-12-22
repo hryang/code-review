@@ -350,6 +350,8 @@ func BuildLensPrompt(in *LensPromptInput) string {
 	b.WriteString("- Read-only workspace: do NOT edit, create, delete, or stage any files in the real repository.\n")
 	b.WriteString("- Single-process execution: do NOT spawn nested subagents or multi-model broadcasts.\n")
 	b.WriteString("- Use the provided snapshot patch (includes untracked files) and <cr_diff_manifest>; do NOT call private wrapper scripts or run raw git diff.\n")
+	b.WriteString("- Large-diff efficiency: when <cr_diff_manifest> lists >15 files or the snapshot patch exceeds ~1,500 lines, do NOT read the entire .patch file linearly chunk-by-chunk. Prioritize high-risk production source files from <cr_diff_manifest> and inspect them directly in parallel batches.\n")
+	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete all file/patch inspection in at most 5 tool-call turns by batching 8-12 parallel read_file or search calls per turn. When <cr_diff_manifest> lists >20 files, triage and audit the highest-risk production source files first and briefly note skipped low-risk test/doc files rather than reading 100+ files one by one. By turn 6 at the latest, call NO tools and output your complete Markdown review immediately.\n")
 	b.WriteString("- Output free-form Markdown findings with exact file paths, line numbers, and concrete source evidence. Do NOT wrap output in JSON.\n")
 	if in.Lens.AxisFocus != "" {
 		_, _ = fmt.Fprintf(&b, "- AXIS FOCUS LOCK: review ONLY the %q axis. Ignore findings belonging to other axes.\n", in.Lens.AxisFocus)
@@ -373,7 +375,9 @@ func BuildLensPrompt(in *LensPromptInput) string {
 	b.WriteString("\n<cr_execution_override>\n")
 	b.WriteString("- Headless read-only single-process review: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")
 	b.WriteString("- Do NOT spawn nested subagents or workflows (invoke_subagent, define_subagent, run_workflow).\n")
+	b.WriteString("- Do NOT call exit_plan_mode or enter_plan_mode; deliver your complete Markdown review directly in this turn.\n")
 	b.WriteString("- Do NOT edit, create, delete, or stage any files in the reviewed repository.\n")
+	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete all file/patch inspection in at most 5 tool-call turns by batching 8-12 parallel read_file or search calls per turn. When <cr_diff_manifest> lists >20 files, triage and audit the highest-risk production source files first and briefly note skipped low-risk test/doc files rather than reading 100+ files one by one. By turn 6 at the latest, call NO tools and output your complete Markdown review immediately.\n")
 	b.WriteString("- Output your review directly as free-form Markdown in your final message.\n")
 	b.WriteString("</cr_execution_override>\n")
 

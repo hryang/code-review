@@ -92,4 +92,47 @@ func TestBuildLensPromptExecutionOverride(t *testing.T) {
 			t.Errorf("expected both lens instructions and execution override:\n%s", prompt)
 		}
 	})
+
+	t.Run("includes hard turn budget inside execution override", func(t *testing.T) {
+		prompt := BuildLensPrompt(&LensPromptInput{
+			Lens: &lens.ResolvedLens{
+				ID:           "spec",
+				SkillContent: "# Spec Lens",
+			},
+		})
+		overrideIdx := strings.Index(prompt, "<cr_execution_override>")
+		if overrideIdx < 0 {
+			t.Fatalf("missing <cr_execution_override>")
+		}
+		if !strings.Contains(prompt[overrideIdx:], "HARD TURN BUDGET") {
+			t.Errorf("expected HARD TURN BUDGET inside execution override:\n%s", prompt[overrideIdx:])
+		}
+	})
+}
+
+func TestBuildLeadRound1PromptTruncatesLargeDiff(t *testing.T) {
+	smallDiff := "diff --git a/a.go b/a.go\n+ok\n"
+	smallPrompt := BuildLeadRound1Prompt(&LeadRound1PromptInput{
+		BaseRef: "main",
+		NetDiff: smallDiff,
+	})
+	if strings.Contains(smallPrompt, "diff truncated at 64 KiB") || !strings.Contains(smallPrompt, smallDiff) {
+		t.Fatalf("small diff should remain intact")
+	}
+
+	line := "+this is a moderately long diff line for truncation testing purposes\n"
+	largeDiff := strings.Repeat(line, (maxInlineDiffBytes/len(line))+50)
+	largePrompt := BuildLeadRound1Prompt(&LeadRound1PromptInput{
+		BaseRef: "main",
+		NetDiff: largeDiff,
+	})
+	if !strings.Contains(largePrompt, "diff truncated at 64 KiB") {
+		t.Fatalf("expected truncation notice for %d-byte diff", len(largeDiff))
+	}
+	if !strings.Contains(largePrompt, "Hard turn budget") {
+		t.Fatalf("expected hard turn budget rule in Lead Round 1 prompt")
+	}
+	if len(largePrompt) >= len(largeDiff) {
+		t.Fatalf("expected truncated prompt (%d) smaller than raw diff (%d)", len(largePrompt), len(largeDiff))
+	}
 }

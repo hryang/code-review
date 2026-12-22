@@ -309,8 +309,8 @@ func TestAgyRunnerEphemeralAndRawMarkdown(t *testing.T) {
 
 	capData := readCapture(t, capturePath)
 	modeIdx := slices.Index(capData.Args, "--mode")
-	if modeIdx < 0 || modeIdx+1 >= len(capData.Args) || capData.Args[modeIdx+1] != "accept-edits" {
-		t.Fatalf("expected --mode accept-edits, got %v", capData.Args)
+	if modeIdx < 0 || modeIdx+1 >= len(capData.Args) || capData.Args[modeIdx+1] != "auto" {
+		t.Fatalf("expected --mode auto, got %v", capData.Args)
 	}
 	fmtIdx := slices.Index(capData.Args, "--output-format")
 	if fmtIdx < 0 || fmtIdx+1 >= len(capData.Args) || capData.Args[fmtIdx+1] != "stream-json" {

@@ -29,11 +29,11 @@ const (
 	// DefaultConcurrency limits concurrent Review Lens executions.
 	DefaultConcurrency = 4
 	// DefaultLeadTimeout is the default timeout for Lead Reviewer invocations.
-	DefaultLeadTimeout = 120 * time.Second
+	DefaultLeadTimeout = 300 * time.Second
 	// DefaultLensTimeout is the default timeout for Review Lens invocations.
-	DefaultLensTimeout = 90 * time.Second
+	DefaultLensTimeout = 300 * time.Second
 	// DefaultVerificationTimeout is the default timeout for verification commands.
-	DefaultVerificationTimeout = 90 * time.Second
+	DefaultVerificationTimeout = 300 * time.Second
 	// DefaultRunner is the default external Agent CLI runner.
 	DefaultRunner = "agy"
 	// DefaultTelemetryMaxFileBytes rotates telemetry JSONL files at 20 MiB.

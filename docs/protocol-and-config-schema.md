@@ -68,7 +68,7 @@ concurrency: 4
 lead_reviewer:
   runner: agy                         # agy | codex
   model: ""                           # 空则沿用 Runner 默认模型
-  timeout: 120s
+  timeout: 300s
 lenses:
   spec:
     enabled: true
@@ -76,7 +76,7 @@ lenses:
     sandbox_mode: repo-read-only
     runner: agy
     model: ""
-    timeout: 90s
+    timeout: 300s
     # 默认使用内置静态去壳 vendored 基线（若存在 ~/.cr/lenses/<id>.md 则优先加载）。
     # skill 与 command 两个维度完全正交，可独立或组合配置：
     # skill: code-review              # 显式挂载外部 Skill 名称（.agents/skills/<name>）或直接文件路径
@@ -89,14 +89,14 @@ lenses:
   verification:
     enabled: true
     sandbox_mode: ephemeral-worktree-exec
-    timeout: 90s
+    timeout: 300s
   native_codex:                       # 示例：挂载原生只读评审子命令（command 单独使用）
     enabled: false
     command: ["codex", "review"]
 verification:
   test_cmd: ""                        # 可选显式覆盖测试命令
   env: {}                             # 可选只读测试环境变量
-  timeout: 90s
+  timeout: 300s
 telemetry:
   enabled: true
   max_file_bytes: 20971520            # 20 MiB

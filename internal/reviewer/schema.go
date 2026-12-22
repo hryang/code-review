@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
 )
+
+const maxInlineDiffBytes = 64 * 1024
 
 // LeadRound1JSONSchema is the canonical JSON Schema enforced on Lead Reviewer
 // Round 1 arbitration output (docs/protocol-and-config-schema.md Section 5).
@@ -161,6 +164,7 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	b.WriteString("5. Logic, behavior, concurrency, security defects, and critical test gaps MUST set requires_verification: true.\n")
 	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, drop the finding from new_findings and record it in suppressed_by_precedent.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
+	b.WriteString("8. Hard turn budget: rely primarily on <lens_reports> and <net_diff>; use at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output the JSON object immediately.\n")
 
 	if allDocs := in.CanonicalDocs.All(); len(allDocs) > 0 {
 		b.WriteString("\n<canonical_docs>\n")
@@ -199,9 +203,10 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	}
 	b.WriteString("</lens_reports>\n")
 
+	netDiff := truncateDiffForPrompt(in.NetDiff, maxInlineDiffBytes)
 	b.WriteString("\n<net_diff>\n")
-	b.WriteString(in.NetDiff)
-	if !strings.HasSuffix(in.NetDiff, "\n") {
+	b.WriteString(netDiff)
+	if !strings.HasSuffix(netDiff, "\n") {
 		b.WriteByte('\n')
 	}
 	b.WriteString("</net_diff>\n")
@@ -272,13 +277,28 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	}
 	b.WriteString("</delta_diff>\n")
 
+	netDiff := truncateDiffForPrompt(req.NetDiff, maxInlineDiffBytes)
 	b.WriteString("\n<net_diff>\n")
-	b.WriteString(req.NetDiff)
-	if req.NetDiff != "" && !strings.HasSuffix(req.NetDiff, "\n") {
+	b.WriteString(netDiff)
+	if netDiff != "" && !strings.HasSuffix(netDiff, "\n") {
 		b.WriteByte('\n')
 	}
 	b.WriteString("</net_diff>\n")
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()
+}
+
+func truncateDiffForPrompt(diff string, maxBytes int) string {
+	if len(diff) <= maxBytes || maxBytes <= 0 {
+		return diff
+	}
+	cut := strings.LastIndexByte(diff[:maxBytes], '\n')
+	if cut <= 0 {
+		cut = maxBytes
+		for cut > 0 && !utf8.RuneStart(diff[cut]) {
+			cut--
+		}
+	}
+	return diff[:cut] + fmt.Sprintf("\n... [diff truncated at 64 KiB (%d bytes total); inspect workspace files in at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output JSON immediately]\n", len(diff))
 }

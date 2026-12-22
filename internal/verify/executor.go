@@ -170,10 +170,11 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 	b.WriteString("\n[NON-INTERACTIVE EPHEMERAL SANDBOX DISCIPLINE]\n")
 	b.WriteString("- Automated headless empirical verification inside an isolated disposable copy of the snapshot tree.\n")
 	b.WriteString("- Do NOT ask the user questions, do NOT spawn nested subagents, and do NOT access external networks.\n")
-	b.WriteString("- Stay strictly within the 90s execution budget by following the 3-step discipline:\n")
-	b.WriteString("  1. Run narrow impacted baseline tests from <cr_test_topology> (never default to repo-wide `go test ./...`).\n")
+	b.WriteString("- Stay strictly within the execution timeout budget by following the 3-step discipline:\n")
+	b.WriteString("  1. Run narrow impacted baseline tests from <cr_test_topology> (never default to repo-wide `go test ./...`; when >6 packages are listed, prioritize the highest-risk newly added/changed production packages first).\n")
 	b.WriteString("  2. Audit newly added or modified tests (principle-prove-it-works): catch always-true assertions or fake mocks that bypass the logic under test.\n")
 	b.WriteString("  3. Write and execute a minimal adversarial probe (interrogate): ONLY findings proven by a real failing command with output/stack trace survive; discard suspicions that pass.\n")
+	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete baseline tests, test-authenticity check, and at most 1 minimal repro probe in at most 4 tool-call turns. When <cr_test_topology> lists >5 packages, run fast CGO_ENABLED=0 go test (omit repo-wide -race; apply -race only to 1-2 concurrency-critical packages) so commands finish in <15s. By turn 5 at the latest, call NO tools and output your final Markdown verification report immediately.\n")
 	b.WriteString("- If external infrastructure (DB, Docker, network) prevents running tests, output:\n")
 	b.WriteString("  VERIFICATION_STATUS: env_unavailable (<reason>)\n")
 	b.WriteString("- Output free-form Markdown evidence (failing command, output/stack trace, expected vs actual). Do NOT wrap output in JSON.\n")
@@ -215,5 +216,12 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 		b.WriteString(strings.TrimSpace(req.Lens.SkillContent))
 		b.WriteString("\n</cr_lens_instructions>\n")
 	}
+
+	b.WriteString("\n<cr_execution_override>\n")
+	b.WriteString("- Headless single-process verification: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")
+	b.WriteString("- Do NOT spawn nested subagents or workflows (invoke_subagent, define_subagent, run_workflow).\n")
+	b.WriteString("- Do NOT call exit_plan_mode or enter_plan_mode; deliver your complete Markdown verification report directly in this turn.\n")
+	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete baseline tests, test-authenticity check, and at most 1 minimal repro probe in at most 4 tool-call turns. When <cr_test_topology> lists >5 packages, run fast CGO_ENABLED=0 go test (omit repo-wide -race; apply -race only to 1-2 concurrency-critical packages) so commands finish in <15s. By turn 5 at the latest, call NO tools and output your final Markdown verification report immediately.\n")
+	b.WriteString("</cr_execution_override>\n")
 	return b.String()
 }
