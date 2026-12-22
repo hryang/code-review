@@ -81,6 +81,12 @@ lenses:
     # skill 与 command 两个维度完全正交，可独立或组合配置：
     # skill: code-review              # 显式挂载外部 Skill 名称（.agents/skills/<name>）或直接文件路径
     # command: ["custom-cli", "-p"]   # 自定义执行器进程（不配 skill 时为独立原生审查命令，配 skill 时经 stdin 传 <cr_lens_instructions>）
+  architecture:
+    enabled: true
+    always: false                     # false 时基于 4 类确定性结构信号自动激活
+    paths: []
+    sandbox_mode: repo-read-only
+    timeout: 300s
   security:
     enabled: true
     always: false                     # false 时仅在命中 paths 敏感 Glob 时激活
@@ -203,7 +209,7 @@ telemetry:
 
 直接序列化 `internal/eval.SuiteReport`：
 `{ schema_version, total_cases, passed_cases, failed_cases, recall, exec_probe_recall, clean_zero_blocking, hollow_rebuttal_rejection, delta_scope_lock_clean, adr_rebuttal_acceptance, precedent_ablation_suppression, precedent_rule_hit_rate, learn_noise_rejection, learn_consensus_recall, learn_scope_tightness, learn_closed_loop_lift, avg_rounds, total_duration_ms, thresholds, baseline, results, gate_failures, passed }`
-- `--subset` 合法值：`"positive"` | `"negative"` | `"adversarial"` | `"ablation"` | `"learn"`
+- `--subset` 合法值：`"positive"` | `"negative"` | `"adversarial"` | `"ablation"` | `"learn"` | `"architecture"`
 - 退出码：`passed: true` → `0`；`passed: false` → `10`；运行错误 → `1`
 
 ### 4.6 `cr learn` 系列 `--json`（Spec 08；`precedent` 为隐藏兼容别名）

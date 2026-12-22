@@ -11,6 +11,7 @@
 1. **领域概念变更**：引入新领域概念或调整既有概念边界前，必须先更新 [GLOSSARY.md](./GLOSSARY.md)（保持纯领域定义，严禁混入实现细节）。
 2. **架构取舍变更**：满足“难以逆转、无上下文会困惑、真实权衡”的架构变化，必须先新增或替换 [docs/adr/](./docs/adr/) 中的 ADR，并同步更新 [docs/architecture-blueprint.md](./docs/architecture-blueprint.md)。
 3. **功能与行为契约变更**：任何新功能或对外协议（CLI 子命令、标志位、退出码、JSON Schema、`~/.cr/` 文件格式与 `config.yaml` 键树）变更前，必须先在 `docs/specs/<feature-slug>/spec.md` 完成或更新正式规格说明书（可通过 `/to-spec` 生成，再经 `/to-tickets` 在 `.scratch/<feature-slug>/issues/` 拆解垂直切片执行），跨模块共享的 JSON 字段、状态枚举与 `config.yaml` 键树以 [docs/protocol-and-config-schema.md](./docs/protocol-and-config-schema.md) 为准。无对应 Spec / ADR 支撑的功能或架构变更在代码评审中视为 `Blocking` **Finding**。
+4. **架构与方案前置自证伪**：撰写新 `Spec`、`ADR` 或重大结构性设计方案定稿前，必须遵循 [docs/agents/architecture-falsification.md](./docs/agents/architecture-falsification.md)（《四平面架构证伪与不动点收敛》唯一真相源），对草稿完成 `P1–P4` 反例证伪与高危补丁（`Reset`/`Cache`/`Shard`/`Cap`）二阶增量重检，并在 `Spec` 末尾附 3～6 行 **《自证伪回执》**。
 
 ---
 
