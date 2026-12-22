@@ -39,6 +39,8 @@ func runStart(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 		SpecPath:     *specPath,
 		NoExecVerify: *noExecVerify,
 		Orchestrator: deps.Orchestrator,
+		NoTelemetry:  deps.NoTelemetry,
+		Stderr:       stderr,
 		Now:          deps.Now,
 	})
 	if err != nil {
