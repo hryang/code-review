@@ -70,4 +70,4 @@
 ## Further Notes
 
 - 本规格直接落实 [ADR-0006](../../adr/0006-go-static-binary-with-decoupled-skill-stub.md)（纯静态 Go 二进制配合版本解耦的双向 Stub Skill 分发）与 [ADR-0007](../../adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md)（构建期升级内置上游 SOTA `SKILL.md` 快照前必须通过本规格定义的离线黄金评测集门禁）。
-- 至此，**Phase 1 MVP** 的全部功能与架构均已具备一一对应的正式设计规格（**Spec 01 ～ Spec 04**），后续可直接通过 `/to-tickets` 将各规格拆解为带阻塞依赖边的垂直切片工单逐步实施。
+- 至此，**Phase 1 MVP** 的全部功能与架构均已具备一一对应的正式设计规格（**Spec 01 ～ Spec 05**），后续可直接通过 `/to-tickets` 将各规格拆解为带阻塞依赖边的垂直切片工单逐步实施。

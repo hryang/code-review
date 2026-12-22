@@ -76,19 +76,22 @@
 - **三级挂载解析优先级（运行期全程零联网）**：
   1. **业务仓显式定制**：`<repo>/.review/lenses/*.md` 或 `<repo>/.agents/skills/<skill-name>/SKILL.md`（支持按 `paths` Glob 按需激活、配置异构 `runner`/`model`，或显式锁定 `source: vendored`）；
   2. **本机外部已装 SOTA Skill**：`~/.agents/skills/<skill-name>/SKILL.md`（直接复用开发者通过标准 `npx skills add/update` 安装维护的原版 `SKILL.md` 及同目录附属引用文件；同时支持挂载 `codex review` 等原生 CLI 只读评审命令）；
-  3. **二进制内置 Vendored 快照兜底**：`cr` 在构建发版期同步上游 MIT 开源 SOTA Skill（锁定精确 Commit SHA 并保留许可证署名，经 L4 离线黄金评测集门禁验证不退化后静态嵌入二进制），确保裸机零配置开箱即用。
-- **非交互只读执行信封（Non-Interactive Envelope）**：为原封不动复用面向交互式对话编写的外部 `SKILL.md`，`cr` 在外层注入薄上下文信封——直接提供 `cr` 私有索引快照补丁与已解析的 `Spec` 路径（无规格源时自动跳过 `spec` 维度），强制声明“无头只读模式：严禁反问用户、严禁修改工作区、在当前隔离进程内直接完成审查而不套娃派生嵌套子 Agent”，且**不向透镜强加 JSON Schema**，保留原版 Skill 最佳自由 Markdown 推理表现。
+  3. **二进制内置静态去壳快照兜底**：`cr` 在构建发版期同步上游开源 SOTA Skill（锁定精确 Commit SHA、保留许可证署名、执行**静态去壳留核（Shell-Stripped Vendoring）**并经离线黄金评测集门禁验证不退化后静态嵌入二进制），确保裸机零配置开箱即用。
+- **确定性上下文包、测试拓扑预编译与双轨执行信封**：
+  - `cr` 顶层引擎在拉起透镜前统一预编译 `<cr_context>`（私有快照补丁路径、含未追踪新文件的 `<cr_diff_manifest>`、四级全仓广谱嗅探的规格路径、本仓规范与命中路径 **Precedent**、Linter 清单、行级焦点区间及项目形态与信任边界摘要）以及供实证透镜使用的窄作用域 `<cr_test_topology>`；
+  - 将透镜附属的 `checklist.md`、`references/**/*.md` 与伴生原则文件解包/定位至只读目录并通过 `Runner` 的 `--add-dir` 挂载，保留模型按需 `read_file` 懒加载查阅能力而不撑爆 `stdin`；
+  - 内置快照已完成静态去壳，而用户本机 `~/.agents/skills/` 直挂的未去壳原版 `SKILL.md` 由 `cr` 在运行期包裹**外层非交互覆盖信封**（支持 `axis_focus` 子轴聚焦，禁止反问用户、禁止修改工作区、禁止套娃派生子进程），并由 `cr lens list` 提供静态兼容性体检告警。透镜侧**不强加 JSON Schema**，保留原版 Skill 最佳自由 Markdown 推理表现。
 
 #### 严格 1:1 原版上游 SOTA 透镜基线与隔离快照实证沙箱
 
 | 透镜标识 | 1:1 上游 SOTA Skill（及许可证） | 核心关注点与调度/降级规则 |
 | :--- | :--- | :--- |
-| `spec` | `mattpocock/skills` → `code-review` *(Spec 子任务, MIT)* | 需求遗漏、范围蔓延、语义实现偏差；按 `--spec` → `docs/|specs/` → Issue 查找，**无规格源时优雅跳过** |
-| `standards` | `mattpocock/skills` → `code-review` *(Standards 子任务, MIT)* | 本仓成文规范违例 + 12 类 Fowler 代码异味；本仓规范覆盖基线，跳过 Linter/编译器已强制项 |
-| `correctness` | `garrytan/gstack` → `review` *(MIT，或并挂 `codex review`)* | 生产级逻辑/并发/状态机缺陷、SQL/数据一致性与关键测试覆盖缺口；只读探查上下游调用链 |
-| `simplification` | `getsentry/skills` → `code-simplifier` *(Apache-2.0)* | 只读审视过度复杂控制流、投机性抽象与冗余代码 |
-| `verification` | `backnotprop/pstack` → `correct` *(MIT)* | **隔离快照沙箱动手实证**：在 `/tmp` 物化的 `TreeSHA` 临时副本中编译、跑关联测试并编写对抗性探针证伪（支持 `--no-exec-verify` 跳过；缺外部环境时优雅降级 `env_unavailable`） |
-| `security` | `getsentry/skills` → `security-review` *(Apache-2.0)* | 证据驱动安全与可利用路径审计（鉴权/IDOR/注入/密钥）；默认触及敏感路径自动激活（或配置常驻开启） |
+| `spec` | `mattpocock/skills` → `code-review` *(Spec 子轴, MIT)* | 四级**全仓广谱规格嗅探**（`--spec` → 同分支随改设计文档 → 全仓任意目录 `*.md` 文件名/Frontmatter/H1 匹配分支或提交引用）；无规格源时跳过并输出 `spec_source_not_found` 显式告警与 `--spec` / `/to-spec` 引导，绝不看代码反推假规格 |
+| `standards` | `mattpocock/skills` → `code-review` *(Standards 子轴, MIT)* | 预注入本仓成文规范、命中路径的 `rule`/`exemption` **Precedent** 与 Linter 清单；违反成文规范/`Precedent` 为 `Blocking`，纯 12 类 Fowler 基线异味定为 `Advisory` |
+| `correctness` | `garrytan/gstack` → `review` *(MIT，含 `--add-dir` 挂载 `checklist.md`，或并挂 `codex review`)* | `<cr_diff_manifest>` 接管范围分析，结合提交/规格意图与命中 `rule` **Precedent** 只读探查上下游调用链与测试缺口 |
+| `simplification` | `DietrichGebert/ponytail` → `ponytail-review` + `ponytail` *(MIT)* | 全栈（前后端）反过度工程只读审计（复用仓内既有代码/后端标准库/前端原生平台能力、拦截无必要新依赖、严守“Lazy, Not Sloppy”安全错误处理底线，服从 `Spec` 需求边界，默认定为 `Advisory`） |
+| `verification` | `backnotprop/pstack` → `interrogate` + `principle-prove-it-works` *(MIT)* | **隔离快照沙箱动手证伪**：注入 `<cr_test_topology>` 受影响窄测试目标与行为契约，在 `/tmp` `TreeSHA` 副本中跑窄单测、审假断言并写对抗探针证伪（仅真实运行报错存活；支持 `--no-exec-verify` 跳过与 `env_unavailable` 降级） |
+| `security` | `getsentry/skills` → `security-review` *(Apache-2.0，含 `--add-dir` 挂载 `references/**`)* | 注入**项目形态与信任边界摘要**及敏感路径/依赖变更高亮，按语言懒加载参考手册执行 `Source → Sink` 可达性审计 |
 
 - **双模安全沙箱约束**：静态透镜与 **Lead Reviewer** 在原仓库严格 `read-only` 沙箱下运行；唯独 `verification` 实证透镜将工作目录指向从当轮 `TreeSHA` 导出的一次性 `/tmp/cr-verify-<session>-r<k>/` 副本（按需只读复用本地依赖与构建缓存），开启**禁外网、仅该 `/tmp` 副本可写**的内核沙箱（如 `codex exec -C <tmp> -s workspace-write`），单轮结束即销毁副本，确保开发者真实工作区 100% 零改动。
 - **`Lead Reviewer` 归一化、冲突消解与分级硬边界**：
@@ -157,9 +160,11 @@ created_at: 2026-12-22
 ```go
 type RunRequest struct {
     Role         string          // "lens:spec" | "lens:correctness" | "lead_reviewer" ...
-    WorkDir      string          // 被审业务仓库根目录（只读沙箱执行）
-    Prompt       string          // 组装完毕的评审上下文与指令
-    JSONSchema   json.RawMessage // 可选：Lead Reviewer 强制结构化 Schema；原版 Skill 透镜允许原生 Markdown 输出
+    WorkDir      string          // 被审业务仓库根目录（静态只读）或 /tmp 一次性快照副本目录（实证可写）
+    SandboxMode  string          // "repo-read-only" | "ephemeral-worktree-exec"
+    ReadOnlyDirs []string        // 通过 --add-dir 只读挂载的透镜 references/ 资产目录、伴生原则目录与会话补丁目录
+    Prompt       string          // 组装完毕的 <cr_context> / 评审上下文与指令（经 stdin 传递）
+    JSONSchema   json.RawMessage // 可选：Lead Reviewer 强制结构化 Schema；Review Lens 允许原生 Markdown 输出
     ResumeToken  string          // 可选：Lead Reviewer 跨轮会话恢复标识
     Model        string          // 可选：覆盖指定模型
     Timeout      time.Duration
@@ -239,7 +244,7 @@ type RunRequest struct {
 | 阶段 | 核心交付物 | 验收门槛（Pass 条件） |
 | :--- | :--- | :--- |
 | **Phase 1.1：底座与快照层** | Go 1.27 工程骨架、`.review/` 目录管理、`GIT_INDEX_FILE` + `git write-tree` 隐式快照与 Net/Delta Diff 计算 | 在含已提交+未暂存+新文件的工作区连续打 6 轮快照，用户真实 `.git/index` 与 `HEAD` 零改动，增量 Diff 精确到行 |
-| **Phase 1.2：Runner 与多透镜初审** | `agy` + `codex` 只读 `Runner`、规范层与 **Precedent** 加载器、内置四维 **Review Lens** 并行调度、`Lead Reviewer` 首轮仲裁 | 双 Runner 异构互审跑通；无 Spec 时自动跳过 `spec` 透镜；本仓规范与 **Precedent** 准确压制冲突的通用 Smell |
+| **Phase 1.2：Runner 与多透镜初审** | `agy` + `codex` 只读 `Runner`、规范层与 **Precedent** 加载器、内置 6 路 SOTA **Review Lens**（含 `--add-dir` 挂载与 `/tmp` 快照隔离实证沙箱）并行调度、`Lead Reviewer` 首轮仲裁 | 双 Runner 异构互审跑通；无规格源时跳过 `spec` 并输出 `spec_source_not_found` 告警；本仓规范与 **Precedent** 准确压制冲突的通用 Smell |
 | **Phase 1.3：5+ 轮状态机与沉淀闭环** | `cr start/reply/status/resolve/precedent`、验证证据门禁、增量锁、单点停滞熔断、终态归因落盘、`cr guide` + `cr skill setup` | 跑通 5+ 轮分批渐进修复直至 `APPROVED`；连续 2 次无效抗辩准确触发 `ESCALATED` 并经 `cr resolve` 沉淀为新 **Precedent** |
 | **Phase 1.4：黄金离线评测基线** | `internal/eval` 跑分器与最小黄金样本集（正样本、干净负样本、3 组多轮对抗剧本、判例消融样本） | 干净负样本零阻塞通过率 100%，无证据空头抗辩驳回率 100%，判例消融后目标豁免误报归零 |
 | **Phase 2：全渠道分发与生态演进** | GoReleaser 流水线（GitHub Releases / `install.sh` / Homebrew / npm 壳包）、`cr stats`、`cr eval`、`cr learn --from-prs`、`cr promote/doctor` | 单 Tag 自动产出全平台二进制与安装包；业务仓库可独立运行 `cr stats` 与历史 PR 判例挖掘 |

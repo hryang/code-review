@@ -13,8 +13,8 @@
 ## Solution
 
 构建“**原版 SOTA `SKILL.md` 三级零联网直挂（含非交互只读信封） + 有状态 `Lead Reviewer` 结构化归一化与本仓优先仲裁 + 可插拔本机无头只读 Agent CLI `Runner`**”体系：
-- **Review Lens** 直接以标准 `SKILL.md` 目录（及 `codex review` 等原生只读 CLI 命令）作为一等公民挂载源：运行期全程零联网，按“业务仓库透镜配置 > 本机 `.agents/skills/` 已装外部 SOTA Skill > 二进制内置的构建期评测锁定版开源快照”三级链路自动解析，并提供 `cr lens list` 透明检视来源与 `source: vendored` 一键锁回稳定内置版。
-- 在挂载层为原版 `SKILL.md` 包裹**非交互只读执行信封**（预注入 `cr` 私有索引快照补丁与已解析的 `Spec` 路径、禁止反问用户、禁止写文件、压平嵌套子进程派生），**不向透镜强加 JSON Schema**，让原版 SOTA Skill 以原生自由 Markdown 发挥完整多步代码探查与推理实力。
+- **Review Lens** 直接以标准 `SKILL.md` 目录（及 `codex review` 等原生只读 CLI 命令）作为一等公民挂载源：运行期全程零联网，按“业务仓库透镜配置 > 本机 `.agents/skills/` 已装外部 SOTA Skill > 二进制内置的构建期静态去壳锁定版开源快照”三级链路自动解析，并提供 `cr lens list` 透明检视来源与外部兼容性体检提示，支持 `source: vendored` 一键锁回稳定内置版。
+- 由 `cr` 顶层引擎统一预编译结构化 `<cr_context>` 与窄作用域 `<cr_test_topology>` 上下文包，并通过 `Runner` 的 `--add-dir`（`ReadOnlyDirs`）将透镜附属 `references/` 知识树、伴生原则目录与快照补丁以只读方式挂载，避免撑爆 `stdin`；针对外部未去壳 `SKILL.md` 额外包裹**非交互只读覆盖信封**（支持 `axis_focus` 子轴约束、禁止反问用户、禁止写文件、压平嵌套子进程派生），**不向透镜强加 JSON Schema**，让各透镜以原生自由 Markdown 发挥完整多步代码探查与推理实力。
 - 由有状态的 **Lead Reviewer** 统一消费各透镜原生 Markdown 报告，结合本仓显式规范与匹配的 **Precedent**，按“**本仓显式规范与 Precedent > Spec 需求规格 > 通用最佳实践与异味基线**”消解冲突、去重分级，归一化为携带确凿源码证据（`evidence`）的严格 `Finding` JSON，并通过 `agy` / `codex` 只读 `Runner`（支持异构模型路由）主导第 2..N 轮收敛。
 
 ## User Stories
@@ -23,11 +23,11 @@
 2. 作为人类开发者，我希望每个 **Review Lens** 都严格遵循 `1 Lens = 1 单一原版上游 SOTA Skill`（零跨仓缝合），且在全新裸机上开箱内置经过评测锁定的互补开源 SOTA 快照阵容（常驻 `spec` 与 `standards` 双轴、`correctness`、`simplification`、`verification`，外加按敏感路径或配置激活的 `security`），以便既有清晰的 `.agents/skills/<name>/` 1:1 目录覆盖语义又零前置配置可用。
 3. 作为人类开发者，我希望内置于 `cr` 二进制的上游开源 Skill 快照仅在 `cr` 自身构建发版期同步（锁定精确上游提交哈希、保留开源许可证署名并通过离线黄金评测集门禁验证），运行期 `cr` 绝不隐式联网下载外部提示词，以便杜绝运行时网络依赖与上游突发变更导致的线上质量漂移。
 4. 作为人类开发者，我希望当本机某个外部升级后的 Skill 出现表现异常时，能在配置中将该 **Review Lens** 显式指定为 `source: vendored` 一键锁回二进制内置的已验证快照版本，以便立即恢复稳定评审表现。
-5. 作为人类开发者，我希望运行 `cr lens list`（支持可读文本与 `--json`）能清楚看到当前仓库将激活哪些 **Review Lens**、适用路径范围、绑定的 `Runner`/模型以及每个透镜实际命中的来源层级（业务仓定制、本机外部 `.agents/skills/` 或内置锁定快照），以便排查配置一目了然。
+5. 作为人类开发者，我希望运行 `cr lens list`（支持可读文本与 `--json`）能清楚看到当前仓库将激活哪些 **Review Lens**、适用路径范围、绑定的 `Runner`/模型、每个透镜实际命中的来源层级（业务仓定制、本机外部 `.agents/skills/` 或内置静态去壳快照）以及外部未去壳 Skill 的静态兼容性体检告警，以便排查配置一目了然。
 6. 作为人类开发者，我希望能在配置中将 `codex review` 等原生只读 CLI 评审子命令也直接挂载为一路 **Review Lens**，将其原生评审文本交由 **Lead Reviewer** 一并汇总仲裁，以便充分利用各编码工具自带的专用审查能力。
-7. 作为 **Author Agent**，我希望当被挂载的原版外部 `SKILL.md` 内部含有“未指定基准则询问用户”、“找不到规格则询问用户”或“自行调用 `git diff`”等交互式指令时，`cr` 的外层非交互执行信封能自动预喂入当前会话的私有快照补丁与规格定位结论并禁止任何反问，以便无头运行永不挂起且完整覆盖未追踪新文件。
-8. 作为人类开发者，我希望当被挂载的原版外部 `SKILL.md` 属于内部会要求派生多个子智能体的编排型 Skill 时，执行信封明确约束其在当前隔离进程内直接依据审查准则产出报告、禁止套娃派生嵌套子进程，以便防止多透镜并发时产生失控的进程裂变。
-9. 作为 **Author Agent**，我希望当工作区变更不存在任何关联规格文档（未传 `--spec` 且分支/提交未匹配仓库规格文件或工单）时，负责 `spec` 维度的 **Review Lens** 自动优雅跳过并在会话摘要中注明跳过原因，以便绝不凭空脑补需求。
+7. 作为 **Author Agent**，我希望当被挂载的原版外部 `SKILL.md` 内部含有“未指定基准则询问用户”、“找不到规格则询问用户”或“自行调用 `git diff` / 私有辅助脚本”等交互式外壳指令时，`cr` 的外层非交互覆盖信封能自动预喂入当前会话的 `<cr_context>` 快照补丁、变更清单与规格定位结论并禁止任何反问，以便无头运行永不挂起且完整覆盖未追踪新文件。
+8. 作为人类开发者，我希望当被挂载的原版外部 `SKILL.md` 属于内部会要求派生多个子智能体或多模型并发广播的编排型 Skill 时，执行信封明确约束其在当前隔离进程内直接依据审查准则产出报告（并支持 `axis_focus` 聚焦单一子轴）、禁止套娃派生嵌套子进程，以便防止多透镜并发时产生失控的进程裂变。
+9. 作为 **Author Agent**，我希望 `cr` 先执行四级全仓广谱规格嗅探（显式 `--spec`/配置 → 当轮随改设计文档 → 全仓任意目录 `*.md` 按文件名/Frontmatter/H1 匹配分支或提交引用）；仅当确无任何规格源时跳过 `spec` **Review Lens**，并在终端摘要与 `--json` 的 `warnings` 中显式输出 `spec_source_not_found` 告警及 `--spec` / `/to-spec` 补齐引导，绝不静默跳过或看代码反推假规格。
 10. 作为人类开发者，我希望每个挂载外部 `SKILL.md` 的 **Review Lens** 无需被强加严格的 JSON Schema 输出约束，而是自由完成多步只读代码库探查（查阅上下游调用方、类型定义与测试文件）并按该 Skill 原生报告结构输出深度分析，以便彻底避免格式冲突压制大模型推理深度。
 11. 作为人类开发者，我希望所有静态 **Review Lens** 与 **Lead Reviewer** 子进程在原业务仓库严格执行只读沙箱策略（严禁写入、删除或暂存开发者真实工作区任何文件），且主动屏蔽宿主无关斜杠命令的自动展开干扰，以便确保真实工作区 100% 零篡改且透镜边界纯净。
 12. 作为人类开发者，我希望在业务仓库 `.review/lenses/` 中仍能用带 YAML Frontmatter（名称、支持 `**` 的适用文件路径 Glob、启用开关、指定挂载外部 `skill` 名称或内联清单、专属 `Runner`/模型）的 Markdown 文件新增或覆盖领域专属 **Review Lens**，且仅当变更触及匹配路径时按需激活，以便低成本扩展业务模块规则。
@@ -38,19 +38,19 @@
 17. 作为人类开发者，我希望零额外 API Key 配置即可直接复用本机已登录的 `agy` 与 `codex` CLI 作为 `Runner`，并支持在配置中为不同 **Review Lens** 与 **Lead Reviewer** 分别指定异构 `Runner` 或模型，以便打破同源模型盲区。
 18. 作为人类开发者，我希望所有发往外部 `Runner` 的提示词、原版 `SKILL.md` 内容与大体积 Diff 一律通过 `stdin` 管道或会话只读文件传递（绝不拼入 `argv`），且子进程按独立进程组管理并在超时或中断时整树级联清理，以便杜绝参数超限崩溃与后台孤儿进程残留。
 19. 作为人类开发者，我希望并发运行的多个 **Review Lens** 中若有单个非全部透镜超时或异常退出，系统记录 `warnings` 降级提示并用其余成功透镜继续交给 **Lead Reviewer** 完成仲裁；仅当所有激活透镜均失败或 **Lead Reviewer** 结构化校验（含一次自动格式修正重试）失败时才以退出码 `1` 终止，以便兼顾韧性与质量底线。
-20. 作为人类开发者，我希望实证类 `verification` **Review Lens**（挂载 `pstack` 的 `correct` 技能）在由当轮快照 `TreeSHA` 派生的一次性 `/tmp` 隔离无网沙箱副本中运行——能够亲自编译受影响模块、运行测试并临时编写对抗性最小复现探针来“动手证伪”可疑边界问题（产出真实报错堆栈作为铁证），单轮结束后自动销毁临时副本，以便在不触碰我真实工作区一分一毫的前提下消除纯静态看代码的盲区。
+20. 作为人类开发者，我希望实证类 `verification` **Review Lens**（挂载 `backnotprop/pstack` 的 `interrogate` 与伴生原则 `principle-prove-it-works`）在由当轮快照 `TreeSHA` 派生的一次性 `/tmp` 隔离无网沙箱副本中运行——结合 `cr` 预编译注入的窄作用域受影响测试拓扑，亲自编译受影响模块、运行窄单测、审计假断言并临时编写对抗性最小复现探针来“动手证伪”可疑边界问题（仅真实运行失败堆栈得以存活），单轮结束后自动销毁临时副本，以便在不触碰我真实工作区一分一毫的前提下消除纯静态看代码的盲区。
 21. 作为人类开发者，我希望当被审项目依赖无法在本地无网沙箱拉起的外部重型基础设施时，`verification` **Review Lens** 能优雅降级标记 `env_unavailable` 而非误报业务代码缺陷，同时支持通过 `cr start --no-exec-verify` 在超大型编译项目中显式跳过动手实证透镜，以便兼顾实证深度与各类工程环境的适配性。
 
 ## Implementation Decisions
 
 - **`Review Lens` 严格 1:1 上游基线与三级零联网挂载契约**：
-  - 严守 `1 Review Lens = 1 单一原版上游 Skill` 映射（禁止跨仓库缝合多个 Skill 为混合透镜），随二进制内置的锁定基线包括 5 路默认常驻透镜与 1 路敏感路径按需透镜：`spec`（`mattpocock/skills:code-review` Spec 子任务，MIT）、`standards`（`mattpocock/skills:code-review` Standards 子任务，MIT）、`correctness`（`garrytan/gstack:review`，MIT）、`simplification`（`getsentry/skills:code-simplifier`，Apache-2.0）、`verification`（`backnotprop/pstack:correct`，MIT，支持 `--no-exec-verify` 跳过）以及 `security`（`getsentry/skills:security-review`，Apache-2.0，默认匹配鉴权/接口/存储/密钥/依赖等敏感路径激活，可配置常驻）。
-  - 支持三类透镜载体：① 标准 `SKILL.md` 目录挂载（自动打包主 `SKILL.md` 及其相对路径引用的同目录附属 Markdown 准则文件）；② 仓内/全局声明式 Markdown 透镜（Frontmatter + 正文审查清单，或通过 `skill: <name>` 1:1 引用外部 Skill 并附加路径 `paths` Glob、沙箱执行模式与 `runner`/`model` 路由）；③ 原生只读评审命令挂载（如 `codex review`）。
-  - 三级解析顺序：业务仓库评审透镜与项目级 `.agents/skills/` **>** 用户本机全局 `~/.agents/skills/`（及全局配置透镜目录） **>** 编译嵌入二进制的 Vendored 上游开源快照基线。配置项支持 `source: auto | external | vendored`（默认 `auto` 按三级顺序解析；指定 `vendored` 时强制使用内置锁定快照；指定 `external` 但本机缺失时立即报清晰安装指引并以退出码 `1` 退出）。
-  - 构建期 Vendored 快照管理：仓库维护上游来源清单（记录开源仓库地址、锁定提交哈希与许可证信息），仅在 `cr` 开发发版期同步更新并通过离线黄金评测门禁验证；运行期不设任何联网同步子命令。
-  - `cr lens list` 子命令：支持默认表格与 `--json` 输出，展示当前仓库解析出的全部 **Review Lens**、启用状态、路径 Glob、目标 `Runner`/模型以及实际解析命中的具体来源与上游快照标识。
-- **非交互只读执行信封（Non-Interactive Read-Only Envelope）**：
-  - 在将原版 `SKILL.md` 送入 `Runner` 标准输入时，统一前置装配结构化执行信封，明确覆写四项运行时约束：① 直接给定已解析的基准引用、会话内只读快照补丁路径（及内联变更文件列表）与已定位的 `Spec` 文档路径（无规格源时跳过 `spec` 透镜并在会话中标记 `skipped (no_spec_source)`）；② 声明当前为自动化无头评审透镜，禁止向用户发起任何反问或等待确认；③ 严禁修改、创建或暂存任何工作区文件，鼓励使用只读文件读取与搜索工具探查上下游调用链；④ 要求在当前隔离进程内直接完成分析并输出完整 Markdown 报告，禁止套娃调用宿主子智能体派生工具。
+  - 严守 `1 Review Lens = 1 单一原版上游 Skill` 映射（禁止跨仓库缝合多个 Skill 为混合透镜；支持单 Skill 按 `axis_focus` 子轴挂载，以及同仓伴生原则只读协同挂载），随二进制内置的构建期静态去壳锁定基线包括 5 路默认常驻透镜与 1 路敏感路径按需透镜：`spec`（`mattpocock/skills:code-review` Spec 子轴，MIT）、`standards`（`mattpocock/skills:code-review` Standards 子轴，MIT）、`correctness`（`garrytan/gstack:review`，MIT）、`simplification`（`DietrichGebert/ponytail:ponytail-review` + 伴生 `ponytail` YAGNI 阶梯，MIT）、`verification`（`backnotprop/pstack:interrogate` + 伴生原则 `principle-prove-it-works`，MIT，支持 `--no-exec-verify` 跳过）以及 `security`（`getsentry/skills:security-review`，Apache-2.0，默认匹配鉴权/接口/存储/密钥/依赖等敏感路径激活，可配置常驻）。各透镜逐镜的去壳边界、专属 `<cr_context>` 载荷、`<cr_test_topology>` 预编译与定级映射矩阵由 **Spec 05** 完整定义。
+  - 支持三类透镜载体：① 标准 `SKILL.md` 目录挂载（通过 `Runner` 的 `--add-dir` 只读挂载主目录、附属 `references/` 或 `checklist.md` 及伴生原则目录，供按需懒加载查阅而不撑爆 `stdin`）；② 仓内/全局声明式 Markdown 透镜（Frontmatter + 正文审查清单，或通过 `skill: <name>` 1:1 引用外部 Skill 并附加路径 `paths` Glob、沙箱执行模式、`axis_focus` 与 `runner`/`model` 路由）；③ 原生只读评审命令挂载（如 `codex review`）。
+  - 三级解析顺序：业务仓库评审透镜与项目级 `.agents/skills/` **>** 用户本机全局 `~/.agents/skills/`（及全局配置透镜目录） **>** 编译嵌入二进制的静态去壳 Vendored 上游开源快照基线。配置项支持 `source: auto | external | vendored`（默认 `auto` 按三级顺序解析；指定 `vendored` 时强制使用内置锁定快照；指定 `external` 但本机缺失时立即报清晰安装指引并以退出码 `1` 退出）。
+  - 构建期 Vendored 快照管理：仓库维护上游来源清单（记录开源仓库地址、锁定提交哈希与许可证信息），仅在 `cr` 开发发版期同步更新、完成静态去壳留核并通过离线黄金评测门禁验证；运行期不设任何联网同步子命令。
+  - `cr lens list` 子命令：支持默认表格与 `--json` 输出，展示当前仓库解析出的全部 **Review Lens**、启用状态、路径 Glob、目标 `Runner`/模型、实际解析命中的具体来源与上游快照标识，以及针对未去壳外部 `SKILL.md` 的静态兼容性体检告警。
+- **非交互只读执行信封与 `--add-dir` 只读挂载契约**：
+  - 在将透镜内容送入 `Runner` 标准输入时，统一前置装配结构化 `<cr_context>` 执行信封，明确覆写四项运行时约束：① 直接给定已解析的基准引用、会话内只读快照补丁路径、`<cr_diff_manifest>` 变更域与文件清单、专属知识包及四级全仓广谱嗅探定位的 `Spec` 路径（无规格源时跳过 `spec` 透镜，并在会话 `warnings` 中记录 `spec_source_not_found` 及 `--spec` / `/to-spec` 补齐引导，严禁从待审 Diff 逆向编造假规格）；② 声明当前为自动化无头评审透镜，禁止向用户发起任何反问或等待确认；③ 严禁修改、创建或暂存真实业务工作区文件，鼓励使用只读文件读取与搜索工具探查上下游调用链与 `--add-dir` 挂载的参考文档树；④ 要求在当前隔离进程内直接完成分析并输出完整 Markdown 报告（必要时按 `axis_focus` 聚焦单一子轴），禁止套娃调用宿主子智能体派生工具。
   - 透镜执行层**不启用** `--json-schema` / `--output-schema` 强制约束，直接采集其最终 Markdown 报告原文交付 **Lead Reviewer**。
 - **并发调度与部分失败降级策略**：
   - 首轮按可配置并发度（默认 4）并行调度所有激活且匹配当前变更文件路径 Glob 的 **Review Lens**，每路拥有独立超时预算与独立进程组。
@@ -67,6 +67,7 @@
   - `Runner` 支持两种工作区沙箱级别：**原仓库严格只读级（`repo-read-only`）**（用于所有静态 **Review Lens** 与 **Lead Reviewer**）与**临时快照副本隔离可写级（`ephemeral-worktree-exec`）**（专用于 `verification` 实证透镜）。
   - `ephemeral-worktree-exec` 执行流程：从当轮已捕获的快照 `TreeSHA` 将代码树导出至系统临时目录下的会话专属一次性目录（按需对原仓库被忽略的本地只读依赖目录建立只读引用并复用本机语言构建缓存）；将子进程的工作目录绑定至该临时目录，开启操作系统无外网且仅该临时目录可写的沙箱策略（如 `codex exec -C <tmp_dir> -s workspace-write` 或绑定临时工作区的 `agy --sandbox`），赋予独立超时预算（默认 `90s`），允许编译受影响包、执行测试及编写临时证伪探针；若因缺失外部服务无法执行则输出 `env_unavailable` 优雅降级说明；调用结束后在 `defer` 中彻底销毁该临时副本目录。
   - 支持两种输出模式请求：**原生文本报告模式**（供 **Review Lens** 使用）与**严格 JSON Schema 模式**（供 **Lead Reviewer** 使用）。
+  - 支持 `ReadOnlyDirs` 参数：在 `agy` 与 `codex` 驱动层映射为只读 `--add-dir` 挂载列表，确保透镜可按需懒加载读取 `checklist.md`、`references/**` 与伴生原则文件。
   - `agy` 与 `codex` 驱动均禁用无关斜杠命令干扰、通过标准输入传提示词、提取会话标识支持 **Lead Reviewer** 跨轮恢复，并为全部外部子进程启用独立进程组在超时或取消时整树级联回收。
 
 ## Testing Decisions
@@ -85,11 +86,12 @@
 ## Out of Scope
 
 - **Review Session** 快照算法与多轮前后置硬护栏状态机本身（已由 **Spec 01** 定义）。
+- 6 路内置 SOTA **Review Lens** 各自的去壳留核边界、专属 `<cr_context>` 知识包、`<cr_test_topology>` 窄测试拓扑预编译与逐镜定级仲裁矩阵（归属 **Spec 05**）。
 - `cr resolve` 人工裁决、`cr precedent` 判例审批及 `outcomes.jsonl` 写入管理（已由 **Spec 03** 定义）。
 - 运行期联网下载或更新第三方 Skill 的包管理命令（明确不设运行时 `cr lens sync`，外部安装升级复用标准 `npx skills` 生态）。
 - `cr skill setup|remove` 宿主 Stub 安装与离线黄金评测跑分套件（归属 **Spec 04**）。
 
 ## Further Notes
 
-- 本规格直接落实 [ADR-0002](../../adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)、[ADR-0005](../../adr/0005-agent-cli-runners-over-direct-llm-sdks.md) 与 [ADR-0007](../../adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md)。
+- 本规格直接落实 [ADR-0002](../../adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)、[ADR-0005](../../adr/0005-agent-cli-runners-over-direct-llm-sdks.md) 与 [ADR-0007](../../adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md)，并与 [Spec 05](../05-builtin-sota-lens-contracts/spec.md) 配套组成完整的多透镜执行层设计。
 - 随二进制内置的所有上游开源 `SKILL.md` 快照必须在仓库内置目录中完整保留各自上游项目的原始版权声明、许可证文件与来源 Commit 记录。
