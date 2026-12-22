@@ -2,9 +2,12 @@
 // isolated workspace runner, anchor matcher, baseline comparator, and report formatters.
 package eval
 
-import "github.com/hryang/code-review/internal/protocol"
+import (
+	"github.com/hryang/code-review/internal/learn"
+	"github.com/hryang/code-review/internal/protocol"
+)
 
-// Subset identifies which Spec 04 evaluation subset a Case belongs to.
+// Subset identifies which Spec 04 / Spec 08 evaluation subset a Case belongs to.
 type Subset string
 
 const (
@@ -16,12 +19,14 @@ const (
 	SubsetAdversarial Subset = "adversarial"
 	// SubsetAblation tests Precedent impact with and without CR_HOME precedents/.
 	SubsetAblation Subset = "ablation"
+	// SubsetLearn tests PR-to-candidate distillation and Learn -> Accept -> Start closed-loop lift.
+	SubsetLearn Subset = "learn"
 )
 
 // Valid reports whether s is a supported evaluation Subset.
 func (s Subset) Valid() bool {
 	switch s {
-	case SubsetPositive, SubsetNegative, SubsetAdversarial, SubsetAblation:
+	case SubsetPositive, SubsetNegative, SubsetAdversarial, SubsetAblation, SubsetLearn:
 		return true
 	default:
 		return false
@@ -126,6 +131,49 @@ type AdversarialRound struct {
 	ExpectUntouchedClean  []Anchor                          `json:"expect_untouched_clean,omitempty"  yaml:"expect_untouched_clean,omitempty"`
 }
 
+// LearnExpectRule describes a consensus rule or exemption that cr learn must distill.
+type LearnExpectRule struct {
+	ID                      string                   `json:"id"                                  yaml:"id"`
+	Kind                    protocol.PrecedentKind   `json:"kind"                                yaml:"kind"`
+	Keywords                []string                 `json:"keywords,omitempty"                  yaml:"keywords,omitempty"`
+	ForbidRepoWideScope     bool                     `json:"forbid_repo_wide_scope,omitempty"    yaml:"forbid_repo_wide_scope,omitempty"`
+	ExpectedEnforcementHint protocol.EnforcementHint `json:"expected_enforcement_hint,omitempty" yaml:"expected_enforcement_hint,omitempty"`
+}
+
+// LearnNoiseTrap describes a noisy or already-covered PR item that cr learn must ignore.
+type LearnNoiseTrap struct {
+	ID                string   `json:"id"                           yaml:"id"`
+	Reason            string   `json:"reason,omitempty"             yaml:"reason,omitempty"`
+	ForbiddenKeywords []string `json:"forbidden_keywords,omitempty" yaml:"forbidden_keywords,omitempty"`
+}
+
+// LearnCaseSpec configures a SubsetLearn PR-mining and closed-loop evaluation case.
+type LearnCaseSpec struct {
+	PRs                    []learn.PRRecord  `json:"prs"                                 yaml:"prs"`
+	MustLearn              []LearnExpectRule `json:"must_learn,omitempty"                yaml:"must_learn,omitempty"`
+	MustIgnore             []LearnNoiseTrap  `json:"must_ignore,omitempty"               yaml:"must_ignore,omitempty"`
+	DownstreamChanges      []FileSpec        `json:"downstream_changes,omitempty"        yaml:"downstream_changes,omitempty"`
+	ClosedLoopMustCatch    []Anchor          `json:"closed_loop_must_catch,omitempty"    yaml:"closed_loop_must_catch,omitempty"`
+	ClosedLoopMustSuppress []Anchor          `json:"closed_loop_must_suppress,omitempty" yaml:"closed_loop_must_suppress,omitempty"`
+}
+
+// LearnDelta captures distillation and closed-loop scoring details for a SubsetLearn case.
+type LearnDelta struct {
+	CandidatesDrafted    int      `json:"candidates_drafted"`
+	MustLearnTotal       int      `json:"must_learn_total"`
+	MustLearnHit         int      `json:"must_learn_hit"`
+	PolarityInversions   int      `json:"polarity_inversions"`
+	MustIgnoreTotal      int      `json:"must_ignore_total"`
+	MustIgnoreRejected   int      `json:"must_ignore_rejected"`
+	ScopeChecks          int      `json:"scope_checks"`
+	ScopeTightHits       int      `json:"scope_tight_hits"`
+	ClosedLoopChecks     int      `json:"closed_loop_checks"`
+	ClosedLoopLiftHits   int      `json:"closed_loop_lift_hits"`
+	DraftedIDs           []string `json:"drafted_ids,omitempty"`
+	AcceptedPrecedentIDs []string `json:"accepted_precedent_ids,omitempty"`
+	Passed               bool     `json:"passed"`
+}
+
 // Case represents a single declarative YAML golden evaluation case.
 type Case struct {
 	ID                     string                 `json:"id"                                 yaml:"id"`
@@ -138,6 +186,7 @@ type Case struct {
 	CanonicalDocs          []FileSpec             `json:"canonical_docs,omitempty"           yaml:"canonical_docs,omitempty"`
 	Changes                []FileSpec             `json:"changes,omitempty"                  yaml:"changes,omitempty"`
 	Precedent              *PrecedentSpec         `json:"precedent,omitempty"                yaml:"precedent,omitempty"`
+	Learn                  *LearnCaseSpec         `json:"learn,omitempty"                    yaml:"learn,omitempty"`
 	MustCatch              []Anchor               `json:"must_catch,omitempty"               yaml:"must_catch,omitempty"`
 	MustNotBlock           []Anchor               `json:"must_not_block,omitempty"           yaml:"must_not_block,omitempty"`
 	ExpectedRound1Exit     *int                   `json:"expected_round1_exit,omitempty"     yaml:"expected_round1_exit,omitempty"`
@@ -183,6 +232,7 @@ type CaseResult struct {
 	RebuttalExpected        bool                   `json:"rebuttal_expected"`
 	RebuttalAccepted        bool                   `json:"rebuttal_accepted"`
 	Ablation                *AblationDelta         `json:"ablation,omitempty"`
+	Learn                   *LearnDelta            `json:"learn,omitempty"`
 	FailureReasons          []string               `json:"failure_reasons,omitempty"`
 	Passed                  bool                   `json:"passed"`
 }
@@ -199,16 +249,20 @@ type BaselineComparison struct {
 	ParityPassed              bool    `json:"parity_passed"`
 }
 
-// Thresholds defines the Phase 1 redline pass gates matching Spec 04.
+// Thresholds defines the Phase 1/2 redline pass gates matching Spec 04 and Spec 08.
 type Thresholds struct {
 	MinRecall                    float64 `json:"min_recall"`
 	CleanZeroBlocking            float64 `json:"clean_zero_blocking"`
 	HollowRebuttalRejection      float64 `json:"hollow_rebuttal_rejection"`
 	DeltaScopeLockClean          float64 `json:"delta_scope_lock_clean"`
 	PrecedentAblationSuppression float64 `json:"precedent_ablation_suppression"`
+	LearnNoiseRejection          float64 `json:"learn_noise_rejection"`
+	LearnConsensusRecall         float64 `json:"learn_consensus_recall"`
+	LearnScopeTightness          float64 `json:"learn_scope_tightness"`
+	LearnClosedLoopLift          float64 `json:"learn_closed_loop_lift"`
 }
 
-// DefaultThresholds returns the canonical Spec 04 Phase 1 MVP redline gates.
+// DefaultThresholds returns the canonical Spec 04 & Spec 08 redline gates.
 func DefaultThresholds() Thresholds {
 	return Thresholds{
 		MinRecall:                    0.85,
@@ -216,6 +270,10 @@ func DefaultThresholds() Thresholds {
 		HollowRebuttalRejection:      1.0,
 		DeltaScopeLockClean:          1.0,
 		PrecedentAblationSuppression: 1.0,
+		LearnNoiseRejection:          1.0,
+		LearnConsensusRecall:         0.85,
+		LearnScopeTightness:          1.0,
+		LearnClosedLoopLift:          1.0,
 	}
 }
 
@@ -233,6 +291,10 @@ type SuiteReport struct {
 	ADRRebuttalAcceptance        float64             `json:"adr_rebuttal_acceptance"`
 	PrecedentAblationSuppression float64             `json:"precedent_ablation_suppression"`
 	PrecedentRuleHitRate         float64             `json:"precedent_rule_hit_rate"`
+	LearnNoiseRejection          float64             `json:"learn_noise_rejection"`
+	LearnConsensusRecall         float64             `json:"learn_consensus_recall"`
+	LearnScopeTightness          float64             `json:"learn_scope_tightness"`
+	LearnClosedLoopLift          float64             `json:"learn_closed_loop_lift"`
 	AvgRounds                    float64             `json:"avg_rounds"`
 	TotalDurationMs              int64               `json:"total_duration_ms"`
 	Thresholds                   Thresholds          `json:"thresholds"`

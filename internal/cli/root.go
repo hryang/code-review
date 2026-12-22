@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hryang/code-review/internal/eval"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/statefs"
 )
@@ -29,15 +30,16 @@ const (
 
 // Dependencies bundles injectable runtime dependencies for CLI execution and testing.
 type Dependencies struct {
-	WorkDir       string
-	HomeDir       string
-	CRHome        string
-	ConfigPath    string
-	Runner        protocol.Runner
-	RunnerFactory func(name string) (protocol.Runner, error)
-	Orchestrator  protocol.ReviewOrchestrator
-	NoTelemetry   bool
-	Now           func() time.Time
+	WorkDir           string
+	HomeDir           string
+	CRHome            string
+	ConfigPath        string
+	Runner            protocol.Runner
+	RunnerFactory     func(name string) (protocol.Runner, error)
+	EvalRunnerFactory eval.RunnerFactory
+	Orchestrator      protocol.ReviewOrchestrator
+	NoTelemetry       bool
+	Now               func() time.Time
 }
 
 // DefaultDependencies returns runtime Dependencies populated from the host process environment.
@@ -77,6 +79,7 @@ var subcommands = map[string]commandFunc{
 	"lens":      runLens,
 	"stats":     runStats,
 	"doctor":    runDoctor,
+	"eval":      runEval,
 	"upgrade":   runUpgrade,
 	"version":   runVersion,
 }
@@ -187,6 +190,7 @@ Commands:
   lens        Inspect resolved Review Lenses and compatibility warnings
   stats       Show local Review Session telemetry and attribution stats
   doctor      Run pure read-only environment and runner diagnostics
+  eval        Run golden evaluation suite and print report strictly to stdout
   upgrade     Check for or install a verified static binary release
   version     Print CLI version, commit, build date, and schema version
 

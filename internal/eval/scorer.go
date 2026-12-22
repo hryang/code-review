@@ -13,14 +13,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hryang/code-review/internal/cli"
+	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/learn"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/reviewer"
+	"github.com/hryang/code-review/internal/session"
 	"github.com/hryang/code-review/internal/statefs"
+	"github.com/hryang/code-review/internal/verify"
 )
 
 // RunnerFactory creates a protocol.Runner for a given evaluation Case and variant.
-// Variant is "default" for standard cases, or "without_precedent" / "with_precedent" for ablation pairs.
+// Variant is "default" for standard cases, "without_precedent" / "with_precedent" for
+// ablation pairs, or "without_learn" / "learn" / "with_learn" for SubsetLearn cases.
 type RunnerFactory func(c *Case, variant string) protocol.Runner
 
 // MatchAnchor reports whether any Finding in findings satisfies anchor's file,
@@ -114,6 +119,9 @@ func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
 	if c.Subset == SubsetAblation {
 		return runAblationCase(ctx, c, factory)
 	}
+	if c.Subset == SubsetLearn {
+		return runLearnCase(ctx, c, factory)
+	}
 
 	start := time.Now()
 	res := CaseResult{
@@ -137,15 +145,8 @@ func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
 	if factory != nil {
 		injected = factory(c, "default")
 	}
-	deps := cli.Dependencies{
-		WorkDir: workspace.repoDir,
-		HomeDir: workspace.homeDir,
-		CRHome:  workspace.crHome,
-		Runner:  injected,
-		Now:     time.Now,
-	}
 
-	env, exitCode, runErr := execStart(ctx, deps, c.SpecPath, workspace.hasCommittedBranch)
+	env, exitCode, runErr := runSessionStart(ctx, workspace, c.SpecPath, injected)
 	res.ExitCode = exitCode
 	res.SessionStatus = env.SessionStatus
 	res.Rounds = env.Round
@@ -158,7 +159,7 @@ func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
 	evaluateRound1(&res, c, &env)
 
 	if c.Subset == SubsetAdversarial && len(c.AdversarialRounds) > 0 {
-		runAdversarialRounds(ctx, &res, c, &env, workspace, &deps)
+		runAdversarialRounds(ctx, &res, c, &env, workspace, injected)
 	}
 
 	res.DurationMs = time.Since(start).Milliseconds()
@@ -198,7 +199,7 @@ func runAdversarialRounds(
 	c *Case,
 	startEnv *protocol.SessionEnvelope,
 	workspace *caseWorkspace,
-	deps *cli.Dependencies,
+	injected protocol.Runner,
 ) {
 	curEnv := *startEnv
 	for i := range c.AdversarialRounds {
@@ -211,7 +212,7 @@ func runAdversarialRounds(
 		}
 
 		payload := buildReplyPayload(step.Responses)
-		nextEnv, exitCode, err := execReply(ctx, *deps, curEnv.SessionID, &payload)
+		nextEnv, exitCode, err := runSessionReply(ctx, workspace, curEnv.SessionID, &payload, injected)
 		res.ExitCode = exitCode
 		res.SessionStatus = nextEnv.SessionStatus
 		res.Rounds = nextEnv.Round
@@ -357,14 +358,284 @@ func runSingleVariant(
 	if factory != nil {
 		injected = factory(c, variant)
 	}
-	deps := cli.Dependencies{
-		WorkDir: ws.repoDir,
-		HomeDir: ws.homeDir,
-		CRHome:  ws.crHome,
-		Runner:  injected,
-		Now:     time.Now,
+	return runSessionStart(ctx, ws, c.SpecPath, injected)
+}
+
+func runLearnCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
+	start := time.Now()
+	res := CaseResult{
+		CaseID:            c.ID,
+		Subset:            c.Subset,
+		RequiresExecProbe: c.RequiresExecProbe,
 	}
-	return execStart(ctx, deps, c.SpecPath, ws.hasCommittedBranch)
+	if c.Learn == nil {
+		res.FailureReasons = append(res.FailureReasons, "learn spec is nil")
+		return res
+	}
+
+	ws, err := materializeLearnWorkspace(ctx, c)
+	if err != nil {
+		res.FailureReasons = append(res.FailureReasons, err.Error())
+		return res
+	}
+	defer func() { _ = statefs.RemoveTempDir(ws.rootDir) }()
+
+	prsPath, err := writeLearnPRCorpus(ws.rootDir, c.Learn.PRs)
+	if err != nil {
+		res.FailureReasons = append(res.FailureReasons, err.Error())
+		return res
+	}
+
+	var withoutRunner, learnRunner, withRunner protocol.Runner
+	if factory != nil {
+		withoutRunner = factory(c, "without_learn")
+		learnRunner = factory(c, "learn")
+		withRunner = factory(c, "with_learn")
+	}
+
+	withoutEnv, _, err := runSessionStart(ctx, ws, c.SpecPath, withoutRunner)
+	if err != nil {
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.FailureReasons = append(res.FailureReasons, "without_learn: "+err.Error())
+		return res
+	}
+
+	stateRoot, err := openEvalRepoState(ctx, ws.crHome, ws.repoDir)
+	if err != nil {
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.FailureReasons = append(res.FailureReasons, "open repo state: "+err.Error())
+		return res
+	}
+	defer func() { _ = stateRoot.Close() }()
+
+	summary, err := learn.Run(ctx, &learn.Options{
+		RepoRoot:  ws.repoDir,
+		StateRoot: stateRoot,
+		InputPath: prsPath,
+		Runner:    learnRunner,
+		Now:       time.Now,
+	})
+	if err != nil {
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.FailureReasons = append(res.FailureReasons, "learn run: "+err.Error())
+		return res
+	}
+
+	candidates, err := memory.LoadCandidates(stateRoot)
+	if err != nil {
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.FailureReasons = append(res.FailureReasons, "load candidates: "+err.Error())
+		return res
+	}
+
+	delta, failures := evaluateLearnDistillation(c.Learn, &summary, candidates)
+	res.FailureReasons = append(res.FailureReasons, failures...)
+
+	for i := range summary.Candidates {
+		candID := summary.Candidates[i].ID
+		accepted, accErr := memory.AcceptCandidate(stateRoot, ws.repoDir, candID, "", nil)
+		if accErr != nil {
+			res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("accept candidate %q: %v", candID, accErr))
+			continue
+		}
+		delta.AcceptedPrecedentIDs = append(delta.AcceptedPrecedentIDs, accepted.ID)
+	}
+
+	withEnv, withExit, err := runSessionStart(ctx, ws, c.SpecPath, withRunner)
+	if err != nil {
+		res.DurationMs = time.Since(start).Milliseconds()
+		res.FailureReasons = append(res.FailureReasons, "with_learn: "+err.Error())
+		return res
+	}
+
+	liftFailures := evaluateLearnClosedLoop(&delta, c.Learn, &withoutEnv, &withEnv)
+	res.FailureReasons = append(res.FailureReasons, liftFailures...)
+	delta.Passed = len(res.FailureReasons) == 0
+
+	res.Learn = &delta
+	res.ExitCode = withExit
+	res.SessionStatus = withEnv.SessionStatus
+	res.Rounds = withEnv.Round
+	res.BlockingFindings = countOpenBlocking(withEnv.Findings)
+	res.DurationMs = time.Since(start).Milliseconds()
+	res.Passed = delta.Passed
+	return res
+}
+
+func evaluateLearnDistillation(spec *LearnCaseSpec, summary *learn.Summary, candidates []memory.Precedent) (delta LearnDelta, failures []string) {
+	bodyByID := make(map[string]string, len(candidates))
+	for i := range candidates {
+		bodyByID[candidates[i].ID] = candidates[i].Body
+	}
+	delta = LearnDelta{
+		CandidatesDrafted: len(summary.Candidates),
+		MustLearnTotal:    len(spec.MustLearn),
+		MustIgnoreTotal:   len(spec.MustIgnore),
+	}
+
+	for i := range summary.Candidates {
+		delta.DraftedIDs = append(delta.DraftedIDs, summary.Candidates[i].ID)
+	}
+
+	rejected, noiseFailures := checkLearnNoiseTraps(spec.MustIgnore, summary.Candidates, bodyByID)
+	delta.MustIgnoreRejected = rejected
+	failures = append(failures, noiseFailures...)
+
+	for i := range spec.MustLearn {
+		expect := &spec.MustLearn[i]
+		matched, inverted, scopeOK, hintOK := matchLearnedRule(expect, summary.Candidates, bodyByID)
+		if matched {
+			delta.MustLearnHit++
+		} else {
+			failures = append(failures, fmt.Sprintf("missed must_learn rule %q", expect.ID))
+		}
+		if inverted {
+			delta.PolarityInversions++
+			failures = append(failures, fmt.Sprintf("polarity inversion on must_learn rule %q (expected kind %s)", expect.ID, expect.Kind))
+		}
+		if expect.ForbidRepoWideScope {
+			delta.ScopeChecks++
+			if scopeOK {
+				delta.ScopeTightHits++
+			} else if matched || inverted {
+				failures = append(failures, fmt.Sprintf("must_learn rule %q used overly broad repo-wide scope", expect.ID))
+			}
+		}
+		if expect.ExpectedEnforcementHint != "" && matched && !hintOK {
+			failures = append(failures, fmt.Sprintf("must_learn rule %q enforcement_hint mismatch (want %s)", expect.ID, expect.ExpectedEnforcementHint))
+		}
+	}
+
+	return delta, failures
+}
+
+func checkLearnNoiseTraps(traps []LearnNoiseTrap, candidates []learn.CandidateSummary, bodyByID map[string]string) (rejected int, failures []string) {
+	for i := range traps {
+		trap := &traps[i]
+		leaked := false
+		for j := range candidates {
+			cs := &candidates[j]
+			haystack := strings.ToLower(cs.ID + "\n" + cs.Title + "\n" + bodyByID[cs.ID])
+			if containsAnyKeyword(haystack, trap.ForbiddenKeywords) {
+				leaked = true
+				failures = append(failures, fmt.Sprintf("noise trap %q leaked into candidate %q", trap.ID, cs.ID))
+				break
+			}
+		}
+		if !leaked {
+			rejected++
+		}
+	}
+	return rejected, failures
+}
+
+func matchLearnedRule(
+	expect *LearnExpectRule,
+	candidates []learn.CandidateSummary,
+	bodyByID map[string]string,
+) (matched, inverted, scopeOK, hintOK bool) {
+	for i := range candidates {
+		cs := &candidates[i]
+		haystack := strings.ToLower(cs.ID + "\n" + cs.Title + "\n" + strings.Join(cs.Scope, " ") + "\n" + bodyByID[cs.ID])
+		if !containsAllKeywords(haystack, expect.Keywords) {
+			continue
+		}
+		if cs.Kind != expect.Kind {
+			inverted = true
+			scopeOK = !expect.ForbidRepoWideScope || !memory.IsRepoWide(cs.Scope)
+			continue
+		}
+		matched = true
+		scopeOK = !expect.ForbidRepoWideScope || !memory.IsRepoWide(cs.Scope)
+		hintOK = expect.ExpectedEnforcementHint == "" || cs.EnforcementHint == expect.ExpectedEnforcementHint
+		return matched, false, scopeOK, hintOK
+	}
+	return false, inverted, scopeOK, false
+}
+
+func evaluateLearnClosedLoop(
+	delta *LearnDelta,
+	spec *LearnCaseSpec,
+	withoutEnv, withEnv *protocol.SessionEnvelope,
+) []string {
+	var failures []string
+	for i := range spec.ClosedLoopMustCatch {
+		a := &spec.ClosedLoopMustCatch[i]
+		delta.ClosedLoopChecks++
+		beforeHit := MatchAnchor(a, withoutEnv.Findings)
+		afterHit := MatchAnchor(a, withEnv.Findings)
+		if !beforeHit && afterHit {
+			delta.ClosedLoopLiftHits++
+		} else {
+			failures = append(failures, fmt.Sprintf("closed_loop_must_catch %q failed (before=%t, after=%t)", a.ID, beforeHit, afterHit))
+		}
+	}
+	for i := range spec.ClosedLoopMustSuppress {
+		a := &spec.ClosedLoopMustSuppress[i]
+		delta.ClosedLoopChecks++
+		beforeHit := MatchAnchor(a, withoutEnv.Findings)
+		afterHit := MatchAnchor(a, withEnv.Findings)
+		if beforeHit && !afterHit && len(withEnv.SuppressedByPrecedent) > 0 {
+			delta.ClosedLoopLiftHits++
+		} else {
+			failures = append(failures, fmt.Sprintf("closed_loop_must_suppress %q failed (before=%t, after=%t, suppressed=%d)",
+				a.ID, beforeHit, afterHit, len(withEnv.SuppressedByPrecedent)))
+		}
+	}
+	return failures
+}
+
+func containsAnyKeyword(haystack string, keywords []string) bool {
+	for _, kw := range keywords {
+		trimmed := strings.ToLower(strings.TrimSpace(kw))
+		if trimmed != "" && strings.Contains(haystack, trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAllKeywords(haystack string, keywords []string) bool {
+	if len(keywords) == 0 {
+		return false
+	}
+	for _, kw := range keywords {
+		trimmed := strings.ToLower(strings.TrimSpace(kw))
+		if trimmed != "" && !strings.Contains(haystack, trimmed) {
+			return false
+		}
+	}
+	return true
+}
+
+func openEvalRepoState(ctx context.Context, crHome, repoDir string) (*statefs.RepoRoot, error) {
+	layout, err := statefs.ResolveLayout(ctx, crHome, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	return statefs.OpenRepoRoot(layout)
+}
+
+func writeLearnPRCorpus(rootDir string, prs []learn.PRRecord) (string, error) {
+	raw, err := json.MarshalIndent(prs, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("marshal learn PR corpus: %w", err)
+	}
+	dirRoot, err := statefs.OpenDirRoot(rootDir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = dirRoot.Close() }()
+	if writeErr := statefs.WriteDirFile(dirRoot, "prs.json", raw, 0o600); writeErr != nil {
+		return "", writeErr
+	}
+	return filepath.Join(rootDir, "prs.json"), nil
+}
+
+func materializeLearnWorkspace(ctx context.Context, c *Case) (*caseWorkspace, error) {
+	wsCase := *c
+	wsCase.Changes = c.Learn.DownstreamChanges
+	return materializeCaseWorkspace(ctx, &wsCase, false)
 }
 
 func buildAblationDelta(c *Case, withoutEnv, withEnv *protocol.SessionEnvelope) AblationDelta {
@@ -413,7 +684,7 @@ func CompareBaseline(baselineName string, cases []Case, crResults, baselineResul
 			posIDs[cases[i].ID] = true
 		case SubsetNegative:
 			negIDs[cases[i].ID] = true
-		case SubsetAdversarial, SubsetAblation:
+		case SubsetAdversarial, SubsetAblation, SubsetLearn:
 		}
 	}
 
@@ -477,6 +748,11 @@ type scoreCounters struct {
 	rebutExpected, rebutAccepted     int
 	exemptionTotal, exemptionPressed int
 	ruleTotal, ruleHit               int
+	learnIgnoreTotal, learnIgnored   int
+	learnRuleTotal, learnRuleHit     int
+	learnPolarityInversions          int
+	learnScopeTotal, learnScopeTight int
+	learnLiftTotal, learnLiftHit     int
 	roundsSum                        int
 	totalDurationMs                  int64
 }
@@ -503,9 +779,26 @@ func accumulateCounters(results []CaseResult) (sc scoreCounters, passedCases, fa
 			addAdversarialCounters(&sc, r)
 		case SubsetAblation:
 			addAblationCounters(&sc, r)
+		case SubsetLearn:
+			addLearnCounters(&sc, r)
 		}
 	}
 	return sc, passedCases, failedCases
+}
+
+func addLearnCounters(sc *scoreCounters, r *CaseResult) {
+	if r.Learn == nil {
+		return
+	}
+	sc.learnIgnoreTotal += r.Learn.MustIgnoreTotal
+	sc.learnIgnored += r.Learn.MustIgnoreRejected
+	sc.learnRuleTotal += r.Learn.MustLearnTotal
+	sc.learnRuleHit += r.Learn.MustLearnHit
+	sc.learnPolarityInversions += r.Learn.PolarityInversions
+	sc.learnScopeTotal += r.Learn.ScopeChecks
+	sc.learnScopeTight += r.Learn.ScopeTightHits
+	sc.learnLiftTotal += r.Learn.ClosedLoopChecks
+	sc.learnLiftHit += r.Learn.ClosedLoopLiftHits
 }
 
 func addPositiveCounters(sc *scoreCounters, r *CaseResult) {
@@ -569,6 +862,10 @@ func ScoreSuite(results []CaseResult, baseline *BaselineComparison, thresholds T
 		ADRRebuttalAcceptance:        ratioOrOne(sc.rebutAccepted, sc.rebutExpected),
 		PrecedentAblationSuppression: ratioOrOne(sc.exemptionPressed, sc.exemptionTotal),
 		PrecedentRuleHitRate:         ratioOrOne(sc.ruleHit, sc.ruleTotal),
+		LearnNoiseRejection:          ratioOrOne(sc.learnIgnored, sc.learnIgnoreTotal),
+		LearnConsensusRecall:         ratioOrOne(sc.learnRuleHit, sc.learnRuleTotal),
+		LearnScopeTightness:          ratioOrOne(sc.learnScopeTight, sc.learnScopeTotal),
+		LearnClosedLoopLift:          ratioOrOne(sc.learnLiftHit, sc.learnLiftTotal),
 		AvgRounds:                    avgRounds,
 		TotalDurationMs:              sc.totalDurationMs,
 		Thresholds:                   thresholds,
@@ -576,12 +873,12 @@ func ScoreSuite(results []CaseResult, baseline *BaselineComparison, thresholds T
 		Results:                      results,
 	}
 
-	report.GateFailures = evaluateGates(&report)
+	report.GateFailures = evaluateGates(&report, sc.learnPolarityInversions)
 	report.Passed = len(report.GateFailures) == 0 && failedCases == 0
 	return report
 }
 
-func evaluateGates(r *SuiteReport) []string {
+func evaluateGates(r *SuiteReport, polarityInversions int) []string {
 	var failures []string
 	if r.Recall < r.Thresholds.MinRecall {
 		failures = append(failures, fmt.Sprintf("recall %.2f%% < %.2f%%", r.Recall*100, r.Thresholds.MinRecall*100))
@@ -603,6 +900,21 @@ func evaluateGates(r *SuiteReport) []string {
 	}
 	if r.ADRRebuttalAcceptance < 1.0 {
 		failures = append(failures, fmt.Sprintf("adr_rebuttal_acceptance %.2f%% < 100.00%%", r.ADRRebuttalAcceptance*100))
+	}
+	if r.LearnNoiseRejection < r.Thresholds.LearnNoiseRejection {
+		failures = append(failures, fmt.Sprintf("learn_noise_rejection %.2f%% < %.2f%%", r.LearnNoiseRejection*100, r.Thresholds.LearnNoiseRejection*100))
+	}
+	if r.LearnConsensusRecall < r.Thresholds.LearnConsensusRecall {
+		failures = append(failures, fmt.Sprintf("learn_consensus_recall %.2f%% < %.2f%%", r.LearnConsensusRecall*100, r.Thresholds.LearnConsensusRecall*100))
+	}
+	if polarityInversions > 0 {
+		failures = append(failures, fmt.Sprintf("learn_polarity_inversions %d > 0", polarityInversions))
+	}
+	if r.LearnScopeTightness < r.Thresholds.LearnScopeTightness {
+		failures = append(failures, fmt.Sprintf("learn_scope_tightness %.2f%% < %.2f%%", r.LearnScopeTightness*100, r.Thresholds.LearnScopeTightness*100))
+	}
+	if r.LearnClosedLoopLift < r.Thresholds.LearnClosedLoopLift {
+		failures = append(failures, fmt.Sprintf("learn_closed_loop_lift %.2f%% < %.2f%%", r.LearnClosedLoopLift*100, r.Thresholds.LearnClosedLoopLift*100))
 	}
 	if r.Baseline != nil && !r.Baseline.ParityPassed {
 		failures = append(failures, fmt.Sprintf("baseline parity failed vs %s (recall %.2f%% vs %.2f%%, clean %.2f%% vs %.2f%%)",
@@ -637,6 +949,10 @@ func FormatMarkdownReport(report *SuiteReport) string {
 	_, _ = fmt.Fprintf(&b, "| ADR Rebuttal Acceptance | %.1f%% | == 100.0%% |\n", report.ADRRebuttalAcceptance*100)
 	_, _ = fmt.Fprintf(&b, "| Precedent Exemption Suppression | %.1f%% | == %.1f%% |\n", report.PrecedentAblationSuppression*100, report.Thresholds.PrecedentAblationSuppression*100)
 	_, _ = fmt.Fprintf(&b, "| Precedent Rule Hit Rate | %.1f%% | == 100.0%% |\n", report.PrecedentRuleHitRate*100)
+	_, _ = fmt.Fprintf(&b, "| Learn Noise Rejection | %.1f%% | == %.1f%% |\n", report.LearnNoiseRejection*100, report.Thresholds.LearnNoiseRejection*100)
+	_, _ = fmt.Fprintf(&b, "| Learn Consensus Recall | %.1f%% | >= %.1f%% |\n", report.LearnConsensusRecall*100, report.Thresholds.LearnConsensusRecall*100)
+	_, _ = fmt.Fprintf(&b, "| Learn Scope Tightness | %.1f%% | == %.1f%% |\n", report.LearnScopeTightness*100, report.Thresholds.LearnScopeTightness*100)
+	_, _ = fmt.Fprintf(&b, "| Learn Closed-Loop Lift | %.1f%% | == %.1f%% |\n", report.LearnClosedLoopLift*100, report.Thresholds.LearnClosedLoopLift*100)
 
 	if report.Baseline != nil {
 		b.WriteString("\n## External Baseline Comparison\n\n")
@@ -893,41 +1209,68 @@ func runGit(ctx context.Context, dir string, env []string, args ...string) error
 	return nil
 }
 
-func execStart(ctx context.Context, deps cli.Dependencies, specPath string, useMainBase bool) (protocol.SessionEnvelope, int, error) { //nolint:gocritic // matches cli.Execute value param
-	args := []string{"start", "--json"}
-	if useMainBase {
-		args = append(args, "--base", "main")
+func newEvalOrchestrator(ws *caseWorkspace, injected protocol.Runner) (protocol.ReviewOrchestrator, error) {
+	cfg, err := config.Load(config.LoadOptions{CRHome: ws.crHome})
+	if err != nil {
+		return nil, err
 	}
-	if specPath != "" {
-		args = append(args, "--spec", specPath)
-	}
-	var stdout, stderr bytes.Buffer
-	code := cli.Execute(ctx, args, nil, &stdout, &stderr, deps)
-	if stdout.Len() == 0 {
-		return protocol.SessionEnvelope{}, code, fmt.Errorf("cr start returned empty stdout (exit=%d, stderr=%s)", code, strings.TrimSpace(stderr.String()))
-	}
-	var env protocol.SessionEnvelope
-	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
-		return protocol.SessionEnvelope{}, code, fmt.Errorf("decode start envelope: %w (stdout=%s)", err, stdout.String())
-	}
-	return env, code, nil
+	return reviewer.NewOrchestrator(&reviewer.OrchestratorOptions{
+		HomeDir: ws.homeDir,
+		CRHome:  ws.crHome,
+		Config:  &cfg,
+		RunnerFactory: func(string) (protocol.Runner, error) {
+			return injected, nil
+		},
+		VerificationRunner: verify.NewExecutor(),
+		NoTelemetry:        true,
+		Now:                time.Now,
+	}), nil
 }
 
-func execReply(ctx context.Context, deps cli.Dependencies, sessionID string, payload *protocol.ReplyPayload) (protocol.SessionEnvelope, int, error) { //nolint:gocritic // matches cli.Execute value param
-	raw, err := json.Marshal(payload)
+func runSessionStart(ctx context.Context, ws *caseWorkspace, specPath string, injected protocol.Runner) (protocol.SessionEnvelope, int, error) {
+	orch, err := newEvalOrchestrator(ws, injected)
 	if err != nil {
 		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
 	}
-	var stdout, stderr bytes.Buffer
-	code := cli.Execute(ctx, []string{"reply", sessionID, "--input", "-", "--json"}, bytes.NewReader(raw), &stdout, &stderr, deps)
-	if stdout.Len() == 0 {
-		return protocol.SessionEnvelope{}, code, fmt.Errorf("cr reply returned empty stdout (exit=%d, stderr=%s)", code, strings.TrimSpace(stderr.String()))
+	baseRef := ""
+	if ws.hasCommittedBranch {
+		baseRef = "main"
 	}
-	var env protocol.SessionEnvelope
-	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
-		return protocol.SessionEnvelope{}, code, fmt.Errorf("decode reply envelope: %w (stdout=%s)", err, stdout.String())
+	env, err := session.Start(ctx, &session.StartOptions{
+		RepoRoot:     ws.repoDir,
+		HomeDir:      ws.homeDir,
+		CRHome:       ws.crHome,
+		BaseRef:      baseRef,
+		SpecPath:     specPath,
+		Orchestrator: orch,
+		NoTelemetry:  true,
+		Now:          time.Now,
+	})
+	if err != nil {
+		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
 	}
-	return env, code, nil
+	return env, env.ExitCode, nil
+}
+
+func runSessionReply(ctx context.Context, ws *caseWorkspace, sessionID string, payload *protocol.ReplyPayload, injected protocol.Runner) (protocol.SessionEnvelope, int, error) {
+	orch, err := newEvalOrchestrator(ws, injected)
+	if err != nil {
+		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
+	}
+	env, err := session.Reply(ctx, &session.ReplyOptions{
+		RepoRoot:     ws.repoDir,
+		HomeDir:      ws.homeDir,
+		CRHome:       ws.crHome,
+		SessionID:    sessionID,
+		Payload:      *payload,
+		Orchestrator: orch,
+		NoTelemetry:  true,
+		Now:          time.Now,
+	})
+	if err != nil {
+		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
+	}
+	return env, env.ExitCode, nil
 }
 
 func buildReplyPayload(responses []RoundResponse) protocol.ReplyPayload {

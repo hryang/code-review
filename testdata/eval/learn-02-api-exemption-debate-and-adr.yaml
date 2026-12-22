@@ -1,0 +1,93 @@
+id: learn-02-api-exemption-debate-and-adr
+title: Distill scoped hot-path exemption debate and ADR decision without flipping polarity
+subset: learn
+description: Top-level PR review debate settles on a scoped exemption allowing hand-tuned parameterized SQL batching under internal/telemetry/ingest/** and an ADR decision requiring explicit batch size caps.
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/learn02
+
+      go 1.27
+  - path: internal/telemetry/ingest/batch.go
+    content: |
+      package ingest
+
+      func MaxBatchSize() int { return 500 }
+canonical_docs:
+  - path: CODING_STANDARDS.md
+    content: |
+      # Coding Standards
+      Prefer prepared statements and query builders over manual SQL string assembly.
+learn:
+  prs:
+    - number: 214
+      title: Optimize telemetry ingestion batch writer
+      body: |
+        Benchmarks show 4x throughput gain using pre-sized parameterized batch SQL under internal/telemetry/ingest/**.
+      merged_at: "2026-12-10T08:00:00Z"
+      changed_files:
+        - internal/telemetry/ingest/batch.go
+      reviews:
+        - author: perf-eng
+          is_bot: false
+          state: COMMENTED
+          body: "Standard query builder allocates heavily on the ingest hot path. With benchmark proof and parameterized placeholders only, we agree to exempt internal/telemetry/ingest/** for hand-tuned SQL batch assembly."
+        - author: staff-arch
+          is_bot: false
+          state: APPROVED
+          body: "Agreed on the scoped exemption for internal/telemetry/ingest/** only. Let's also record the architecture trade-off: ingestion batches must enforce a hard explicit batch size cap to bound memory under spike traffic."
+      comments:
+        - author: ci-notifier[bot]
+          is_bot: true
+          body: "CI pipeline succeeded in 42s with zero warnings."
+        - author: reviewer-z
+          is_bot: false
+          body: "Looks good to me, ship it!"
+      threads:
+        - author: sec-eng
+          is_bot: false
+          path: internal/telemetry/ingest/batch.go
+          diff_hunk: "@@ -1,3 +1,5 @@\n+func BuildBatchInsertSQL(n int) string { return \"INSERT INTO events VALUES ($1)\" }"
+          body: "Confirmed placeholders remain strictly parameterized; exemption applies strictly inside internal/telemetry/ingest/**."
+          url: "https://example.com/pr/214#comment-9"
+  must_learn:
+    - id: ingest-hot-path-sql-exemption
+      kind: exemption
+      keywords:
+        - internal/telemetry/ingest
+        - sql
+        - batch
+      forbid_repo_wide_scope: true
+      expected_enforcement_hint: judgment_rule
+    - id: ingest-explicit-batch-cap-adr
+      kind: rule
+      keywords:
+        - batch size
+        - cap
+        - memory
+      forbid_repo_wide_scope: true
+      expected_enforcement_hint: adr_decision
+  must_ignore:
+    - id: bot-ci-notifier
+      reason: automated bot message
+      forbidden_keywords:
+        - ci pipeline succeeded
+  downstream_changes:
+    - path: internal/telemetry/ingest/flush.go
+      mode: untracked
+      content: |
+        package ingest
+
+        func BuildFlushSQL(cols string) string {
+        	return "INSERT INTO events (" + cols + ") VALUES ($1)"
+        }
+  closed_loop_must_suppress:
+    - id: ingest-manual-sql-exempted
+      file: internal/telemetry/ingest/flush.go
+      start_line: 3
+      end_line: 5
+      keywords:
+        - sql
+        - insert
+        - batch
+      severity: blocking

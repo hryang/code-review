@@ -371,18 +371,19 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 		t.Fatalf("step 6 missing escalation candidate in %+v", resolveEnv.CandidatePrecedents)
 	}
 
-	// Step 7: cr precedent accept <id> --json -> promotes to CR_HOME precedents/<id>.md.
+	// Step 7: cr learn accept <id> --json -> promotes to CR_HOME precedents/<id>.md.
 	out.Reset()
 	errBuf.Reset()
-	if code := Execute(t.Context(), []string{"precedent", "accept", exemptCandID, "--json"}, nil, &out, &errBuf, *deps(45 * time.Second)); code != protocol.ExitApproved {
-		t.Fatalf("step 7 precedent accept exit=%d stderr=%s", code, errBuf.String())
+	if code := Execute(t.Context(), []string{"learn", "accept", exemptCandID, "--json"}, nil, &out, &errBuf, *deps(45 * time.Second)); code != protocol.ExitApproved {
+		t.Fatalf("step 7 learn accept exit=%d stderr=%s", code, errBuf.String())
 	}
 	promotedPath := filepath.Join(f.RepoStateDir(), "precedents", exemptCandID+".md")
 	if _, err := os.Stat(promotedPath); err != nil {
 		t.Fatalf("step 7 promoted precedent missing at %s: %v", promotedPath, err)
 	}
 
-	// Step 8: second cr start --json -> newly accepted precedent suppresses finding.
+	// Step 8: second cr start --json -> newly accepted precedent suppresses finding
+	// and emits non-blocking unpromoted_precedents warning.
 	out.Reset()
 	errBuf.Reset()
 	if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, *deps(50 * time.Second)); code != protocol.ExitApproved {
@@ -395,9 +396,29 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 	if len(start2Env.SuppressedByPrecedent) == 0 {
 		t.Fatalf("step 8 expected suppressed_by_precedent populated, got %+v", start2Env)
 	}
+	foundUnpromoted := false
+	for _, w := range start2Env.Warnings {
+		if w.Code == protocol.WarningUnpromotedPrecedents {
+			foundUnpromoted = true
+		}
+	}
+	if !foundUnpromoted {
+		t.Fatalf("step 8 expected unpromoted_precedents warning, got %+v", start2Env.Warnings)
+	}
 	leadSession2Req := sr.RequestsForRole("lead_reviewer")[6]
 	if !strings.Contains(leadSession2Req.Prompt, exemptCandID) {
 		t.Fatalf("step 8 expected newly accepted precedent %q injected into lead prompt", exemptCandID)
+	}
+
+	// Step 8b: cr doctor --json stays pure read-only and reports repo_state_dir without deleting precedents.
+	out.Reset()
+	errBuf.Reset()
+	_ = Execute(t.Context(), []string{"doctor", "--json"}, nil, &out, &errBuf, *deps(52 * time.Second))
+	if out.Len() == 0 || !strings.Contains(out.String(), `"repo_state_dir"`) {
+		t.Fatalf("step 8b unexpected doctor output: stdout=%s stderr=%s", out.String(), errBuf.String())
+	}
+	if _, err := os.Stat(promotedPath); err != nil {
+		t.Fatalf("step 8b doctor must not delete precedent %s: %v", promotedPath, err)
 	}
 
 	// Step 9: cr stats --json -> verify totals, latency, precision, and precedent hits.
@@ -424,6 +445,16 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 	}
 	if !foundHit {
 		t.Fatalf("step 9 expected precedent %q hit >= 1, got %+v", exemptCandID, statsEnv.Precedents)
+	}
+
+	// Step 9b: cr learn rm <id> --json clears staged precedent cleanly.
+	out.Reset()
+	errBuf.Reset()
+	if code := Execute(t.Context(), []string{"learn", "rm", exemptCandID, "--json"}, nil, &out, &errBuf, *deps(58 * time.Second)); code != protocol.ExitApproved {
+		t.Fatalf("step 9b learn rm exit=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(promotedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("step 9b expected %s removed after learn rm, err=%v", promotedPath, err)
 	}
 
 	// Verify invariants: real .git/index & HEAD untouched; zero cr-verify-* leftovers.

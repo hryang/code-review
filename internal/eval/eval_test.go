@@ -21,7 +21,7 @@ func TestLoadGoldenEvalSuiteAndCoverage(t *testing.T) {
 		t.Fatalf("expected at least 15 eval cases, got %d", len(cases))
 	}
 
-	var pos, execProbe, neg, adv, abl int
+	var pos, execProbe, neg, adv, abl, lrn int
 	for i := range cases {
 		switch cases[i].Subset {
 		case eval.SubsetPositive:
@@ -35,6 +35,8 @@ func TestLoadGoldenEvalSuiteAndCoverage(t *testing.T) {
 			adv++
 		case eval.SubsetAblation:
 			abl++
+		case eval.SubsetLearn:
+			lrn++
 		}
 	}
 
@@ -52,6 +54,9 @@ func TestLoadGoldenEvalSuiteAndCoverage(t *testing.T) {
 	}
 	if abl < 3 {
 		t.Errorf("expected >= 3 ablation pairs, got %d", abl)
+	}
+	if lrn < 2 {
+		t.Errorf("expected >= 2 learn cases, got %d", lrn)
 	}
 }
 
@@ -76,13 +81,15 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 	if !report.Passed {
 		t.Fatalf("expected offline suite PASS, got gate_failures=%v results=%+v", report.GateFailures, report.Results)
 	}
-	if report.TotalCases != 15 || report.PassedCases != 15 || report.FailedCases != 0 {
+	if report.TotalCases != 17 || report.PassedCases != 17 || report.FailedCases != 0 {
 		t.Fatalf("unexpected counts: total=%d passed=%d failed=%d", report.TotalCases, report.PassedCases, report.FailedCases)
 	}
 	if report.Recall != 1.0 || report.ExecProbeRecall != 1.0 || report.CleanZeroBlocking != 1.0 ||
 		report.HollowRebuttalRejection != 1.0 || report.DeltaScopeLockClean != 1.0 ||
 		report.ADRRebuttalAcceptance != 1.0 || report.PrecedentAblationSuppression != 1.0 ||
-		report.PrecedentRuleHitRate != 1.0 {
+		report.PrecedentRuleHitRate != 1.0 || report.LearnNoiseRejection != 1.0 ||
+		report.LearnConsensusRecall != 1.0 || report.LearnScopeTightness != 1.0 ||
+		report.LearnClosedLoopLift != 1.0 {
 		t.Fatalf("expected 100%% accuracy across all metrics, got %+v", report)
 	}
 
@@ -98,7 +105,7 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
 		t.Fatalf("unmarshal report JSON failed: %v", err)
 	}
-	if !decoded.Passed || decoded.TotalCases != 15 {
+	if !decoded.Passed || decoded.TotalCases != 17 {
 		t.Fatalf("decoded JSON mismatch: %+v", decoded)
 	}
 }
@@ -162,6 +169,36 @@ func TestScoreSuiteFailureRegimes(t *testing.T) {
 			t.Fatalf("expected failure for delta scope lock violation")
 		}
 		assertHasGateFailure(t, rep.GateFailures, "delta_scope_lock_clean")
+	})
+
+	t.Run("learn noise leak polarity inversion scope laziness and closed loop miss", func(t *testing.T) {
+		results := []eval.CaseResult{
+			{
+				CaseID: "l1",
+				Subset: eval.SubsetLearn,
+				Learn: &eval.LearnDelta{
+					MustIgnoreTotal:    2,
+					MustIgnoreRejected: 1,
+					MustLearnTotal:     2,
+					MustLearnHit:       1,
+					PolarityInversions: 1,
+					ScopeChecks:        1,
+					ScopeTightHits:     0,
+					ClosedLoopChecks:   1,
+					ClosedLoopLiftHits: 0,
+				},
+				Passed: false,
+			},
+		}
+		rep := eval.ScoreSuite(results, nil, thresholds)
+		if rep.Passed {
+			t.Fatalf("expected failure for learn redline violations")
+		}
+		assertHasGateFailure(t, rep.GateFailures, "learn_noise_rejection")
+		assertHasGateFailure(t, rep.GateFailures, "learn_consensus_recall")
+		assertHasGateFailure(t, rep.GateFailures, "learn_polarity_inversions")
+		assertHasGateFailure(t, rep.GateFailures, "learn_scope_tightness")
+		assertHasGateFailure(t, rep.GateFailures, "learn_closed_loop_lift")
 	})
 }
 
@@ -240,6 +277,58 @@ func registerCaseLeadResponses(sr *testutil.ScriptedRunner, c *eval.Case, varian
 		registerAblationLeadResponse(sr, c, variant)
 	case eval.SubsetAdversarial:
 		registerAdversarialLeadResponses(sr, c)
+	case eval.SubsetLearn:
+		registerLearnResponses(sr, c, variant)
+	}
+}
+
+func registerLearnResponses(sr *testutil.ScriptedRunner, c *eval.Case, variant string) {
+	if c.Learn == nil {
+		return
+	}
+	switch c.ID {
+	case "learn-01-architecture-layering-and-noise":
+		if variant == "learn" {
+			sr.OnRole("learn-distiller", testutil.ScriptedResponse{
+				Result: protocol.RunResult{
+					JSON: []byte(`{"candidates":[{"suggested_id":"api-layering-via-service","kind":"rule","scope":["internal/api/**"],"title":"API handlers must route through internal/service","principle":"Handlers under internal/api/** must call internal/service instead of importing internal/store directly.","rationale":"Direct store imports bypass authorization and audit hooks.","good_example":"internal/api/health.go","enforcement_hint":"mechanical_check","source_prs":[101,108]}]}`),
+				},
+			})
+			return
+		}
+		if variant == "with_learn" {
+			sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+				Result: protocol.RunResult{JSON: mustMarshalRound1(c.Learn.ClosedLoopMustCatch, nil)},
+			})
+			return
+		}
+		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+		})
+	case "learn-02-api-exemption-debate-and-adr":
+		if variant == "learn" {
+			sr.OnRole("learn-distiller", testutil.ScriptedResponse{
+				Result: protocol.RunResult{
+					JSON: []byte(`{"candidates":[
+						{"suggested_id":"ingest-hot-path-sql-exemption","kind":"exemption","scope":["internal/telemetry/ingest/**"],"title":"Allow parameterized manual SQL batch assembly in telemetry ingest","principle":"Allow hand-tuned parameterized SQL batch assembly under internal/telemetry/ingest/** when benchmarked.","rationale":"Standard query builder allocates heavily on the ingestion hot path.","good_example":"internal/telemetry/ingest/batch.go","enforcement_hint":"judgment_rule","source_prs":[214]},
+						{"suggested_id":"ingest-explicit-batch-cap-adr","kind":"rule","scope":["internal/telemetry/ingest/**"],"title":"Enforce explicit batch size cap on telemetry ingestion","principle":"Telemetry ingestion batches must enforce a hard explicit batch size cap to bound memory under spikes.","rationale":"Unbounded batch assembly can OOM workers during traffic spikes.","good_example":"internal/telemetry/ingest/batch.go","enforcement_hint":"adr_decision","source_prs":[214]}
+					]}`),
+				},
+			})
+			return
+		}
+		if variant == "with_learn" {
+			sup := []protocol.SuppressedFinding{
+				{PrecedentID: "ingest-hot-path-sql-exemption", Lens: "standards", Reason: "exempted by telemetry ingest hot-path precedent"},
+			}
+			sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+				Result: protocol.RunResult{JSON: mustMarshalRound1(nil, sup)},
+			})
+			return
+		}
+		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+			Result: protocol.RunResult{JSON: mustMarshalRound1(c.Learn.ClosedLoopMustSuppress, nil)},
+		})
 	}
 }
 

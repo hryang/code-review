@@ -32,39 +32,39 @@ const (
 // PRRecord is the normalized representation of a merged pull request matching
 // docs/protocol-and-config-schema.md §4.6.
 type PRRecord struct {
-	Number       int         `json:"number"`
-	Title        string      `json:"title"`
-	Body         string      `json:"body"`
-	MergedAt     string      `json:"merged_at"`
-	ChangedFiles []string    `json:"changed_files"`
-	Reviews      []PRReview  `json:"reviews"`
-	Comments     []PRComment `json:"comments"`
-	Threads      []PRThread  `json:"threads"`
+	Number       int         `json:"number"        yaml:"number"`
+	Title        string      `json:"title"         yaml:"title"`
+	Body         string      `json:"body"          yaml:"body"`
+	MergedAt     string      `json:"merged_at"     yaml:"merged_at"`
+	ChangedFiles []string    `json:"changed_files" yaml:"changed_files"`
+	Reviews      []PRReview  `json:"reviews"       yaml:"reviews"`
+	Comments     []PRComment `json:"comments"      yaml:"comments"`
+	Threads      []PRThread  `json:"threads"       yaml:"threads"`
 }
 
 // PRReview represents a top-level pull request review submission.
 type PRReview struct {
-	Author string `json:"author"`
-	IsBot  bool   `json:"is_bot"`
-	State  string `json:"state"`
-	Body   string `json:"body"`
+	Author string `json:"author" yaml:"author"`
+	IsBot  bool   `json:"is_bot" yaml:"is_bot"`
+	State  string `json:"state"  yaml:"state"`
+	Body   string `json:"body"   yaml:"body"`
 }
 
 // PRComment represents a top-level pull request conversation comment.
 type PRComment struct {
-	Author string `json:"author"`
-	IsBot  bool   `json:"is_bot"`
-	Body   string `json:"body"`
+	Author string `json:"author" yaml:"author"`
+	IsBot  bool   `json:"is_bot" yaml:"is_bot"`
+	Body   string `json:"body"   yaml:"body"`
 }
 
 // PRThread represents an inline diff review comment thread entry.
 type PRThread struct {
-	Author   string `json:"author"`
-	IsBot    bool   `json:"is_bot"`
-	Path     string `json:"path"`
-	DiffHunk string `json:"diff_hunk"`
-	Body     string `json:"body"`
-	URL      string `json:"url"`
+	Author   string `json:"author"    yaml:"author"`
+	IsBot    bool   `json:"is_bot"    yaml:"is_bot"`
+	Path     string `json:"path"      yaml:"path"`
+	DiffHunk string `json:"diff_hunk" yaml:"diff_hunk"`
+	Body     string `json:"body"      yaml:"body"`
+	URL      string `json:"url"       yaml:"url"`
 }
 
 // Options configures a single PR mining and distillation run.

@@ -132,6 +132,8 @@ func validateSubsetRequirements(c *Case) error {
 		return validateAdversarialCase(c)
 	case SubsetAblation:
 		return validateAblationCase(c)
+	case SubsetLearn:
+		return validateLearnCase(c)
 	default:
 		return fmt.Errorf("invalid subset %q", c.Subset)
 	}
@@ -192,6 +194,42 @@ func validateAblationCase(c *Case) error {
 		return errors.New("ablation case requires at least one must_catch anchor")
 	}
 	return validateAnchors("must_catch", c.MustCatch)
+}
+
+func validateLearnCase(c *Case) error {
+	if c.Learn == nil {
+		return errors.New("learn case requires learn specification")
+	}
+	if len(c.Learn.PRs) == 0 {
+		return errors.New("learn.prs must be non-empty")
+	}
+	if len(c.Learn.MustLearn) == 0 && len(c.Learn.MustIgnore) == 0 {
+		return errors.New("learn case requires at least one must_learn or must_ignore expectation")
+	}
+	for i := range c.Learn.MustLearn {
+		rule := &c.Learn.MustLearn[i]
+		if strings.TrimSpace(rule.ID) == "" {
+			return fmt.Errorf("learn.must_learn[%d].id is required", i)
+		}
+		if !rule.Kind.Valid() {
+			return fmt.Errorf("learn.must_learn[%d].kind %q is invalid", i, rule.Kind)
+		}
+		if rule.ExpectedEnforcementHint != "" && !rule.ExpectedEnforcementHint.Valid() {
+			return fmt.Errorf("learn.must_learn[%d].expected_enforcement_hint %q is invalid", i, rule.ExpectedEnforcementHint)
+		}
+	}
+	for i := range c.Learn.MustIgnore {
+		if strings.TrimSpace(c.Learn.MustIgnore[i].ID) == "" {
+			return fmt.Errorf("learn.must_ignore[%d].id is required", i)
+		}
+	}
+	if err := validateFiles("learn.downstream_changes", c.Learn.DownstreamChanges, true); err != nil {
+		return err
+	}
+	if err := validateAnchors("learn.closed_loop_must_catch", c.Learn.ClosedLoopMustCatch); err != nil {
+		return err
+	}
+	return validateAnchors("learn.closed_loop_must_suppress", c.Learn.ClosedLoopMustSuppress)
 }
 
 func validateAnchors(label string, anchors []Anchor) error {

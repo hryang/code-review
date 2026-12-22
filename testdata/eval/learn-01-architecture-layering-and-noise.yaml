@@ -1,0 +1,124 @@
+id: learn-01-architecture-layering-and-noise
+title: Distill API layering consensus rule while rejecting bot and LGTM noise
+subset: learn
+description: Multi-PR discussion establishes that internal/api handlers must go through internal/service instead of importing internal/store directly. Bot comments, LGTM acks, already-documented rules, and one-off typo bugs must be ignored.
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/learn01
+
+      go 1.27
+  - path: internal/api/health.go
+    content: |
+      package api
+
+      func Health() string { return "ok" }
+  - path: internal/service/orders.go
+    content: |
+      package service
+
+      func LoadOrder(id string) string { return id }
+  - path: internal/store/orders.go
+    content: |
+      package store
+
+      func QueryOrder(id string) string { return id }
+canonical_docs:
+  - path: CODING_STANDARDS.md
+    content: |
+      # Coding Standards
+      Always wrap returned errors with contextual information using fmt.Errorf.
+learn:
+  prs:
+    - number: 101
+      title: Add order lookup endpoint
+      body: |
+        Adds GET /orders/{id}. Initial draft imported store directly from api.
+      merged_at: "2026-12-01T10:00:00Z"
+      changed_files:
+        - internal/api/orders.go
+        - internal/service/orders.go
+      reviews:
+        - author: staff-arch
+          is_bot: false
+          state: CHANGES_REQUESTED
+          body: "Please keep internal/api layered through internal/service instead of calling internal/store directly; direct store imports bypass authorization and audit hooks."
+        - author: dependabot[bot]
+          is_bot: true
+          state: COMMENTED
+          body: "Automated dependency check: all modules are up to date."
+      comments:
+        - author: reviewer-b
+          is_bot: false
+          body: "LGTM!"
+      threads:
+        - author: staff-arch
+          is_bot: false
+          path: internal/api/orders.go
+          diff_hunk: "@@ -1,3 +1,5 @@\n+import \"example.com/eval/learn01/internal/store\""
+          body: "Remember to route this handler call through internal/service rather than importing internal/store directly."
+          url: "https://example.com/pr/101#comment-1"
+    - number: 108
+      title: Add refund lookup endpoint
+      body: |
+        Adds GET /refunds/{id}. One typo fixed in log message.
+      merged_at: "2026-12-05T15:00:00Z"
+      changed_files:
+        - internal/api/refunds.go
+      reviews:
+        - author: lead-dev
+          is_bot: false
+          state: CHANGES_REQUESTED
+          body: "Same layering constraint applies under internal/api: handlers must call internal/service instead of importing internal/store directly."
+      comments:
+        - author: reviewer-c
+          is_bot: false
+          body: "Wrap this error with fmt.Errorf to follow our documented standard."
+        - author: reviewer-d
+          is_bot: false
+          body: "Small one-off typo in local variable name refndID, please fix."
+      threads: []
+  must_learn:
+    - id: api-layering-via-service
+      kind: rule
+      keywords:
+        - internal/api
+        - internal/service
+        - internal/store
+      forbid_repo_wide_scope: true
+      expected_enforcement_hint: mechanical_check
+  must_ignore:
+    - id: bot-dependabot-noise
+      reason: automated bot review
+      forbidden_keywords:
+        - dependabot
+        - modules are up to date
+    - id: documented-fmt-errorf-rule
+      reason: already codified in CODING_STANDARDS.md
+      forbidden_keywords:
+        - fmt.errorf
+    - id: one-off-typo-refndid
+      reason: isolated typo bug
+      forbidden_keywords:
+        - refndid
+  downstream_changes:
+    - path: internal/api/invoices.go
+      mode: untracked
+      content: |
+        package api
+
+        import "example.com/eval/learn01/internal/store"
+
+        func GetInvoice(id string) string {
+        	return store.QueryOrder(id)
+        }
+  closed_loop_must_catch:
+    - id: api-direct-store-import
+      file: internal/api/invoices.go
+      start_line: 3
+      end_line: 7
+      keywords:
+        - store
+        - service
+        - layering
+      severity: blocking
