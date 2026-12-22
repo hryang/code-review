@@ -39,7 +39,7 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 		agyMode = "accept-edits"
 	}
 
-	args := []string{"-p", "--mode", agyMode, "--sandbox", "--disable-slash-commands"}
+	args := []string{"-p", "--mode", agyMode, "--sandbox", "--disable-slash-commands", "--output-format", "json"}
 	for _, dir := range nonEmptyDirs(req.ReadOnlyDirs) {
 		args = append(args, "--add-dir", dir)
 	}
@@ -60,7 +60,7 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 			return protocol.RunResult{}, err
 		}
 		defer cleanup()
-		args = append(args, "--output-format", "json", "--json-schema", schemaPath)
+		args = append(args, "--json-schema", schemaPath)
 	}
 
 	out, err := execCommand(ctx, &execSpec{

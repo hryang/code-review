@@ -305,12 +305,43 @@ func TestAgyRunnerEphemeralAndRawMarkdown(t *testing.T) {
 	if modeIdx < 0 || modeIdx+1 >= len(capData.Args) || capData.Args[modeIdx+1] != "accept-edits" {
 		t.Fatalf("expected --mode accept-edits, got %v", capData.Args)
 	}
+	fmtIdx := slices.Index(capData.Args, "--output-format")
+	if fmtIdx < 0 || fmtIdx+1 >= len(capData.Args) || capData.Args[fmtIdx+1] != "json" {
+		t.Fatalf("expected --output-format json, got %v", capData.Args)
+	}
 	if slices.Contains(capData.Args, "--json-schema") {
 		t.Fatalf("unexpected --json-schema in raw markdown mode: %v", capData.Args)
 	}
 	if !strings.Contains(res.Output, "# Lens Report") {
 		t.Fatalf("unexpected markdown output: %q", res.Output)
 	}
+
+	t.Run("parses json envelope without schema", func(t *testing.T) {
+		envelope := `{"conversation_id":"conv-md","result":"# Lens Report\n\nAll good.","usage":{"input_tokens":55,"output_tokens":19}}`
+		t.Setenv("CR_HELPER_STDOUT", envelope)
+
+		envRes, envErr := r.Run(t.Context(), protocol.RunRequest{
+			WorkDir:     t.TempDir(),
+			SandboxMode: protocol.SandboxEphemeralWorktreeExec,
+			Prompt:      "review this",
+			Timeout:     10 * time.Second,
+		})
+		if envErr != nil {
+			t.Fatalf("AgyRunner.Run envelope: %v", envErr)
+		}
+		if envRes.ResumeToken != "conv-md" {
+			t.Errorf("ResumeToken = %q, want conv-md", envRes.ResumeToken)
+		}
+		if envRes.Tokens.InputTokens != 55 || envRes.Tokens.OutputTokens != 19 {
+			t.Errorf("Tokens = %+v, want {55 19}", envRes.Tokens)
+		}
+		if envRes.Output != "# Lens Report\n\nAll good." {
+			t.Errorf("Output = %q, want markdown body", envRes.Output)
+		}
+		if envRes.JSON != nil {
+			t.Errorf("JSON = %q, want nil when no schema requested", string(envRes.JSON))
+		}
+	})
 }
 
 func TestCodexRunnerLargeStdinSandboxResumeAndJSONL(t *testing.T) {
@@ -359,7 +390,7 @@ func TestCodexRunnerLargeStdinSandboxResumeAndJSONL(t *testing.T) {
 	if capData.Args[len(capData.Args)-1] != "-" {
 		t.Errorf("expected trailing '-' stdin marker, got %v", capData.Args)
 	}
-	for _, want := range []string{"exec", "-s", "read-only", "-C", workDir, "--add-dir", refDir, "resume", "-m", "o3", "--json", "-o", "--output-schema", "thr-prev"} {
+	for _, want := range []string{"exec", "--skip-git-repo-check", "-s", "read-only", "-C", workDir, "--add-dir", refDir, "resume", "-m", "o3", "--json", "-o", "--output-schema", "thr-prev"} {
 		if !slices.Contains(capData.Args, want) {
 			t.Errorf("missing expected arg %q in %v", want, capData.Args)
 		}

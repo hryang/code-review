@@ -88,7 +88,7 @@ func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, 
 	// fresh and resumed invocations satisfy `codex exec [OPTIONS] <COMMAND>`.
 	// In repo-read-only mode, `-s read-only` enforces read-only access while --add-dir
 	// exposes mounted reference directories.
-	args := []string{"exec", "-s", codexSandbox}
+	args := []string{"exec", "--skip-git-repo-check", "-s", codexSandbox}
 	if workDir := strings.TrimSpace(req.WorkDir); workDir != "" {
 		args = append(args, "-C", workDir)
 	}
