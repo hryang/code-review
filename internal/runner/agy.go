@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,6 +13,13 @@ import (
 
 // DefaultAgyBinary is the default executable name for the agy CLI runner.
 const DefaultAgyBinary = "agy"
+
+const (
+	agySchemaContractHeader = "\n\n[JSON_SCHEMA_CONTRACT]\n" +
+		"Do NOT call exit_plan_mode or any editing tool. Respond directly in your final message " +
+		"with ONLY a single valid JSON object conforming to this JSON Schema (no markdown code fences, no commentary):\n"
+	agyMaxStreamLineBytes = 4 * 1024 * 1024
+)
 
 // AgyRunner executes headless Review Lens and Lead Reviewer invocations via agy.
 type AgyRunner struct {
@@ -27,7 +35,23 @@ func NewAgyRunner(binary string) *AgyRunner {
 	return &AgyRunner{Binary: trimmed}
 }
 
-// Run executes req via agy in print mode with the prompt piped strictly over stdin.
+type agyStreamInput struct {
+	Event   string                `json:"event"`
+	Message agyStreamInputMessage `json:"message"`
+}
+
+type agyStreamInputMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type agyStreamEvent struct {
+	Event          string       `json:"event"`
+	ConversationID string       `json:"conversation_id"`
+	Result         *agyEnvelope `json:"result"`
+}
+
+// Run executes req via agy in stream-json mode with the prompt streamed strictly over stdin NDJSON.
 func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.RunResult, error) { //nolint:gocritic // satisfies protocol.Runner interface signature
 	sandboxMode, err := resolveSandboxMode(req.SandboxMode)
 	if err != nil {
@@ -39,7 +63,16 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 		agyMode = "accept-edits"
 	}
 
-	args := []string{"-p", "--mode", agyMode, "--sandbox", "--disable-slash-commands", "--output-format", "json"}
+	// agy v1.6+ requires `-p=` with `--input-format stream-json --output-format stream-json`
+	// to stream arbitrarily large prompts on stdin. Omit `--disable-slash-commands` because
+	// it disables `--mode plan`; guard leading slashes in the prompt payload instead.
+	args := []string{
+		"-p=",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--mode", agyMode,
+		"--sandbox",
+	}
 	for _, dir := range nonEmptyDirs(req.ReadOnlyDirs) {
 		args = append(args, "--add-dir", dir)
 	}
@@ -52,22 +85,25 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 
 	schema := strings.TrimSpace(req.JSONSchema)
 	hasSchema := schema != ""
-	if hasSchema {
-		var schemaPath string
-		var cleanup func()
-		schemaPath, cleanup, err = writeTempFile("cr-agy-schema-*.json", schema)
-		if err != nil {
-			return protocol.RunResult{}, err
-		}
-		defer cleanup()
-		args = append(args, "--json-schema", schemaPath)
+	promptText := buildAgyPrompt(req.Prompt, schema)
+
+	stdinLine, err := json.Marshal(agyStreamInput{
+		Event: "user",
+		Message: agyStreamInputMessage{
+			Role:    "user",
+			Content: promptText,
+		},
+	})
+	if err != nil {
+		return protocol.RunResult{}, fmt.Errorf("encode agy stream input: %w", err)
 	}
+	stdinLine = append(stdinLine, '\n')
 
 	out, err := execCommand(ctx, &execSpec{
 		Binary:  r.Binary,
 		Args:    args,
 		Dir:     req.WorkDir,
-		Stdin:   req.Prompt,
+		Stdin:   string(stdinLine),
 		Timeout: req.Timeout,
 	})
 	result := parseAgyOutput(out.Stdout, hasSchema)
@@ -76,6 +112,17 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 		return result, fmt.Errorf("agy run: %w", err)
 	}
 	return result, nil
+}
+
+func buildAgyPrompt(prompt, schema string) string {
+	promptText := prompt
+	if strings.HasPrefix(strings.TrimLeft(promptText, " \t\r\n"), "/") {
+		promptText = "Prompt:\n" + promptText
+	}
+	if schema != "" {
+		promptText += agySchemaContractHeader + schema
+	}
+	return promptText
 }
 
 type agyEnvelope struct {
@@ -127,39 +174,101 @@ func parseAgyOutput(stdout []byte, expectJSON bool) protocol.RunResult {
 		return res
 	}
 
+	if parsed, ok := parseAgyStreamOutput(trimmed, expectJSON); ok {
+		return parsed
+	}
+
 	var env agyEnvelope
 	if err := json.Unmarshal(trimmed, &env); err == nil && env.isEnvelope() {
-		res.ResumeToken = env.resumeToken()
-		if env.Usage != nil {
-			res.Tokens = protocol.TokenUsage{
-				InputTokens:  env.Usage.InputTokens,
-				OutputTokens: env.Usage.OutputTokens,
-			}
-		}
-
-		structured := bytes.TrimSpace(env.StructuredOutput)
-		textBody := env.textBody()
-		switch {
-		case len(structured) > 0 && !bytes.Equal(structured, []byte("null")):
-			res.JSON = append([]byte(nil), structured...)
-			if textBody != "" {
-				res.Output = textBody
-			} else {
-				res.Output = string(structured)
-			}
-		case textBody != "":
-			res.Output = textBody
-			if expectJSON {
-				res.JSON = []byte(strings.TrimSpace(textBody))
-			}
-		default:
-			res.Output = ""
-		}
+		populateFromAgyEnvelope(&res, &env, expectJSON)
 		return res
 	}
 
 	if expectJSON {
-		res.JSON = append([]byte(nil), trimmed...)
+		res.JSON = cleanJSONPayload(trimmed)
 	}
 	return res
+}
+
+func parseAgyStreamOutput(stdout []byte, expectJSON bool) (protocol.RunResult, bool) {
+	var res protocol.RunResult
+	var sawStreamEvent bool
+	var initConvID string
+	var resultEnv *agyEnvelope
+
+	scanner := bufio.NewScanner(bytes.NewReader(stdout))
+	scanner.Buffer(make([]byte, 0, 64*1024), agyMaxStreamLineBytes)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var ev agyStreamEvent
+		if err := json.Unmarshal(line, &ev); err != nil || ev.Event == "" {
+			continue
+		}
+		sawStreamEvent = true
+		if id := strings.TrimSpace(ev.ConversationID); id != "" && initConvID == "" {
+			initConvID = id
+		}
+		if ev.Event == "result" && ev.Result != nil {
+			envCopy := *ev.Result
+			resultEnv = &envCopy
+		}
+	}
+	if !sawStreamEvent {
+		return protocol.RunResult{}, false
+	}
+	if resultEnv != nil {
+		populateFromAgyEnvelope(&res, resultEnv, expectJSON)
+	}
+	if res.ResumeToken == "" {
+		res.ResumeToken = initConvID
+	}
+	return res, true
+}
+
+func populateFromAgyEnvelope(res *protocol.RunResult, env *agyEnvelope, expectJSON bool) {
+	res.ResumeToken = env.resumeToken()
+	if env.Usage != nil {
+		res.Tokens = protocol.TokenUsage{
+			InputTokens:  env.Usage.InputTokens,
+			OutputTokens: env.Usage.OutputTokens,
+		}
+	}
+
+	structured := bytes.TrimSpace(env.StructuredOutput)
+	textBody := env.textBody()
+	switch {
+	case len(structured) > 0 && !bytes.Equal(structured, []byte("null")):
+		res.JSON = append([]byte(nil), structured...)
+		if textBody != "" {
+			res.Output = textBody
+		} else {
+			res.Output = string(structured)
+		}
+	case textBody != "":
+		res.Output = textBody
+		if expectJSON {
+			res.JSON = cleanJSONPayload([]byte(textBody))
+		}
+	default:
+		res.Output = ""
+	}
+}
+
+func cleanJSONPayload(raw []byte) []byte {
+	trimmed := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(trimmed, "```") {
+		return []byte(trimmed)
+	}
+	_, after, ok := strings.Cut(trimmed, "\n")
+	if !ok {
+		return []byte(trimmed)
+	}
+	inner := strings.TrimSpace(after)
+	if before, ok := strings.CutSuffix(inner, "```"); ok {
+		return []byte(strings.TrimSpace(before))
+	}
+	return []byte(trimmed)
 }

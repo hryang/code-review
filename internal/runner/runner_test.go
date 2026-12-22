@@ -227,13 +227,14 @@ func TestAgyRunnerLargeStdinAddDirAndEnvelope(t *testing.T) {
 	refDir2 := writeSentinelDir(t, "ref-two")
 	workDir := t.TempDir()
 
-	prompt, wantSHA := makeLargePrompt(600 * 1024)
+	prompt, _ := makeLargePrompt(600 * 1024)
 	schema := `{"type":"object","required":["new_findings"]}`
-	envelope := `{"conversation_id":"conv-123","result":"{\"new_findings\":[]}","usage":{"input_tokens":120,"output_tokens":45,"cached_tokens":30}}`
+	streamOut := `{"event":"init","conversation_id":"conv-init"}` + "\n" +
+		`{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"` + "```json\\n{\\\"new_findings\\\":[]}\\n```" + `","usage":{"input_tokens":120,"output_tokens":45,"cache_read_tokens":30}}}`
 
 	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
 	t.Setenv("CR_HELPER_CAPTURE", capturePath)
-	t.Setenv("CR_HELPER_STDOUT", envelope)
+	t.Setenv("CR_HELPER_STDOUT", streamOut)
 
 	r := NewAgyRunner(fake)
 	res, err := r.Run(t.Context(), protocol.RunRequest{
@@ -251,24 +252,29 @@ func TestAgyRunnerLargeStdinAddDirAndEnvelope(t *testing.T) {
 	}
 
 	capData := readCapture(t, capturePath)
-	if capData.StdinLen != len(prompt) || capData.StdinSHA256 != wantSHA {
-		t.Fatalf("stdin mismatch: got len=%d sha=%s, want len=%d sha=%s",
-			capData.StdinLen, capData.StdinSHA256, len(prompt), wantSHA)
+	if capData.StdinLen <= len(prompt) {
+		t.Fatalf("expected NDJSON-wrapped stdin larger than prompt: got len=%d, prompt=%d",
+			capData.StdinLen, len(prompt))
 	}
 	joinedArgs := strings.Join(capData.Args, " ")
 	if strings.Contains(joinedArgs, "LINE-OF-DIFF-AND-PROMPT-PAYLOAD") {
 		t.Fatalf("prompt leaked into argv: %s", joinedArgs)
 	}
-	for _, flag := range []string{"-p", "--mode", "plan", "--sandbox", "--disable-slash-commands", "--conversation", "prev-conv", "--model", "gemini-pro", "--output-format", "json", "--json-schema"} {
+	for _, flag := range []string{"-p=", "--input-format", "stream-json", "--output-format", "--mode", "plan", "--sandbox", "--conversation", "prev-conv", "--model", "gemini-pro"} {
 		if !slices.Contains(capData.Args, flag) {
 			t.Errorf("missing expected flag %q in %v", flag, capData.Args)
+		}
+	}
+	for _, forbidden := range []string{"--disable-slash-commands", "--json-schema"} {
+		if slices.Contains(capData.Args, forbidden) {
+			t.Errorf("unexpected forbidden flag %q in %v", forbidden, capData.Args)
 		}
 	}
 	if !slices.Equal(capData.AddDirReads, []string{"ref-one", "ref-two"}) {
 		t.Errorf("unexpected --add-dir reads: %v", capData.AddDirReads)
 	}
-	if !capData.SchemaExists || capData.SchemaBody != schema {
-		t.Errorf("schema file mismatch: exists=%v body=%q", capData.SchemaExists, capData.SchemaBody)
+	if capData.SchemaExists {
+		t.Errorf("expected no CLI schema file flag, got schema file %q", capData.SchemaBody)
 	}
 	if res.ResumeToken != "conv-123" {
 		t.Errorf("ResumeToken = %q, want conv-123", res.ResumeToken)
@@ -293,7 +299,7 @@ func TestAgyRunnerEphemeralAndRawMarkdown(t *testing.T) {
 	res, err := r.Run(t.Context(), protocol.RunRequest{
 		WorkDir:     t.TempDir(),
 		SandboxMode: protocol.SandboxEphemeralWorktreeExec,
-		Prompt:      "review this",
+		Prompt:      "/review this carefully",
 		Timeout:     10 * time.Second,
 	})
 	if err != nil {
@@ -306,8 +312,8 @@ func TestAgyRunnerEphemeralAndRawMarkdown(t *testing.T) {
 		t.Fatalf("expected --mode accept-edits, got %v", capData.Args)
 	}
 	fmtIdx := slices.Index(capData.Args, "--output-format")
-	if fmtIdx < 0 || fmtIdx+1 >= len(capData.Args) || capData.Args[fmtIdx+1] != "json" {
-		t.Fatalf("expected --output-format json, got %v", capData.Args)
+	if fmtIdx < 0 || fmtIdx+1 >= len(capData.Args) || capData.Args[fmtIdx+1] != "stream-json" {
+		t.Fatalf("expected --output-format stream-json, got %v", capData.Args)
 	}
 	if slices.Contains(capData.Args, "--json-schema") {
 		t.Fatalf("unexpected --json-schema in raw markdown mode: %v", capData.Args)
@@ -316,8 +322,36 @@ func TestAgyRunnerEphemeralAndRawMarkdown(t *testing.T) {
 		t.Fatalf("unexpected markdown output: %q", res.Output)
 	}
 
-	t.Run("parses json envelope without schema", func(t *testing.T) {
-		envelope := `{"conversation_id":"conv-md","result":"# Lens Report\n\nAll good.","usage":{"input_tokens":55,"output_tokens":19}}`
+	t.Run("parses stream-json result without schema", func(t *testing.T) {
+		streamOut := `{"event":"init","conversation_id":"conv-stream-md"}` + "\n" +
+			`{"event":"result","result":{"conversation_id":"conv-stream-md","status":"SUCCESS","response":"# Lens Report\n\nAll good.","usage":{"input_tokens":55,"output_tokens":19}}}`
+		t.Setenv("CR_HELPER_STDOUT", streamOut)
+
+		envRes, envErr := r.Run(t.Context(), protocol.RunRequest{
+			WorkDir:     t.TempDir(),
+			SandboxMode: protocol.SandboxEphemeralWorktreeExec,
+			Prompt:      "review this",
+			Timeout:     10 * time.Second,
+		})
+		if envErr != nil {
+			t.Fatalf("AgyRunner.Run stream-json: %v", envErr)
+		}
+		if envRes.ResumeToken != "conv-stream-md" {
+			t.Errorf("ResumeToken = %q, want conv-stream-md", envRes.ResumeToken)
+		}
+		if envRes.Tokens.InputTokens != 55 || envRes.Tokens.OutputTokens != 19 {
+			t.Errorf("Tokens = %+v, want {55 19}", envRes.Tokens)
+		}
+		if envRes.Output != "# Lens Report\n\nAll good." {
+			t.Errorf("Output = %q, want markdown body", envRes.Output)
+		}
+		if envRes.JSON != nil {
+			t.Errorf("JSON = %q, want nil when no schema requested", string(envRes.JSON))
+		}
+	})
+
+	t.Run("parses single json envelope fallback without schema", func(t *testing.T) {
+		envelope := `{"conversation_id":"conv-md","result":"# Lens Report\n\nFallback ok.","usage":{"input_tokens":12,"output_tokens":7}}`
 		t.Setenv("CR_HELPER_STDOUT", envelope)
 
 		envRes, envErr := r.Run(t.Context(), protocol.RunRequest{
@@ -332,14 +366,25 @@ func TestAgyRunnerEphemeralAndRawMarkdown(t *testing.T) {
 		if envRes.ResumeToken != "conv-md" {
 			t.Errorf("ResumeToken = %q, want conv-md", envRes.ResumeToken)
 		}
-		if envRes.Tokens.InputTokens != 55 || envRes.Tokens.OutputTokens != 19 {
-			t.Errorf("Tokens = %+v, want {55 19}", envRes.Tokens)
+		if envRes.Tokens.InputTokens != 12 || envRes.Tokens.OutputTokens != 7 {
+			t.Errorf("Tokens = %+v, want {12 7}", envRes.Tokens)
 		}
-		if envRes.Output != "# Lens Report\n\nAll good." {
+		if envRes.Output != "# Lens Report\n\nFallback ok." {
 			t.Errorf("Output = %q, want markdown body", envRes.Output)
 		}
 		if envRes.JSON != nil {
 			t.Errorf("JSON = %q, want nil when no schema requested", string(envRes.JSON))
+		}
+	})
+
+	t.Run("guards leading slash in prompt", func(t *testing.T) {
+		got := buildAgyPrompt("  /plan do not expand", "")
+		if !strings.HasPrefix(got, "Prompt:\n") {
+			t.Errorf("expected Prompt: guard prefix, got %q", got)
+		}
+		unchanged := buildAgyPrompt("regular prompt", "")
+		if unchanged != "regular prompt" {
+			t.Errorf("unexpected modification of regular prompt: %q", unchanged)
 		}
 	})
 }

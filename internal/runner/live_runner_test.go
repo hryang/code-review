@@ -41,7 +41,7 @@ func TestLiveAgyAndCodexReadOnlySmoke(t *testing.T) {
 				WorkDir:     repoDir,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Prompt:      "Read sample.txt and reply with the exact single line OK without editing any files.",
-				Timeout:     60 * time.Second,
+				Timeout:     90 * time.Second,
 			})
 			if err != nil {
 				t.Fatalf("%s live run failed: %v", tc.name, err)
