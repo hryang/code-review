@@ -1,0 +1,65 @@
+version: 2
+
+project_name: cr
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: cr
+    main: ./cmd/cr
+    binary: cr
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/hryang/code-review/internal/cli.Version={{.Version}}
+      - -X github.com/hryang/code-review/internal/cli.Commit={{.ShortCommit}}
+      - -X github.com/hryang/code-review/internal/cli.BuildDate={{.Date}}
+
+archives:
+  - id: default
+    name_template: "cr_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+# Requires HOMEBREW_TAP_GITHUB_TOKEN secret with write access to hryang/homebrew-tap.
+brews:
+  - name: cr
+    repository:
+      owner: hryang
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    homepage: https://github.com/hryang/code-review
+    description: Multi-lens, multi-round local code review CLI for coding agents
+    license: MIT
+    test: |
+      system "#{bin}/cr", "version"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
