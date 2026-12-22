@@ -1,0 +1,672 @@
+package reviewer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/runner"
+	"github.com/hryang/code-review/internal/telemetry"
+	"github.com/hryang/code-review/internal/testutil"
+)
+
+type fakeVerificationExecutor struct {
+	called  int
+	lastReq VerificationRequest
+	outcome VerificationOutcome
+	err     error
+}
+
+func (f *fakeVerificationExecutor) RunVerification(_ context.Context, req *VerificationRequest) (VerificationOutcome, error) {
+	f.called++
+	if req != nil {
+		f.lastReq = *req
+	}
+	return f.outcome, f.err
+}
+
+func TestDiscoverSpecsFourTiers(t *testing.T) {
+	t.Run("tier 1 explicit flag and config spec_paths", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		f.WriteFile("custom/explicit.md", []byte("# Explicit Spec\n"))
+		f.WriteFile("rfcs/cfg-spec.md", []byte("# Config Spec\n"))
+		f.WriteFile("rfcs/changed.md", []byte("# Changed Spec\n"))
+		f.CommitAll("add specs")
+
+		got := DiscoverSpecs(t.Context(), f.RepoDir, "HEAD~1", "custom/explicit.md", []string{"rfcs/cfg-spec.md"}, []string{"rfcs/changed.md"})
+		if !got.Found || got.Tier != 1 || got.ResolvedSpecPath != "custom/explicit.md" {
+			t.Fatalf("unexpected tier 1 flag discovery: %+v", got)
+		}
+
+		gotCfg := DiscoverSpecs(t.Context(), f.RepoDir, "HEAD~1", "", []string{"rfcs/cfg-spec.md"}, []string{"rfcs/changed.md"})
+		if !gotCfg.Found || gotCfg.Tier != 1 || gotCfg.ResolvedSpecPath != "rfcs/cfg-spec.md" {
+			t.Fatalf("unexpected tier 1 config discovery: %+v", gotCfg)
+		}
+	})
+
+	t.Run("tier 2 co-changed design doc excludes generic and canonical docs", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		f.WriteFile("CHANGELOG.md", []byte("# Changelog\n"))
+		f.WriteFile("README.md", []byte("# Readme\n"))
+		f.WriteFile("LICENSE.md", []byte("MIT\n"))
+		f.WriteFile("GLOSSARY.md", []byte("# Glossary\n"))
+		f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\n"))
+		f.WriteFile("CONTRIBUTING.md", []byte("# Contributing\n"))
+		f.WriteFile("AGENTS.md", []byte("# Agents\n"))
+		f.WriteFile("CLAUDE.md", []byte("# Claude\n"))
+		f.WriteFile(".review/notes.md", []byte("# Internal\n"))
+		f.WriteFile("rfcs/auth-design.md", []byte("# Auth Design\n"))
+
+		changed := []string{
+			"CHANGELOG.md", "README.md", "LICENSE.md", "GLOSSARY.md",
+			"CODING_STANDARDS.md", "CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md",
+			".review/notes.md", "rfcs/auth-design.md",
+		}
+		got := DiscoverSpecs(t.Context(), f.RepoDir, "main", "", nil, changed)
+		if !got.Found || got.Tier != 2 || got.ResolvedSpecPath != "rfcs/auth-design.md" {
+			t.Fatalf("unexpected tier 2 discovery: %+v", got)
+		}
+	})
+
+	t.Run("tier 3 tracked md matches branch slug and commit ticket refs", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		f.WriteFile("rfcs/auth-design.md", []byte("---\ntitle: OAuth Login\nticket: PROJ-42\n---\n\n# Authentication Redesign\n"))
+		f.WriteFile("notes/unrelated.md", []byte("# Grocery List\n"))
+		f.CommitAll("add design docs")
+
+		f.AddBranch("feat/auth-design")
+		got := DiscoverSpecs(t.Context(), f.RepoDir, "main", "", nil, []string{"pkg/server.go"})
+		if !got.Found || got.Tier != 3 || got.ResolvedSpecPath != "rfcs/auth-design.md" {
+			t.Fatalf("unexpected tier 3 branch match: %+v", got)
+		}
+
+		// Match via commit log ticket reference on a generic branch name.
+		f.AddBranch("work")
+		f.WriteFile("pkg/x.go", []byte("package pkg\n"))
+		f.CommitAll("implement PROJ-42 token check")
+		gotTicket := DiscoverSpecs(t.Context(), f.RepoDir, "main", "", nil, []string{"pkg/x.go"})
+		if !gotTicket.Found || gotTicket.Tier != 3 || gotTicket.ResolvedSpecPath != "rfcs/auth-design.md" {
+			t.Fatalf("unexpected tier 3 ticket match: %+v", gotTicket)
+		}
+	})
+
+	t.Run("tier 4 absent returns spec_source_not_found warning", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		f.WriteFile("CHANGELOG.md", []byte("# Changelog\n"))
+		f.WriteFile("pkg/foo.go", []byte("package pkg\n"))
+		f.CommitAll("ordinary change")
+
+		got := DiscoverSpecs(t.Context(), f.RepoDir, "HEAD~1", "", nil, []string{"CHANGELOG.md", "pkg/foo.go"})
+		if got.Found || got.Warning == nil {
+			t.Fatalf("expected Found=false with warning, got %+v", got)
+		}
+		if got.Warning.Code != protocol.WarningSpecSourceNotFound || got.Warning.Lens != "spec" {
+			t.Fatalf("unexpected warning: %+v", got.Warning)
+		}
+		if !strings.Contains(got.Warning.Message, "--spec") || !strings.Contains(got.Warning.Message, "/to-spec") {
+			t.Fatalf("warning missing --spec / /to-spec guidance: %s", got.Warning.Message)
+		}
+	})
+}
+
+func TestOrchestratorTailoredContextReadOnlyDirsAndNoLensJSONSchema(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("README.md", []byte("# cr\n\nA local CLI code review tool with subcommands and flags.\n"))
+	f.WriteFile(".golangci.yml", []byte("version: '2'\n"))
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nUse stdlib.\n"))
+	f.WriteFile("rfcs/auth-design.md", []byte("# Auth Design\nAdd token check.\n"))
+	f.WriteFile(".review/precedents/allow-auth-log.md", []byte(`---
+id: allow-auth-log
+kind: exemption
+scope:
+  - auth/**
+source: human
+created_at: 2026-12-22
+---
+Structured auth audit logging is explicitly permitted here.
+`))
+	f.WriteFile(".review/precedents/strict-ctx.md", []byte(`---
+id: strict-ctx
+kind: rule
+scope:
+  - auth/**
+source: human
+created_at: 2026-12-22
+---
+Always propagate context.Context.
+`))
+	f.WriteFile("auth/handler.go", []byte("package auth\nfunc Check() bool { return true }\n"))
+	f.WriteFile("go.mod", []byte("module example.com/demo\n\ngo 1.27\n"))
+	f.CommitAll("add auth handler and deps")
+
+	netDiff := `diff --git a/auth/handler.go b/auth/handler.go
+new file mode 100644
+--- /dev/null
++++ b/auth/handler.go
+@@ -0,0 +1,2 @@
++package auth
++func Check() bool { return true }
+diff --git a/go.mod b/go.mod
+--- a/go.mod
++++ b/go.mod
+@@ -1,3 +1,5 @@
+ module example.com/demo
+ 
+ go 1.27
++
++require github.com/pkg/errors v0.9.1
+`
+	sessionDir := filepath.Join(f.RepoDir, ".review", "sessions", "sess_test_01")
+	if err := os.MkdirAll(sessionDir, 0o750); err != nil {
+		t.Fatalf("mkdir session dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "round-1.patch"), []byte(netDiff), 0o600); err != nil {
+		t.Fatalf("write patch: %v", err)
+	}
+
+	// Place external ponytail-review + companion ponytail dir in isolated HOME to verify companion mounting.
+	ponytailReviewDir := filepath.Join(f.HomeDir, ".agents", "skills", "ponytail-review")
+	ponytailCompDir := filepath.Join(f.HomeDir, ".agents", "skills", "ponytail")
+	for _, d := range []string{ponytailReviewDir, ponytailCompDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ponytailReviewDir, "SKILL.md"), []byte("# Ponytail Review\nCheck YAGNI.\n"), 0o600); err != nil {
+		t.Fatalf("write ponytail-review SKILL.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ponytailCompDir, "SKILL.md"), []byte("# Ponytail Companion\n"), 0o600); err != nil {
+		t.Fatalf("write ponytail SKILL.md: %v", err)
+	}
+
+	sr := testutil.NewScriptedRunner()
+	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+		sr.OnRole(role, testutil.ScriptedResponse{
+			Result: protocol.RunResult{Output: "## " + role + "\nAll findings inspected.\n"},
+		})
+	}
+	round1JSON := `{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"auth/handler.go","start_line":2,"end_line":2,"title":"Stub check","summary":"Always returns true","evidence":"auth/handler.go:2","rule_or_spec_ref":"rfcs/auth-design.md","requires_verification":true}],"suppressed_by_precedent":[{"precedent_id":"allow-auth-log","lens":"security","reason":"exempted"}]}`
+	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON:        []byte(round1JSON),
+			ResumeToken: "tok_lead_1",
+			Tokens:      protocol.TokenUsage{InputTokens: 120, OutputTokens: 45},
+		},
+	})
+
+	verifyExec := &fakeVerificationExecutor{
+		outcome: VerificationOutcome{Report: "## verification\nNo failures proven.\n"},
+	}
+
+	orch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir: f.HomeDir,
+		RunnerFactory: func(string) (protocol.Runner, error) {
+			return sr, nil
+		},
+		VerificationRunner: verifyExec,
+		CacheRoot:          filepath.Join(t.TempDir(), "cache"),
+	})
+
+	res, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_test_01",
+		BaseRef:      "HEAD~1",
+		TreeSHA:      "abc123",
+		NetDiff:      netDiff,
+		ChangedFiles: []string{"auth/handler.go", "go.mod", "rfcs/auth-design.md"},
+	})
+	if err != nil {
+		t.Fatalf("StartRound1 failed: %v", err)
+	}
+	if res.ResolvedSpecPath != "rfcs/auth-design.md" {
+		t.Fatalf("expected resolved_spec_path rfcs/auth-design.md, got %q", res.ResolvedSpecPath)
+	}
+	if verifyExec.called != 1 {
+		t.Fatalf("expected verification executor called once, got %d", verifyExec.called)
+	}
+
+	// Verify NO Review Lens received a JSONSchema and all used repo-read-only sandbox.
+	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+		reqs := sr.RequestsForRole(role)
+		if len(reqs) != 1 {
+			t.Fatalf("expected 1 call for lens %q, got %d", role, len(reqs))
+		}
+		if reqs[0].JSONSchema != "" {
+			t.Fatalf("lens %q must NOT receive JSONSchema, got %q", role, reqs[0].JSONSchema)
+		}
+		if reqs[0].SandboxMode != protocol.SandboxRepoReadOnly {
+			t.Fatalf("lens %q expected repo-read-only, got %q", role, reqs[0].SandboxMode)
+		}
+		if !containsStr(reqs[0].ReadOnlyDirs, sessionDir) {
+			t.Fatalf("lens %q missing session dir in ReadOnlyDirs: %v", role, reqs[0].ReadOnlyDirs)
+		}
+		if !strings.Contains(reqs[0].Prompt, "round-1.patch") {
+			t.Fatalf("lens %q prompt missing round-1.patch path", role)
+		}
+	}
+
+	// standards: matched precedents & .golangci.yml + axis_focus
+	stdReq := sr.RequestsForRole("standards")[0]
+	for _, want := range []string{"strict-ctx", "allow-auth-log", ".golangci.yml", "axis_focus: standards"} {
+		if !strings.Contains(stdReq.Prompt, want) {
+			t.Fatalf("standards prompt missing %q:\n%s", want, stdReq.Prompt)
+		}
+	}
+
+	// correctness: readable checklist.md dir & commit log
+	corrReq := sr.RequestsForRole("correctness")[0]
+	if !dirContainsFile(corrReq.ReadOnlyDirs, "checklist.md") {
+		t.Fatalf("correctness ReadOnlyDirs missing checklist.md: %v", corrReq.ReadOnlyDirs)
+	}
+	if !strings.Contains(corrReq.Prompt, "add auth handler and deps") {
+		t.Fatalf("correctness prompt missing commit log:\n%s", corrReq.Prompt)
+	}
+
+	// simplification: focus_ranges, spec boundary, dep highlights, ponytail companion dir
+	simpReq := sr.RequestsForRole("simplification")[0]
+	for _, want := range []string{"auth/handler.go:1-2", "rfcs/auth-design.md", "github.com/pkg/errors", "full"} {
+		if !strings.Contains(simpReq.Prompt, want) {
+			t.Fatalf("simplification prompt missing %q:\n%s", want, simpReq.Prompt)
+		}
+	}
+	if !containsStr(simpReq.ReadOnlyDirs, ponytailCompDir) {
+		t.Fatalf("simplification ReadOnlyDirs missing ponytail companion dir %s: %v", ponytailCompDir, simpReq.ReadOnlyDirs)
+	}
+
+	// security: readable references/ dir, local CLI trust boundary, exemption precedent
+	secReq := sr.RequestsForRole("security")[0]
+	if !dirContainsFile(secReq.ReadOnlyDirs, filepath.Join("references", "injection.md")) {
+		t.Fatalf("security ReadOnlyDirs missing references/injection.md: %v", secReq.ReadOnlyDirs)
+	}
+	for _, want := range []string{"Local CLI tool", "allow-auth-log", "auth/handler.go", "go.mod"} {
+		if !strings.Contains(secReq.Prompt, want) {
+			t.Fatalf("security prompt missing %q:\n%s", want, secReq.Prompt)
+		}
+	}
+
+	// Lead Reviewer received JSONSchema and resume token preserved.
+	leadReq := sr.RequestsForRole("lead_reviewer")[0]
+	if leadReq.JSONSchema == "" {
+		t.Fatal("lead_reviewer must receive JSONSchema")
+	}
+	if res.ResumeToken != "tok_lead_1" || len(res.Output.NewFindings) != 1 || len(res.Output.SuppressedByPrecedent) != 1 {
+		t.Fatalf("unexpected Round 1 result: %+v", res)
+	}
+}
+
+func TestOrchestratorSkipsAbsentSpecAndSecurityOnDocChange(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("notes.md", []byte("# Just notes\n"))
+	f.WriteFile("README.md", []byte("# Updated\n"))
+	f.CommitAll("update readme")
+
+	sr := testutil.NewScriptedRunner()
+	sr.SetDefault(testutil.ScriptedResponse{
+		Result: protocol.RunResult{Output: "Clean review.\n"},
+	})
+	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+	})
+
+	orch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir: f.HomeDir,
+		RunnerFactory: func(string) (protocol.Runner, error) {
+			return sr, nil
+		},
+		CacheRoot: filepath.Join(t.TempDir(), "cache"),
+	})
+
+	res, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_doc_01",
+		BaseRef:      "HEAD~1",
+		TreeSHA:      "def456",
+		NetDiff:      "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-# Test Repo\n+# Updated\n",
+		ChangedFiles: []string{"README.md"},
+	})
+	if err != nil {
+		t.Fatalf("StartRound1 failed: %v", err)
+	}
+	if res.ResolvedSpecPath != "" {
+		t.Fatalf("expected empty resolved_spec_path, got %q", res.ResolvedSpecPath)
+	}
+	if sr.CallCount("spec") != 0 {
+		t.Fatalf("expected spec lens skipped when spec absent, got %d calls", sr.CallCount("spec"))
+	}
+	if sr.CallCount("security") != 0 {
+		t.Fatalf("expected security lens skipped on doc-only change, got %d calls", sr.CallCount("security"))
+	}
+	if sr.CallCount("verification") != 0 {
+		t.Fatalf("expected verification lens skipped on doc-only change, got %d calls", sr.CallCount("verification"))
+	}
+
+	foundSpecWarn := false
+	for _, w := range res.Warnings {
+		if w.Code == protocol.WarningSpecSourceNotFound && strings.Contains(w.Message, "--spec") && strings.Contains(w.Message, "/to-spec") {
+			foundSpecWarn = true
+		}
+	}
+	if !foundSpecWarn {
+		t.Fatalf("expected spec_source_not_found warning, got %+v", res.Warnings)
+	}
+
+	// Ensure no synthetic spec was injected into running lenses.
+	for _, req := range sr.RequestsForRole("standards") {
+		if strings.Contains(req.Prompt, "synthetic spec:") {
+			t.Fatalf("unexpected synthetic spec in standards prompt")
+		}
+	}
+
+	// Ensure telemetry recorded spec_source_not_found guardrail.
+	evData, err := os.ReadFile(filepath.Join(f.RepoDir, ".review", "stats", telemetry.EventsFileName))
+	if err != nil {
+		t.Fatalf("read events.jsonl: %v", err)
+	}
+	if !strings.Contains(string(evData), string(telemetry.GuardrailSpecSourceNotFound)) {
+		t.Fatalf("expected spec_source_not_found guardrail event in telemetry:\n%s", string(evData))
+	}
+}
+
+func TestOrchestratorPartialTimeoutAndAllFailed(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("pkg/a.go", []byte("package pkg\n"))
+	f.CommitAll("add a.go")
+
+	t.Run("single lens timeout degrades gracefully", func(t *testing.T) {
+		sr := testutil.NewScriptedRunner()
+		sr.OnRole("standards", testutil.ScriptedResponse{Err: runner.ErrTimeout})
+		sr.OnRole("correctness", testutil.ScriptedResponse{Result: protocol.RunResult{Output: "No issues.\n"}})
+		sr.OnRole("simplification", testutil.ScriptedResponse{Result: protocol.RunResult{Output: "Lean.\n"}})
+		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+		})
+
+		orch := NewOrchestrator(&OrchestratorOptions{
+			HomeDir:       f.HomeDir,
+			RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
+			CacheRoot:     filepath.Join(t.TempDir(), "cache"),
+		})
+		res, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+			RepoRoot:     f.RepoDir,
+			SessionID:    "sess_timeout",
+			BaseRef:      "HEAD~1",
+			NetDiff:      "diff --git a/pkg/a.go b/pkg/a.go\n",
+			ChangedFiles: []string{"pkg/a.go"},
+		})
+		if err != nil {
+			t.Fatalf("expected graceful degradation, got error: %v", err)
+		}
+		foundTimeout := false
+		for _, w := range res.Warnings {
+			if w.Code == protocol.WarningLensTimeout && w.Lens == "standards" {
+				foundTimeout = true
+			}
+		}
+		if !foundTimeout {
+			t.Fatalf("expected lens_timeout warning for standards, got %+v", res.Warnings)
+		}
+	})
+
+	t.Run("all active lenses fail returns error", func(t *testing.T) {
+		sr := testutil.NewScriptedRunner()
+		sr.SetDefault(testutil.ScriptedResponse{Err: errors.New("boom")})
+
+		orch := NewOrchestrator(&OrchestratorOptions{
+			HomeDir:       f.HomeDir,
+			RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
+			CacheRoot:     filepath.Join(t.TempDir(), "cache"),
+		})
+		_, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+			RepoRoot:     f.RepoDir,
+			SessionID:    "sess_allfail",
+			BaseRef:      "HEAD~1",
+			NetDiff:      "diff --git a/pkg/a.go b/pkg/a.go\n",
+			ChangedFiles: []string{"pkg/a.go"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "all") {
+			t.Fatalf("expected all-lenses-failed error, got %v", err)
+		}
+		if sr.CallCount("lead_reviewer") != 0 {
+			t.Fatalf("lead_reviewer must not run when all lenses fail")
+		}
+	})
+}
+
+func TestOrchestratorLeadSchemaRetryAndRound2ResumeToken(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("pkg/a.go", []byte("package pkg\n"))
+	f.CommitAll("add a.go")
+
+	cfg := config.Default()
+	sr := testutil.NewScriptedRunner()
+	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "Review OK.\n"}})
+
+	// First Lead Reviewer Round 1 call returns malformed JSON; retry succeeds.
+	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
+		Result: protocol.RunResult{JSON: []byte("{invalid json"), Tokens: protocol.TokenUsage{InputTokens: 50, OutputTokens: 10}},
+	})
+	sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON:        []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`),
+			ResumeToken: "resume_round1",
+			Tokens:      protocol.TokenUsage{InputTokens: 60, OutputTokens: 20},
+		},
+	})
+	// Lead Reviewer Round 2 call receives resume_round1.
+	sr.OnRoleCall("lead_reviewer", 2, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON:        []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"fixed","reviewer_note":"looks good"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
+			ResumeToken: "resume_round2",
+		},
+	})
+
+	orch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir:       f.HomeDir,
+		Config:        &cfg,
+		RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
+		CacheRoot:     filepath.Join(t.TempDir(), "cache"),
+	})
+
+	r1, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_retry",
+		BaseRef:      "HEAD~1",
+		NetDiff:      "diff --git a/pkg/a.go b/pkg/a.go\n",
+		ChangedFiles: []string{"pkg/a.go"},
+	})
+	if err != nil {
+		t.Fatalf("StartRound1 failed after schema retry: %v", err)
+	}
+	if r1.ResumeToken != "resume_round1" {
+		t.Fatalf("expected resume_round1, got %q", r1.ResumeToken)
+	}
+	if sr.CallCount("lead_reviewer") != 2 {
+		t.Fatalf("expected 2 lead_reviewer calls (1 retry), got %d", sr.CallCount("lead_reviewer"))
+	}
+
+	// Verify Round 2 forwards ResumeToken and full ledger.
+	r2, err := orch.ReplyRound(t.Context(), protocol.ReplyRoundRequest{
+		RepoRoot:    f.RepoDir,
+		SessionID:   "sess_retry",
+		Round:       2,
+		BaseRef:     "HEAD~1",
+		TreeSHA:     "tree2",
+		NetDiff:     "net",
+		DeltaDiff:   "delta",
+		ResumeToken: r1.ResumeToken,
+		Findings: []protocol.Finding{
+			{ID: "F-001", Severity: protocol.SeverityBlocking, Status: protocol.FindingStatusOpen, File: "pkg/a.go", Title: "Bug"},
+		},
+		Responses: []protocol.FindingResponse{
+			{FindingID: "F-001", Action: protocol.ReplyActionFix, Summary: "fixed"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReplyRound failed: %v", err)
+	}
+	if r2.ResumeToken != "resume_round2" || len(r2.Output.FindingUpdates) != 1 || r2.Output.FindingUpdates[0].NextStatus != protocol.FindingStatusFixed {
+		t.Fatalf("unexpected round 2 result: %+v", r2)
+	}
+
+	leadRound2Req := sr.RequestsForRole("lead_reviewer")[2]
+	if leadRound2Req.ResumeToken != "resume_round1" {
+		t.Fatalf("expected round 2 ResumeToken resume_round1, got %q", leadRound2Req.ResumeToken)
+	}
+	if leadRound2Req.JSONSchema != LeadRound2JSONSchema {
+		t.Fatalf("expected LeadRound2JSONSchema on round 2")
+	}
+
+	// Verify schema_retry_ok was recorded in events.jsonl.
+	evRaw, err := os.ReadFile(filepath.Join(f.RepoDir, ".review", "stats", telemetry.EventsFileName))
+	if err != nil {
+		t.Fatalf("read events.jsonl: %v", err)
+	}
+	foundRetryOK := false
+	for line := range strings.SplitSeq(strings.TrimSpace(string(evRaw)), "\n") {
+		var evt telemetry.Event
+		if err := json.Unmarshal([]byte(line), &evt); err != nil {
+			continue
+		}
+		if evt.EventType == telemetry.EventTypeRunnerInvocation &&
+			evt.RunnerInvocation != nil &&
+			evt.RunnerInvocation.Role == "lead_reviewer" &&
+			evt.RunnerInvocation.Status == telemetry.RunnerStatusSchemaRetryOK {
+			foundRetryOK = true
+			if evt.RunnerInvocation.InputTokens == nil || *evt.RunnerInvocation.InputTokens != 110 {
+				t.Fatalf("expected summed input tokens 110 on retry, got %v", evt.RunnerInvocation.InputTokens)
+			}
+		}
+	}
+	if !foundRetryOK {
+		t.Fatalf("expected schema_retry_ok telemetry event in:\n%s", string(evRaw))
+	}
+}
+
+func TestOrchestratorVerificationEnvUnavailable(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("pkg/a.go", []byte("package pkg\n"))
+	f.CommitAll("add a.go")
+
+	sr := testutil.NewScriptedRunner()
+	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
+	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+	})
+
+	verifyExec := &fakeVerificationExecutor{
+		outcome: VerificationOutcome{
+			EnvUnavailable: true,
+			Reason:         "docker daemon unavailable",
+		},
+	}
+
+	orch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir:            f.HomeDir,
+		RunnerFactory:      func(string) (protocol.Runner, error) { return sr, nil },
+		VerificationRunner: verifyExec,
+		CacheRoot:          filepath.Join(t.TempDir(), "cache"),
+	})
+
+	res, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_env_unavail",
+		BaseRef:      "HEAD~1",
+		NetDiff:      "diff --git a/pkg/a.go b/pkg/a.go\n",
+		ChangedFiles: []string{"pkg/a.go"},
+	})
+	if err != nil {
+		t.Fatalf("StartRound1 failed: %v", err)
+	}
+	found := false
+	for _, w := range res.Warnings {
+		if w.Code == protocol.WarningVerificationEnvUnavailable && strings.Contains(w.Message, "docker daemon") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected verification_env_unavailable warning, got %+v", res.Warnings)
+	}
+}
+
+func TestOrchestratorVerificationSkippedWhenNilOrFlagged(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("pkg/a.go", []byte("package pkg\n"))
+	f.CommitAll("add a.go")
+
+	sr := testutil.NewScriptedRunner()
+	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
+	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+	})
+
+	orch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir:       f.HomeDir,
+		RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
+		CacheRoot:     filepath.Join(t.TempDir(), "cache"),
+	})
+	res, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_noverify",
+		BaseRef:      "HEAD~1",
+		NetDiff:      "diff --git a/pkg/a.go b/pkg/a.go\n",
+		ChangedFiles: []string{"pkg/a.go"},
+	})
+	if err != nil {
+		t.Fatalf("StartRound1 failed: %v", err)
+	}
+	verifySkipped := false
+	for _, lr := range res.LensRuns {
+		if lr.Lens == "verification" && lr.Status == "skipped" {
+			verifySkipped = true
+		}
+	}
+	if !verifySkipped {
+		t.Fatalf("expected verification lens marked skipped when executor nil, got %+v", res.LensRuns)
+	}
+
+	// Verify explicit NoExecVerify skips even when executor is present.
+	verifyExec := &fakeVerificationExecutor{outcome: VerificationOutcome{Report: "ok"}}
+	orch2 := NewOrchestrator(&OrchestratorOptions{
+		HomeDir:            f.HomeDir,
+		RunnerFactory:      func(string) (protocol.Runner, error) { return sr, nil },
+		VerificationRunner: verifyExec,
+		CacheRoot:          filepath.Join(t.TempDir(), "cache"),
+	})
+	if _, err := orch2.StartRound1(t.Context(), protocol.Round1Request{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_flag",
+		BaseRef:      "HEAD~1",
+		NetDiff:      "diff --git a/pkg/a.go b/pkg/a.go\n",
+		ChangedFiles: []string{"pkg/a.go"},
+		NoExecVerify: true,
+	}); err != nil {
+		t.Fatalf("StartRound1 with NoExecVerify failed: %v", err)
+	}
+	if verifyExec.called != 0 {
+		t.Fatalf("expected verification executor not called when NoExecVerify=true")
+	}
+}
+
+func containsStr(slice []string, want string) bool {
+	for _, s := range slice {
+		if filepath.Clean(s) == filepath.Clean(want) {
+			return true
+		}
+	}
+	return false
+}
+
+func dirContainsFile(dirs []string, rel string) bool {
+	for _, d := range dirs {
+		if _, err := os.Stat(filepath.Join(d, rel)); err == nil {
+			return true
+		}
+	}
+	return false
+}
