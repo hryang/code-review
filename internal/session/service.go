@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	abortSnapshotFailed   = "snapshot_failed"
-	abortDiffFailed       = "diff_failed"
-	abortPatchWriteFailed = "patch_write_failed"
-	abortStateSaveFailed  = "state_save_failed"
+	abortSnapshotFailed    = "snapshot_failed"
+	abortDiffFailed        = "diff_failed"
+	abortPatchWriteFailed  = "patch_write_failed"
+	abortStateSaveFailed   = "state_save_failed"
+	approvedNextActionHint = "Review approved with zero open blocking Findings."
 )
 
 // StartOptions configures a new Review Session started via Start.
@@ -34,6 +35,9 @@ type StartOptions struct {
 	BaseRef      string
 	SpecPath     string
 	NoExecVerify bool
+	BatchMode    bool
+	NoBatch      bool
+	BatchReset   bool
 	Orchestrator protocol.ReviewOrchestrator
 	NoTelemetry  bool
 	Stderr       io.Writer
@@ -102,6 +106,9 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 	if opts == nil || opts.RepoRoot == "" {
 		return protocol.SessionEnvelope{}, errors.New("repo root is required")
 	}
+	if opts.BatchMode && opts.NoBatch {
+		return protocol.SessionEnvelope{}, errors.New("--batch and --no-batch are mutually exclusive")
+	}
 	root := filepath.Clean(opts.RepoRoot)
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -161,6 +168,13 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 
 	warnings := buildSkippedWarnings(snap.SkippedFiles)
 	if diff.Empty {
+		if opts.BatchReset {
+			emptyCov := EmptyBatchCoverage(now)
+			if saveErr := SaveBatchCoverage(stateRoot, &emptyCov, now); saveErr != nil {
+				abortClass = abortStateSaveFailed
+				return protocol.SessionEnvelope{}, saveErr
+			}
+		}
 		emptyEnv := emptyDiffEnvelope(baseRef, snap.TreeSHA, warnings)
 		emptyEnv.Warnings = withLiveUnpromotedWarning(stateRoot, root, emptyEnv.Warnings)
 		return emptyEnv, nil
@@ -171,9 +185,75 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 		return protocol.SessionEnvelope{}, errors.New("review orchestrator not configured")
 	}
 
+	out, sAbort, sErr := dispatchStartFlow(ctx, stateRoot, root, sessionID, baseRef, baseTreeSHA, &snap, &diff, warnings, opts, &cfg.Session, rec, snapshotMs, now, nowFn, func() { removeDir = false })
+	if sErr != nil {
+		abortClass = sAbort
+		return protocol.SessionEnvelope{}, sErr
+	}
+	removeDir = false
+	return out, nil
+}
+
+func dispatchStartFlow(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root, sessionID, baseRef, baseTreeSHA string,
+	snap *snapshot.Snapshot,
+	diff *snapshot.DiffResult,
+	warnings []protocol.Warning,
+	opts *StartOptions,
+	cfg *config.SessionConfig,
+	rec *telemetry.Recorder,
+	snapshotMs int64,
+	now time.Time,
+	nowFn func() time.Time,
+	onCheckpoint func(),
+) (protocol.SessionEnvelope, string, error) {
+	if opts.NoBatch {
+		if opts.BatchReset {
+			emptyCov := EmptyBatchCoverage(now)
+			if saveErr := SaveBatchCoverage(stateRoot, &emptyCov, now); saveErr != nil {
+				return protocol.SessionEnvelope{}, abortStateSaveFailed, saveErr
+			}
+		}
+		return runStandardStartFlow(ctx, stateRoot, root, sessionID, baseRef, baseTreeSHA, snap, diff, warnings, opts, rec, snapshotMs, now, nowFn)
+	}
+
+	prep, prepAbort, prepErr := prepareStartBatch(ctx, stateRoot, root, baseTreeSHA, snap.TreeSHA, diff, opts, now)
+	if prepErr != nil {
+		return protocol.SessionEnvelope{}, prepAbort, prepErr
+	}
+	warnings = append(warnings, prep.warns...)
+	if opts.BatchReset {
+		if saveErr := SaveBatchCoverage(stateRoot, &prep.cov, now); saveErr != nil {
+			return protocol.SessionEnvelope{}, abortStateSaveFailed, saveErr
+		}
+	}
+	if shouldEnableBatchMode(opts, cfg, &prep.recCov) {
+		return runBatchStartFlow(ctx, stateRoot, root, sessionID, baseRef, baseTreeSHA, snap, diff, &prep, warnings, opts, cfg, rec, snapshotMs, now, nowFn, onCheckpoint)
+	}
+	return runStandardStartFlow(ctx, stateRoot, root, sessionID, baseRef, baseTreeSHA, snap, diff, warnings, opts, rec, snapshotMs, now, nowFn)
+}
+
+func runStandardStartFlow(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root, sessionID, baseRef, baseTreeSHA string,
+	snap *snapshot.Snapshot,
+	diff *snapshot.DiffResult,
+	warnings []protocol.Warning,
+	opts *StartOptions,
+	rec *telemetry.Recorder,
+	snapshotMs int64,
+	now time.Time,
+	nowFn func() time.Time,
+) (out protocol.SessionEnvelope, abortCode string, err error) {
+	if opts.Orchestrator == nil {
+		return protocol.SessionEnvelope{}, "orchestrator_missing", errors.New("review orchestrator not configured")
+	}
+
 	if _, _, err = WritePatch(stateRoot, sessionID, 1, diff.Patch, ""); err != nil {
-		abortClass = abortPatchWriteFailed
-		return protocol.SessionEnvelope{}, err
+		return protocol.SessionEnvelope{}, abortPatchWriteFailed, err
 	}
 
 	res, err := opts.Orchestrator.StartRound1(ctx, protocol.Round1Request{
@@ -187,11 +267,10 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 		NoExecVerify: opts.NoExecVerify,
 	})
 	if err != nil {
-		abortClass = "round1_failed"
-		return protocol.SessionEnvelope{}, fmt.Errorf("round 1 review: %w", err)
+		return protocol.SessionEnvelope{}, "round1_failed", fmt.Errorf("round 1 review: %w", err)
 	}
 
-	findings, nextSeq := assignRound1Findings(res.Output.NewFindings)
+	findings, nextSeq := assignRound1Findings(res.Output.NewFindings, 1)
 	warnings = append(warnings, res.Warnings...)
 	counts := ComputeCounts(findings)
 	status, exitCode, hint := evaluateSessionOutcome(sessionID, counts)
@@ -228,15 +307,13 @@ func Start(ctx context.Context, opts *StartOptions) (env protocol.SessionEnvelop
 	}
 
 	if err := Save(stateRoot, state); err != nil {
-		abortClass = abortStateSaveFailed
-		return protocol.SessionEnvelope{}, err
+		return protocol.SessionEnvelope{}, abortStateSaveFailed, err
 	}
-	removeDir = false
 
-	recordStartTelemetry(rec, state, &diff, len(snap.SkippedFiles), snapshotMs, res.Warnings, endedAt)
-	out := ToEnvelope(state)
+	recordStartTelemetry(rec, state, diff, len(snap.SkippedFiles), snapshotMs, res.Warnings, endedAt)
+	out = ToEnvelope(state)
 	out.Warnings = withLiveUnpromotedWarning(stateRoot, root, out.Warnings)
-	return out, nil
+	return out, "", nil
 }
 
 func recordStartTelemetry(
@@ -330,9 +407,9 @@ func withLiveUnpromotedWarning(stateRoot *statefs.RepoRoot, repoRoot string, exi
 	return out
 }
 
-func assignRound1Findings(raw []protocol.LeadNewFinding) (findings []protocol.Finding, nextSeq int) {
+func assignRound1Findings(raw []protocol.LeadNewFinding, startSeq int) (findings []protocol.Finding, nextSeq int) {
 	findings = make([]protocol.Finding, 0, len(raw))
-	seq := 1
+	seq := max(1, startSeq)
 	for i := range raw {
 		item := &raw[i]
 		lenses := item.Lenses
@@ -362,11 +439,117 @@ func assignRound1Findings(raw []protocol.LeadNewFinding) (findings []protocol.Fi
 	return findings, seq
 }
 
+type startBatchPrep struct {
+	cov       BatchCoverage
+	baseBlobs map[string]string
+	curBlobs  map[string]string
+	recCov    ReconciledCoverage
+	warns     []protocol.Warning
+}
+
+func prepareStartBatch(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root, baseTreeSHA, curTreeSHA string,
+	baseTreeDiff *snapshot.DiffResult,
+	opts *StartOptions,
+	now time.Time,
+) (prep startBatchPrep, abortCode string, err error) {
+	if opts.BatchReset {
+		prep.cov = EmptyBatchCoverage(now)
+	} else {
+		var covWarns []protocol.Warning
+		prep.cov, covWarns = LoadBatchCoverage(stateRoot, now)
+		prep.warns = append(prep.warns, covWarns...)
+	}
+	prep.baseBlobs, err = snapshot.TreeBlobs(ctx, root, baseTreeSHA)
+	if err != nil {
+		return prep, abortDiffFailed, err
+	}
+	prep.curBlobs, err = snapshot.TreeBlobs(ctx, root, curTreeSHA)
+	if err != nil {
+		return prep, abortDiffFailed, err
+	}
+	var recWarns []protocol.Warning
+	prep.recCov, recWarns, err = ReconcileCoverageWithTreeDiff(ctx, root, &prep.cov, prep.baseBlobs, prep.curBlobs, baseTreeDiff)
+	if err != nil {
+		return prep, abortDiffFailed, err
+	}
+	prep.warns = append(prep.warns, recWarns...)
+	return prep, "", nil
+}
+
+const abortBatchReviewFailed = "batch_review_failed"
+
+func runBatchStartFlow(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root, sessionID, baseRef, baseTreeSHA string,
+	snap *snapshot.Snapshot,
+	diff *snapshot.DiffResult,
+	prep *startBatchPrep,
+	warnings []protocol.Warning,
+	opts *StartOptions,
+	cfg *config.SessionConfig,
+	rec *telemetry.Recorder,
+	snapshotMs int64,
+	now time.Time,
+	nowFn func() time.Time,
+	onCheckpoint func(),
+) (env protocol.SessionEnvelope, abortCode string, err error) {
+	state := &State{
+		SchemaVersion:         protocol.SchemaVersion,
+		SessionID:             sessionID,
+		SessionStatus:         protocol.SessionStatusActive,
+		ExitCode:              protocol.ExitChangesRequested,
+		Round:                 0,
+		BaseRef:               baseRef,
+		BaseTreeSHA:           baseTreeSHA,
+		TreeSHA:               snap.TreeSHA,
+		RoundTreeSHAs:         []string{},
+		Round1NetLines:        diff.TotalChangedLines(),
+		ResolvedSpecPath:      opts.SpecPath,
+		NoExecVerify:          opts.NoExecVerify,
+		Findings:              []protocol.Finding{},
+		SuppressedByPrecedent: []protocol.SuppressedFinding{},
+		CandidatePrecedents:   []protocol.CandidatePrecedent{},
+		LensRuns:              []protocol.LensRunSummary{},
+		Warnings:              warnings,
+		SkippedFiles:          snap.SkippedFiles,
+		NextFindingSeq:        1,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+	}
+	if err = runBatchAdvanceLoop(ctx, &batchLoopParams{
+		stateRoot:     stateRoot,
+		repoRoot:      root,
+		state:         state,
+		cov:           &prep.cov,
+		cfg:           cfg,
+		orch:          opts.Orchestrator,
+		stderr:        opts.Stderr,
+		nowFn:         nowFn,
+		initialSnap:   snap,
+		initialDiff:   diff,
+		initialBase:   prep.baseBlobs,
+		initialCur:    prep.curBlobs,
+		initialRecCov: &prep.recCov,
+		onCheckpoint:  onCheckpoint,
+	}); err != nil {
+		return protocol.SessionEnvelope{}, abortBatchReviewFailed, fmt.Errorf("batch review: %w", err)
+	}
+	endedAt := nowFn().UTC()
+	recordStartTelemetry(rec, state, diff, len(snap.SkippedFiles), snapshotMs, state.Warnings, endedAt)
+	out := ToEnvelope(state)
+	out.Warnings = withLiveUnpromotedWarning(stateRoot, root, out.Warnings)
+	return out, "", nil
+}
+
 func evaluateSessionOutcome(sessionID string, counts protocol.Counts) (status protocol.SessionStatus, exitCode int, hint string) {
 	if counts.BlockingOpen == 0 && counts.BlockingEscalated == 0 {
 		return protocol.SessionStatusApproved,
 			protocol.ExitApproved,
-			"Review approved with zero open blocking Findings."
+			approvedNextActionHint
 	}
 	return protocol.SessionStatusActive,
 		protocol.ExitChangesRequested,

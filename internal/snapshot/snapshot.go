@@ -216,22 +216,36 @@ func seedFromTreeOrEmpty(ctx context.Context, root string, env []string) error {
 func copyRealIndexReadOnly(ctx context.Context, root, destIndexPath string) (bool, error) {
 	out, err := gitOutput(ctx, root, nil, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
 	if err != nil {
-		return false, nil //nolint:nilerr // fall back to read-tree when git index path cannot be resolved
+		return false, nil
 	}
 	realIndexPath := filepath.Clean(strings.TrimSpace(string(out)))
 	if realIndexPath == "" {
 		return false, nil
 	}
-	data, err := os.ReadFile(realIndexPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	f, openErr := os.Open(realIndexPath)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
 			return false, nil
 		}
+		return false, fmt.Errorf("open real git index %s: %w", realIndexPath, openErr)
+	}
+	defer func() { _ = f.Close() }()
+	realInfo, statErr := f.Stat()
+	if statErr != nil {
+		return false, fmt.Errorf("stat real git index %s: %w", realIndexPath, statErr)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
 		return false, fmt.Errorf("read real git index %s: %w", realIndexPath, err)
 	}
-	if err := os.WriteFile(filepath.Clean(destIndexPath), data, 0o600); err != nil { //nolint:gosec // destIndexPath is the private tmp.index path created by preparePrivateIndexPath
+	cleanDest := filepath.Clean(destIndexPath)
+	if err := os.WriteFile(cleanDest, data, 0o600); err != nil {
 		return false, fmt.Errorf("write private index copy %s: %w", destIndexPath, err)
 	}
+	// Preserve the real index mtime so Git's built-in racy-git safeguard still
+	// detects same-tick, same-size modifications made after the real index was written.
+	modTime := realInfo.ModTime()
+	_ = os.Chtimes(cleanDest, modTime, modTime)
 	return true, nil
 }
 

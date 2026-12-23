@@ -48,6 +48,8 @@ type State struct {
 	SkippedFiles          []snapshot.SkippedFile        `json:"skipped_files"`
 	NextFindingSeq        int                           `json:"next_finding_seq"`
 	NextActionHint        string                        `json:"next_action_hint"`
+	Batch                 *protocol.BatchState          `json:"batch,omitempty"`
+	BatchStartBlobs       map[string]string             `json:"batch_start_blob,omitempty"`
 	CreatedAt             time.Time                     `json:"created_at"`
 	UpdatedAt             time.Time                     `json:"updated_at"`
 }
@@ -177,31 +179,42 @@ func LoadLatest(root *statefs.RepoRoot) (*State, error) {
 // WritePatch atomically writes round-<k>.patch and, when round >= 2,
 // round-<k>.delta.patch inside the session directory under CR_HOME.
 func WritePatch(root *statefs.RepoRoot, sessionID string, round int, netDiff, deltaDiff string) (netPath, deltaPath string, err error) {
-	if root == nil {
-		return "", "", errors.New("statefs repo root is required")
-	}
-	if err := validateSessionID(sessionID); err != nil {
+	netPath, err = writeRoundPatchFile(root, sessionID, round, fmt.Sprintf("round-%d.patch", round), netDiff)
+	if err != nil {
 		return "", "", err
 	}
-	if round < 1 {
-		return "", "", fmt.Errorf("invalid round number %d", round)
-	}
-
-	sessRel := Rel(root, sessionID)
-	netRel := path.Join(sessRel, fmt.Sprintf("round-%d.patch", round))
-	if err := root.WriteFileAtomic(netRel, []byte(netDiff), 0o600); err != nil {
-		return "", "", err
-	}
-	netPath = filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(netRel))
-
 	if round >= 2 {
-		deltaRel := path.Join(sessRel, fmt.Sprintf("round-%d.delta.patch", round))
-		if err := root.WriteFileAtomic(deltaRel, []byte(deltaDiff), 0o600); err != nil {
+		deltaPath, err = writeRoundPatchFile(root, sessionID, round, fmt.Sprintf("round-%d.delta.patch", round), deltaDiff)
+		if err != nil {
 			return "", "", err
 		}
-		deltaPath = filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(deltaRel))
 	}
 	return netPath, deltaPath, nil
+}
+
+// WriteBatchPatch atomically writes round-<k>.<kind>.patch ("batch" or "spillover").
+func WriteBatchPatch(root *statefs.RepoRoot, sessionID string, round int, kind, content string) (string, error) {
+	if kind != "batch" && kind != "spillover" {
+		return "", fmt.Errorf("invalid batch patch kind %q (must be batch or spillover)", kind)
+	}
+	return writeRoundPatchFile(root, sessionID, round, fmt.Sprintf("round-%d.%s.patch", round, kind), content)
+}
+
+func writeRoundPatchFile(root *statefs.RepoRoot, sessionID string, round int, fileName, content string) (string, error) {
+	if root == nil {
+		return "", errors.New("statefs repo root is required")
+	}
+	if err := validateSessionID(sessionID); err != nil {
+		return "", err
+	}
+	if round < 1 {
+		return "", fmt.Errorf("invalid round number %d", round)
+	}
+	rel := path.Join(Rel(root, sessionID), fileName)
+	if err := root.WriteFileAtomic(rel, []byte(content), 0o600); err != nil {
+		return "", err
+	}
+	return filepath.Join(root.Layout().RepoStateDir, filepath.FromSlash(rel)), nil
 }
 
 // FormatFindingID formats a 1-based sequence number into a stable Finding ID (e.g. F-001).
@@ -274,6 +287,7 @@ func ToEnvelope(state *State) protocol.SessionEnvelope {
 		CandidatePrecedents:   candidates,
 		LensRuns:              lensRuns,
 		Warnings:              warnings,
+		Batch:                 state.Batch,
 		NextActionHint:        state.NextActionHint,
 	}
 }

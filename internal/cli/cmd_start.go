@@ -17,12 +17,19 @@ func runStart(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	baseRef := fs.String("base", "", "explicit base git ref for diff comparison")
 	specPath := fs.String("spec", "", "explicit spec document path")
 	noExecVerify := fs.Bool("no-exec-verify", false, "disable ephemeral execution verification lens")
+	batchMode := fs.Bool("batch", false, "force tracked batch review even below thresholds")
+	noBatch := fs.Bool("no-batch", false, "disable tracked batch review even above thresholds")
+	batchReset := fs.Bool("batch-reset", false, "reset batch_coverage.json before starting")
 	asJSON := fs.Bool("json", false, "output structured JSON session envelope")
 	if err := fs.Parse(args); err != nil {
 		return protocol.ExitRuntimeError
 	}
 	if fs.NArg() > 0 {
 		_, _ = fmt.Fprintf(stderr, "start: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return protocol.ExitRuntimeError
+	}
+	if *batchMode && *noBatch {
+		_, _ = fmt.Fprintln(stderr, "start: --batch and --no-batch are mutually exclusive")
 		return protocol.ExitRuntimeError
 	}
 
@@ -55,6 +62,9 @@ func runStart(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 		BaseRef:      *baseRef,
 		SpecPath:     *specPath,
 		NoExecVerify: *noExecVerify,
+		BatchMode:    *batchMode,
+		NoBatch:      *noBatch,
+		BatchReset:   *batchReset,
 		Orchestrator: orch,
 		NoTelemetry:  deps.NoTelemetry,
 		Stderr:       stderr,
@@ -90,6 +100,11 @@ func printSessionSummary(w io.Writer, env *protocol.SessionEnvelope) {
 		env.Counts.BlockingOpen, env.Counts.BlockingFixed, env.Counts.BlockingEscalated, env.Counts.AdvisoryTotal)
 	if env.EscalationReason != nil && *env.EscalationReason != "" {
 		_, _ = fmt.Fprintf(w, "Escalation: %s\n", *env.EscalationReason)
+	}
+	if env.Batch != nil && env.Batch.Active {
+		_, _ = fmt.Fprintf(w, "Batch:   phase=%s index=%d/%d approved=%d/%d remaining=%d pending_advance=%t\n",
+			env.Batch.Phase, env.Batch.BatchIndex, env.Batch.TotalBatchesEstimated,
+			env.Batch.ApprovedFiles, env.Batch.TotalChangedFiles, env.Batch.RemainingFiles, env.Batch.PendingAdvance)
 	}
 
 	if len(env.Findings) > 0 {

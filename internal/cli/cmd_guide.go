@@ -60,7 +60,7 @@ func buildGuideEnvelope() guideEnvelope {
 		Commands: []guideCommand{
 			{Name: "guide", Usage: "cr guide [--json]", Summary: "Print the current binary protocol, exit codes, and payload schema."},
 			{Name: "skill", Usage: "cr skill setup|remove [flags]", Summary: "Manage the thin version-decoupled /cr host skill stub."},
-			{Name: "start", Usage: "cr start [--base <ref>] [--spec <path>] [--no-exec-verify] [--json]", Summary: "Snapshot the workspace non-destructively and run Round 1 review."},
+			{Name: "start", Usage: "cr start [--base <ref>] [--spec <path>] [--no-exec-verify] [--batch|--no-batch] [--batch-reset] [--json]", Summary: "Snapshot the workspace non-destructively and run Round 1 review (auto-batches large diffs)."},
 			{Name: "status", Usage: "cr status [<session-id>] [--json]", Summary: "Inspect the active or specified Review Session and its Findings."},
 			{Name: "reply", Usage: "cr reply <session-id> --input <file|-> [--json]", Summary: "Submit structured Author Agent responses for Round 2..N incremental review."},
 			{Name: "resolve", Usage: "cr resolve <session-id> --action uphold|overrule|exempt [--json]", Summary: "Human arbitration command for an escalated Review Session."},
@@ -77,7 +77,7 @@ func buildGuideEnvelope() guideEnvelope {
 			"5. For action=fix on Findings with requires_verification=true, match proof to risk (do NOT add a trivial regression test for every Finding): (T1) add/extend a deterministic behavioral test (merged into existing table-driven/invariant suites, named after the invariant rather than F-xxx) ONLY for core invariants, concurrency/security bugs, algorithms, or fault recovery; (T2) otherwise run existing tests or a minimal command and report verification.command + output_summary; (T3) for doc/lint/mechanical cleanups, static check/lint output suffices (or provide verification.unverified_reason).",
 			"6. For action=rebut, include non-empty evidence_refs grounded in repo standards, specs, ADRs, or measured output.",
 			"7. Pipe the ReplyPayload JSON into `cr reply <session-id> --input - --json` and repeat based on the returned exit code.",
-			"8. Exit code 20 means ESCALATED; halt immediately and hand the session ID to a human for `cr resolve`.",
+			"8. Exit code 20 means ESCALATED; halt immediately and hand the session ID to a human for `cr resolve`. In batch mode (optional `envelope.batch`), once `cr resolve` clears all remaining blocking Findings for the current batch (`blocking_escalated == 0 && blocking_open == 0`), it sets `pending_advance: true` and exits 10; continue via `echo '{\"responses\":[]}' | cr reply <session-id> --input - --json`.",
 			"9. Note on unpromoted_precedents warnings: Author Agents code strictly against Git-tracked canonical docs (CODING_STANDARDS.md, GLOSSARY.md, docs/adr/) and linters, NOT local staging precedents under CR_HOME. Humans promote or clear staged precedents with `cr learn accept|reject|rm`.",
 		},
 		ReplySchemaExample: protocol.ReplyPayload{

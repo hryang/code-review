@@ -255,7 +255,46 @@ const (
 	WarningUnpromotedPrecedents       = "unpromoted_precedents"
 	WarningSkippedUntrackedFiles      = "skipped_untracked_files"
 	WarningCorruptTelemetryLines      = "corrupt_telemetry_lines"
+	WarningCorruptBatchCoverage       = "corrupt_batch_coverage"
+	WarningMissingApprovedBlob        = "missing_approved_blob"
 )
+
+// BatchPhase identifies the current execution stage in Tracked Batch Review mode.
+type BatchPhase string
+
+const (
+	// BatchPhasePackageBatch reviews one cohesive dependency-ordered batch of files.
+	BatchPhasePackageBatch BatchPhase = "package_batch"
+	// BatchPhaseHolisticFinal executes final holistic spec, architecture, and cross-package verification.
+	BatchPhaseHolisticFinal BatchPhase = "holistic_final"
+	// BatchPhaseComplete indicates all files and holistic_final have passed.
+	BatchPhaseComplete BatchPhase = "complete"
+)
+
+// Valid reports whether p is a recognized BatchPhase value.
+func (p BatchPhase) Valid() bool {
+	switch p {
+	case BatchPhasePackageBatch, BatchPhaseHolisticFinal, BatchPhaseComplete:
+		return true
+	default:
+		return false
+	}
+}
+
+// BatchState tracks optional Tracked Batch Review progress in SessionEnvelope and session.json.
+type BatchState struct {
+	Active                    bool       `json:"active"`
+	Phase                     BatchPhase `json:"phase"`
+	BatchIndex                int        `json:"batch_index"`
+	TotalBatchesEstimated     int        `json:"total_batches_estimated"`
+	BatchFiles                []string   `json:"batch_files"`
+	ApprovedFiles             int        `json:"approved_files"`
+	TotalChangedFiles         int        `json:"total_changed_files"`
+	RemainingFiles            int        `json:"remaining_files"`
+	PendingAdvance            bool       `json:"pending_advance"`
+	RoundsWithoutBatchAdvance int        `json:"rounds_without_batch_advance"`
+	HolisticFinalDone         bool       `json:"holistic_final_done"`
+}
 
 // SessionEnvelope is the JSON response emitted by cr start, cr reply, cr status, and cr resolve --json.
 type SessionEnvelope struct {
@@ -275,6 +314,7 @@ type SessionEnvelope struct {
 	CandidatePrecedents   []CandidatePrecedent `json:"candidate_precedents"`
 	LensRuns              []LensRunSummary     `json:"lens_runs"`
 	Warnings              []Warning            `json:"warnings"`
+	Batch                 *BatchState          `json:"batch,omitempty"`
 	NextActionHint        string               `json:"next_action_hint"`
 }
 
@@ -547,14 +587,22 @@ type RunResult struct {
 
 // Round1Request carries inputs for initial Review Lens fan-out and Lead Reviewer arbitration.
 type Round1Request struct {
-	RepoRoot     string
-	SessionID    string
-	BaseRef      string
-	TreeSHA      string
-	NetDiff      string
-	SpecPath     string
-	ChangedFiles []string
-	NoExecVerify bool
+	RepoRoot             string
+	SessionID            string
+	Round                int
+	BaseRef              string
+	TreeSHA              string
+	NetDiff              string
+	PatchPath            string
+	SpecPath             string
+	ChangedFiles         []string
+	NoExecVerify         bool
+	BatchPhase           BatchPhase
+	BatchIndex           int
+	TotalBatches         int
+	BatchFiles           []string
+	GlobalChangeOverview string
+	PriorBatchesDigest   string
 }
 
 // Round1Result carries normalized Round 1 arbitration results.
@@ -568,17 +616,23 @@ type Round1Result struct {
 
 // ReplyRoundRequest carries inputs for incremental Round 2..N Lead Reviewer evaluation.
 type ReplyRoundRequest struct {
-	RepoRoot     string
-	SessionID    string
-	Round        int
-	BaseRef      string
-	TreeSHA      string
-	NetDiff      string
-	DeltaDiff    string
-	Findings     []Finding
-	Responses    []FindingResponse
-	ResumeToken  string
-	IsFinalCheck bool
+	RepoRoot             string
+	SessionID            string
+	Round                int
+	BaseRef              string
+	TreeSHA              string
+	NetDiff              string
+	DeltaDiff            string
+	PatchPath            string
+	SpilloverDiff        string
+	SpilloverPatchPath   string
+	Findings             []Finding
+	Responses            []FindingResponse
+	ResumeToken          string
+	IsFinalCheck         bool
+	BatchPhase           BatchPhase
+	GlobalChangeOverview string
+	PriorBatchesDigest   string
 }
 
 // ReplyRoundResult carries incremental Round 2..N review results.

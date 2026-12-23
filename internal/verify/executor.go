@@ -166,6 +166,9 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 	if req.TreeSHA != "" {
 		_, _ = fmt.Fprintf(&b, "snapshot_tree_sha: %s\n", req.TreeSHA)
 	}
+	if req.PatchPath != "" {
+		_, _ = fmt.Fprintf(&b, "snapshot_patch_path: %s\n", req.PatchPath)
+	}
 	reviewer.WriteStringList(&b, "asset_dirs", req.AssetDirs)
 
 	b.WriteString("\n[NON-INTERACTIVE EPHEMERAL SANDBOX DISCIPLINE]\n")
@@ -199,6 +202,7 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 			_, _ = fmt.Fprintf(&b, "  - id: %s | scope: [%s]\n", p.ID, strings.Join(p.Scope, ", "))
 		}
 	}
+	reviewer.WriteBatchScopeContext(&b, req.BatchPhase, req.BatchIndex, req.TotalBatches, req.BatchFiles, req.GlobalChangeOverview)
 	if len(req.DiffManifest.Files) > 0 {
 		b.WriteString("\n<cr_diff_manifest>\n")
 		for i := range req.DiffManifest.Files {

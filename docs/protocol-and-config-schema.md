@@ -1,6 +1,6 @@
 # `cr` 跨模块协议、状态枚举与配置文件键树速查表
 
-本文档冻结 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 09](./specs/09-release-distribution-and-upgrade/spec.md) 之间共享的**退出码、状态枚举、`~/.cr/`（`CR_HOME`）持久化文件名、配置文件键树、CLI `--json` 载荷及 `Lead Reviewer` 输出 Schema**，避免多工单并行实施时出现字段名或枚举值漂移。
+本文档冻结 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 11](./specs/11-architecture-falsification-lens/spec.md) 之间共享的**退出码、状态枚举、`~/.cr/`（`CR_HOME`）持久化文件名、配置文件键树、CLI `--json` 载荷及 `Lead Reviewer` 输出 Schema**，避免多工单并行实施时出现字段名或枚举值漂移。
 
 全局标志与环境变量：`--config <path>`（显式指定配置文件，优先级高于 `CR_CONFIG` 与 `<CR_HOME>/config.yaml`）、`--no-telemetry`、`CR_HOME`（默认 `~/.cr`）、`CR_CONFIG`。
 
@@ -47,8 +47,9 @@
   - `stats/events.jsonl`（及轮转备份 `.1`）、`stats/outcomes.jsonl`（及轮转备份 `.1`）
 - **Worktree 会话目录（`<CR_HOME>/repos/<repo-slug>-<hash8>/worktrees/<wt-hash8>/`）**：
   - `workspace.lock`：会话写操作非阻塞排他文件锁
-  - `sessions/<session-id>/session.json`：会话与 **Finding** 账本（同目录临时文件 + `os.Rename` 原子替换）
-  - `sessions/<session-id>/round-<k>.patch`：`Net Diff`；`round-<k>.delta.patch`：`Round Delta Diff`（`k >= 2`）
+  - `batch_coverage.json`：可选大 Diff 受控分批评审的文件级已审 Blob 游标与跨会话共识账本（`schema_version`, `updated_at`, `last_session_id`, `holistic_final_done`, `files`, `prior_digest_items`）
+  - `sessions/<session-id>/session.json`：会话与 **Finding** 账本（同目录临时文件 + `os.Rename` 原子替换；分批模式下额外持久化 `batch` 与 `batch_start_blob`）
+  - `sessions/<session-id>/round-<k>.patch`：`Net Diff`；`round-<k>.delta.patch`：`Round Delta Diff`（`k >= 2`）；`round-<k>.batch.patch` / `round-<k>.spillover.patch`：分批与跨批溢出补丁
   - `sessions/<session-id>/tmp.index`：当轮临时 `GIT_INDEX_FILE`（`defer` 清理）
 
 ---
@@ -63,6 +64,9 @@ session:
   max_untracked_file_bytes: 1048576   # 1 MiB
   rebuttal_reject_limit: 2
   stalled_fix_limit: 3
+  batch_max_files: 20
+  batch_max_lines: 1200
+  batch_spillover_inline_max_lines: 200
 spec_paths: []                        # 可选显式规格文档路径列表
 concurrency: 4
 lead_reviewer:
@@ -167,12 +171,26 @@ telemetry:
   "warnings": [
     { "code": "spec_source_not_found", "message": "...", "lens": "spec" }
   ],
+  "batch": {
+    "active": true,
+    "phase": "package_batch",
+    "batch_index": 2,
+    "total_batches_estimated": 5,
+    "batch_files": ["internal/doctor/doctor.go", "internal/doctor/doctor_test.go"],
+    "approved_files": 18,
+    "total_changed_files": 86,
+    "remaining_files": 68,
+    "pending_advance": false,
+    "rounds_without_batch_advance": 0,
+    "holistic_final_done": false
+  },
   "next_action_hint": "请修复 F-001 并运行测试，通过 cr reply 提交验证输出或附依据的 Rebuttal。"
 }
 ```
 
-标准 `warnings[].code` 枚举：`"spec_source_not_found"`、`"lens_timeout"`、`"lens_failed"`、`"verification_env_unavailable"`、`"orphan_precedent_scope"`、`"unpromoted_precedents"`、`"skipped_untracked_files"`、`"corrupt_telemetry_lines"`。
-`architecture` 透镜激活时，触发的确定性结构信号列表（`design_doc_change` | `topology_or_manifest_change` | `contract_or_boundary_change` | `substantial_code_rewrite` | `explicit_config`）同时记录于 `<cr_knowledge_pack>` 与本地遥测事件 `stats/events.jsonl`（`runner_invocation.architecture_signals`）；跳过时记录 `lens_runs[].skip_reason: "no_architectural_signals"`。
+标准 `warnings[].code` 枚举：`"spec_source_not_found"`、`"lens_timeout"`、`"lens_failed"`、`"verification_env_unavailable"`、`"orphan_precedent_scope"`、`"unpromoted_precedents"`、`"skipped_untracked_files"`、`"corrupt_telemetry_lines"`、`"corrupt_batch_coverage"`、`"missing_approved_blob"`。
+`SessionEnvelope.batch` 仅在启用受控分批评审（Spec 10）时输出（未启用时 `omitempty` 省略），`phase` 枚举为 `"package_batch"` | `"holistic_final"` | `"complete"`。
+`architecture` 透镜激活时，触发的确定性结构信号列表（`design_doc_change` | `topology_or_manifest_change` | `contract_or_boundary_change` | `substantial_code_rewrite` | `explicit_config`）同时记录于 `<cr_knowledge_pack>` 与本地遥测事件 `stats/events.jsonl`（`runner_invocation.architecture_signals`）；跳过时记录 `lens_runs[].skip_reason: "no_architectural_signals"`。受控分批评审（Spec 10）阶段专用 `lens_runs[].skip_reason` 值：`"deferred_to_holistic_final"`（`package_batch` 延迟 `spec` 至 `holistic_final`）与 `"handled_in_package_batch"`（`holistic_final` 跳过已在各批次审毕的常规透镜）。
 
 ### 4.2 `cr reply <session-id> --input <file|->` 请求载荷
 

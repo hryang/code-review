@@ -23,6 +23,12 @@ const (
 	DefaultHeavyRewriteRatio = 0.40
 	// DefaultMaxUntrackedFileBytes skips untracked files larger than 1 MiB during snapshotting.
 	DefaultMaxUntrackedFileBytes = 1048576
+	// DefaultBatchMaxFiles enables tracked batch review when unreviewed files exceed this count.
+	DefaultBatchMaxFiles = 20
+	// DefaultBatchMaxLines enables tracked batch review when unreviewed lines exceed this count.
+	DefaultBatchMaxLines = 1200
+	// DefaultBatchSpilloverInlineMaxLines allows inline cross-batch verification up to this aggregate line delta.
+	DefaultBatchSpilloverInlineMaxLines = 200
 	// DefaultRebuttalRejectLimit escalates a Finding after this many rejected Rebuttals.
 	DefaultRebuttalRejectLimit = 2
 	// DefaultStalledFixLimit escalates a Finding after this many stalled fix attempts.
@@ -83,11 +89,14 @@ type Config struct {
 
 // SessionConfig configures Review Session guardrails and snapshot thresholds.
 type SessionConfig struct {
-	MaxRounds             int     `yaml:"max_rounds"`
-	HeavyRewriteRatio     float64 `yaml:"heavy_rewrite_ratio"`
-	MaxUntrackedFileBytes int64   `yaml:"max_untracked_file_bytes"`
-	RebuttalRejectLimit   int     `yaml:"rebuttal_reject_limit"`
-	StalledFixLimit       int     `yaml:"stalled_fix_limit"`
+	MaxRounds                    int     `yaml:"max_rounds"`
+	HeavyRewriteRatio            float64 `yaml:"heavy_rewrite_ratio"`
+	MaxUntrackedFileBytes        int64   `yaml:"max_untracked_file_bytes"`
+	RebuttalRejectLimit          int     `yaml:"rebuttal_reject_limit"`
+	StalledFixLimit              int     `yaml:"stalled_fix_limit"`
+	BatchMaxFiles                int     `yaml:"batch_max_files"`
+	BatchMaxLines                int     `yaml:"batch_max_lines"`
+	BatchSpilloverInlineMaxLines int     `yaml:"batch_spillover_inline_max_lines"`
 }
 
 // LeadReviewerConfig configures the Lead Reviewer Runner, model, and timeout.
@@ -136,11 +145,14 @@ type configPatch struct {
 }
 
 type sessionConfigPatch struct {
-	MaxRounds             *int     `yaml:"max_rounds"`
-	HeavyRewriteRatio     *float64 `yaml:"heavy_rewrite_ratio"`
-	MaxUntrackedFileBytes *int64   `yaml:"max_untracked_file_bytes"`
-	RebuttalRejectLimit   *int     `yaml:"rebuttal_reject_limit"`
-	StalledFixLimit       *int     `yaml:"stalled_fix_limit"`
+	MaxRounds                    *int     `yaml:"max_rounds"`
+	HeavyRewriteRatio            *float64 `yaml:"heavy_rewrite_ratio"`
+	MaxUntrackedFileBytes        *int64   `yaml:"max_untracked_file_bytes"`
+	RebuttalRejectLimit          *int     `yaml:"rebuttal_reject_limit"`
+	StalledFixLimit              *int     `yaml:"stalled_fix_limit"`
+	BatchMaxFiles                *int     `yaml:"batch_max_files"`
+	BatchMaxLines                *int     `yaml:"batch_max_lines"`
+	BatchSpilloverInlineMaxLines *int     `yaml:"batch_spillover_inline_max_lines"`
 }
 
 type leadReviewerConfigPatch struct {
@@ -178,11 +190,14 @@ func Default() Config {
 	return Config{
 		Version: protocol.SchemaVersion,
 		Session: SessionConfig{
-			MaxRounds:             DefaultMaxRounds,
-			HeavyRewriteRatio:     DefaultHeavyRewriteRatio,
-			MaxUntrackedFileBytes: DefaultMaxUntrackedFileBytes,
-			RebuttalRejectLimit:   DefaultRebuttalRejectLimit,
-			StalledFixLimit:       DefaultStalledFixLimit,
+			MaxRounds:                    DefaultMaxRounds,
+			HeavyRewriteRatio:            DefaultHeavyRewriteRatio,
+			MaxUntrackedFileBytes:        DefaultMaxUntrackedFileBytes,
+			RebuttalRejectLimit:          DefaultRebuttalRejectLimit,
+			StalledFixLimit:              DefaultStalledFixLimit,
+			BatchMaxFiles:                DefaultBatchMaxFiles,
+			BatchMaxLines:                DefaultBatchMaxLines,
+			BatchSpilloverInlineMaxLines: DefaultBatchSpilloverInlineMaxLines,
 		},
 		SpecPaths:   []string{},
 		Concurrency: DefaultConcurrency,
@@ -358,6 +373,15 @@ func validateSessionConfig(s *SessionConfig) []string {
 	if s.StalledFixLimit <= 0 {
 		errs = append(errs, fmt.Sprintf("session.stalled_fix_limit must be > 0, got %d", s.StalledFixLimit))
 	}
+	if s.BatchMaxFiles < 1 {
+		errs = append(errs, fmt.Sprintf("session.batch_max_files must be >= 1, got %d", s.BatchMaxFiles))
+	}
+	if s.BatchMaxLines < 1 {
+		errs = append(errs, fmt.Sprintf("session.batch_max_lines must be >= 1, got %d", s.BatchMaxLines))
+	}
+	if s.BatchSpilloverInlineMaxLines < 0 {
+		errs = append(errs, fmt.Sprintf("session.batch_spillover_inline_max_lines must be >= 0, got %d", s.BatchSpilloverInlineMaxLines))
+	}
 	return errs
 }
 
@@ -436,6 +460,15 @@ func mergeSession(dst *SessionConfig, src *sessionConfigPatch) {
 	}
 	if src.StalledFixLimit != nil {
 		dst.StalledFixLimit = *src.StalledFixLimit
+	}
+	if src.BatchMaxFiles != nil {
+		dst.BatchMaxFiles = *src.BatchMaxFiles
+	}
+	if src.BatchMaxLines != nil {
+		dst.BatchMaxLines = *src.BatchMaxLines
+	}
+	if src.BatchSpilloverInlineMaxLines != nil {
+		dst.BatchSpilloverInlineMaxLines = *src.BatchSpilloverInlineMaxLines
 	}
 }
 

@@ -132,16 +132,20 @@ type LensReport struct {
 
 // LeadRound1PromptInput aggregates inputs sent to Lead Reviewer on Round 1.
 type LeadRound1PromptInput struct {
-	BaseRef            string
-	TreeSHA            string
-	NetDiff            string
-	ResolvedSpecPath   string
-	SpecPaths          []string
-	ModifiedDesignDocs []string
-	CanonicalDocs      memory.CanonicalDocs
-	Precedents         []memory.Precedent
-	Reports            []LensReport
-	LensRuns           []protocol.LensRunSummary
+	BaseRef              string
+	TreeSHA              string
+	NetDiff              string
+	SnapshotPatchPath    string
+	ResolvedSpecPath     string
+	SpecPaths            []string
+	ModifiedDesignDocs   []string
+	CanonicalDocs        memory.CanonicalDocs
+	Precedents           []memory.Precedent
+	Reports              []LensReport
+	LensRuns             []protocol.LensRunSummary
+	BatchPhase           protocol.BatchPhase
+	GlobalChangeOverview string
+	PriorBatchesDigest   string
 }
 
 // BuildLeadRound1Prompt renders the Lead Reviewer Round 1 arbitration prompt.
@@ -151,6 +155,12 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	b.WriteString("<cr_lead_reviewer round=\"1\">\n")
 	b.WriteString("You are the Lead Reviewer normalizing independent Review Lens reports into a single strict JSON verdict.\n")
 	_, _ = fmt.Fprintf(&b, "base_ref: %s\ntree_sha: %s\n", in.BaseRef, in.TreeSHA)
+	if in.SnapshotPatchPath != "" {
+		_, _ = fmt.Fprintf(&b, "snapshot_patch_path: %s\n", in.SnapshotPatchPath)
+	}
+	if in.BatchPhase != "" {
+		_, _ = fmt.Fprintf(&b, "batch_phase: %s\n", in.BatchPhase)
+	}
 	if in.ResolvedSpecPath != "" {
 		_, _ = fmt.Fprintf(&b, "resolved_spec_path: %s\n", in.ResolvedSpecPath)
 	} else {
@@ -200,6 +210,9 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 		b.WriteString("</matched_precedents>\n")
 	}
 
+	WriteOptionalBlock(&b, in.GlobalChangeOverview)
+	WriteOptionalBlock(&b, in.PriorBatchesDigest)
+
 	b.WriteString("\n<lens_run_status>\n")
 	for _, run := range in.LensRuns {
 		if run.SkipReason != "" {
@@ -220,13 +233,7 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	}
 	b.WriteString("</lens_reports>\n")
 
-	netDiff := truncateDiffForPrompt(in.NetDiff, maxInlineDiffBytes)
-	b.WriteString("\n<net_diff>\n")
-	b.WriteString(netDiff)
-	if !strings.HasSuffix(netDiff, "\n") {
-		b.WriteByte('\n')
-	}
-	b.WriteString("</net_diff>\n")
+	writeLeadNetDiff(&b, in.BatchPhase, in.NetDiff, in.SnapshotPatchPath)
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()
@@ -246,47 +253,28 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	if req.ResumeToken != "" {
 		_, _ = fmt.Fprintf(&b, "resume_token: %s\n", req.ResumeToken)
 	}
+	if req.PatchPath != "" {
+		_, _ = fmt.Fprintf(&b, "snapshot_patch_path: %s\n", req.PatchPath)
+	}
+	if req.SpilloverPatchPath != "" {
+		_, _ = fmt.Fprintf(&b, "spillover_patch_path: %s\n", req.SpilloverPatchPath)
+	}
+	if req.BatchPhase != "" {
+		_, _ = fmt.Fprintf(&b, "batch_phase: %s\n", req.BatchPhase)
+	}
 
 	b.WriteString("\n[ROUND 2..N REVIEW RULES]\n")
 	b.WriteString("1. Precedence hierarchy: repo canonical docs & active Precedents > Spec > generic baselines.\n")
 	b.WriteString("2. Verify every eligible fix or evidence-backed Rebuttal in author_responses and emit finding_updates[].\n")
 	b.WriteString("3. Only accept a fix when the patch and verification evidence actually resolve the root cause; otherwise mark 'partial' or 'open'.\n")
 	b.WriteString("4. For accepted Rebuttals representing a durable repo convention or exception, populate nominate_precedent.\n")
-	b.WriteString("5. When final_check=false, emit delta_new_findings ('blocking' regressions or 'advisory' items passing [ADVISORY QUALITY BAR]) ONLY for lines modified in delta_diff (or broken callers outside delta lines with is_downstream_breakage: true); NEVER emit belated findings on untouched Round 1 lines. When final_check=true, inspect all of net_diff.\n")
+	b.WriteString("5. When final_check=false, emit delta_new_findings ('blocking' regressions or 'advisory' items passing [ADVISORY QUALITY BAR]) ONLY for lines modified in delta_diff or spillover_diff (when present), or broken callers outside those lines with is_downstream_breakage: true; NEVER emit belated findings on untouched Round 1 lines. When final_check=true, inspect all of net_diff.\n")
 	b.WriteString("6. Respond with ONLY a valid JSON object matching the required Round 2 schema.\n")
 	writeArchitecturalArbitrationGuard(&b)
 	writeAdvisoryQualityBar(&b)
 	writeVerificationQualityBar(&b)
 
-	diffSrc := req.NetDiff
-	if strings.TrimSpace(diffSrc) == "" {
-		diffSrc = req.DeltaDiff
-	}
-	manifest := BuildDiffManifest(diffSrc, nil)
-	arch := AnalyzeArchitecture(req.RepoRoot, diffSrc, &manifest, nil, docs)
-
-	if docs != nil {
-		if allDocs := filterModifiedCanonicalDocs(docs.All(), arch.ModifiedDesignDocs, diffSrc); len(allDocs) > 0 {
-			b.WriteString("\n<canonical_docs>\n")
-			for _, doc := range allDocs {
-				_, _ = fmt.Fprintf(&b, "- %s\n", doc)
-			}
-			b.WriteString("</canonical_docs>\n")
-		}
-	}
-	if len(arch.ModifiedDesignDocs) > 0 {
-		b.WriteString("\n<modified_design_docs>\n")
-		for _, doc := range arch.ModifiedDesignDocs {
-			_, _ = fmt.Fprintf(&b, "- %s\n", doc)
-		}
-		b.WriteString("</modified_design_docs>\n")
-	}
-
-	if len(precedents) > 0 {
-		b.WriteString("\n<matched_precedents>\n")
-		writePrecedentsSection(&b, precedents, "")
-		b.WriteString("</matched_precedents>\n")
-	}
+	writeRound2ContextBlocks(&b, req, docs, precedents)
 
 	findingsJSON, err := json.MarshalIndent(req.Findings, "", "  ")
 	if err != nil {
@@ -311,16 +299,71 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	}
 	b.WriteString("</delta_diff>\n")
 
-	netDiff := truncateDiffForPrompt(req.NetDiff, maxInlineDiffBytes)
-	b.WriteString("\n<net_diff>\n")
-	b.WriteString(netDiff)
-	if netDiff != "" && !strings.HasSuffix(netDiff, "\n") {
-		b.WriteByte('\n')
+	if strings.TrimSpace(req.SpilloverDiff) != "" {
+		if len(req.SpilloverDiff) > maxInlineDiffBytes && req.SpilloverPatchPath != "" {
+			_, _ = fmt.Fprintf(&b, "\n<spillover_diff>\n[spillover_diff exceeds 64 KiB (%d bytes); use spillover_patch_path=%s for on-demand inspection]\n</spillover_diff>\n", len(req.SpilloverDiff), req.SpilloverPatchPath)
+		} else {
+			spillDiff := truncateDiffForPrompt(req.SpilloverDiff, maxInlineDiffBytes)
+			b.WriteString("\n<spillover_diff>\n")
+			b.WriteString(spillDiff)
+			if !strings.HasSuffix(spillDiff, "\n") {
+				b.WriteByte('\n')
+			}
+			b.WriteString("</spillover_diff>\n")
+		}
 	}
-	b.WriteString("</net_diff>\n")
+
+	writeLeadNetDiff(&b, req.BatchPhase, req.NetDiff, req.PatchPath)
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()
+}
+
+func writeRound2ContextBlocks(b *strings.Builder, req *protocol.ReplyRoundRequest, docs *memory.CanonicalDocs, precedents []memory.Precedent) {
+	diffSrc := req.NetDiff
+	if strings.TrimSpace(diffSrc) == "" {
+		diffSrc = req.DeltaDiff
+	}
+	manifest := BuildDiffManifest(diffSrc, nil)
+	arch := AnalyzeArchitecture(req.RepoRoot, diffSrc, &manifest, nil, docs)
+
+	if docs != nil {
+		if allDocs := filterModifiedCanonicalDocs(docs.All(), arch.ModifiedDesignDocs, diffSrc); len(allDocs) > 0 {
+			b.WriteString("\n<canonical_docs>\n")
+			for _, doc := range allDocs {
+				_, _ = fmt.Fprintf(b, "- %s\n", doc)
+			}
+			b.WriteString("</canonical_docs>\n")
+		}
+	}
+	if len(arch.ModifiedDesignDocs) > 0 {
+		b.WriteString("\n<modified_design_docs>\n")
+		for _, doc := range arch.ModifiedDesignDocs {
+			_, _ = fmt.Fprintf(b, "- %s\n", doc)
+		}
+		b.WriteString("</modified_design_docs>\n")
+	}
+	if len(precedents) > 0 {
+		b.WriteString("\n<matched_precedents>\n")
+		writePrecedentsSection(b, precedents, "")
+		b.WriteString("</matched_precedents>\n")
+	}
+	WriteOptionalBlock(b, req.GlobalChangeOverview)
+	WriteOptionalBlock(b, req.PriorBatchesDigest)
+}
+
+func writeLeadNetDiff(b *strings.Builder, phase protocol.BatchPhase, netDiff, patchPath string) {
+	if phase != "" && len(netDiff) > maxInlineDiffBytes && patchPath != "" {
+		_, _ = fmt.Fprintf(b, "\n<net_diff>\n[%s diff exceeds 64 KiB (%d bytes); use snapshot_patch_path=%s and <cr_global_change_overview> for on-demand inspection]\n</net_diff>\n", phase, len(netDiff), patchPath)
+		return
+	}
+	truncated := truncateDiffForPrompt(netDiff, maxInlineDiffBytes)
+	b.WriteString("\n<net_diff>\n")
+	b.WriteString(truncated)
+	if truncated != "" && !strings.HasSuffix(truncated, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("</net_diff>\n")
 }
 
 func filterModifiedCanonicalDocs(allDocs, modifiedDocs []string, diff string) []string {

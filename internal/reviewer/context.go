@@ -114,16 +114,21 @@ type DiffManifest struct {
 
 // RepoContextSummary aggregates pre-compiled repository facts shared across lenses.
 type RepoContextSummary struct {
-	CanonicalDocs     memory.CanonicalDocs
-	LinterConfigs     []string
-	TrustBoundary     string
-	CommitLog         string
-	SpecPaths         []string
-	MatchedPrecedents []memory.Precedent
-	DiffManifest      DiffManifest
-	Architecture      ArchitectureAnalysis
-	PatchPath         string
-	BaseRef           string
+	CanonicalDocs        memory.CanonicalDocs
+	LinterConfigs        []string
+	TrustBoundary        string
+	CommitLog            string
+	SpecPaths            []string
+	MatchedPrecedents    []memory.Precedent
+	DiffManifest         DiffManifest
+	Architecture         ArchitectureAnalysis
+	PatchPath            string
+	BaseRef              string
+	BatchPhase           protocol.BatchPhase
+	BatchIndex           int
+	TotalBatches         int
+	BatchFiles           []string
+	GlobalChangeOverview string
 }
 
 // LensPromptInput carries the data required to render a tailored <cr_context> lens prompt.
@@ -365,6 +370,7 @@ func BuildLensPrompt(in *LensPromptInput) string {
 	}
 
 	if ctx != nil {
+		WriteBatchScopeContext(&b, ctx.BatchPhase, ctx.BatchIndex, ctx.TotalBatches, ctx.BatchFiles, ctx.GlobalChangeOverview)
 		writeDiffManifest(&b, &ctx.DiffManifest)
 		writeTailoredKnowledgePack(&b, in.Lens, ctx)
 	}
@@ -388,6 +394,37 @@ func BuildLensPrompt(in *LensPromptInput) string {
 	b.WriteString("</cr_execution_override>\n")
 
 	return b.String()
+}
+
+// WriteOptionalBlock appends a trimmed non-empty pre-formatted XML/Markdown block.
+func WriteOptionalBlock(b *strings.Builder, block string) {
+	if trimmed := strings.TrimSpace(block); trimmed != "" {
+		b.WriteByte('\n')
+		b.WriteString(trimmed)
+		b.WriteByte('\n')
+	}
+}
+
+// WriteBatchScopeContext appends <cr_batch_scope> and <cr_global_change_overview> when batching is active.
+func WriteBatchScopeContext(b *strings.Builder, phase protocol.BatchPhase, batchIndex, totalBatches int, batchFiles []string, overview string) {
+	if phase == "" {
+		return
+	}
+	b.WriteString("\n<cr_batch_scope>\n")
+	_, _ = fmt.Fprintf(b, "phase: %s\n", phase)
+	if totalBatches > 0 {
+		_, _ = fmt.Fprintf(b, "batch: %d/%d\n", batchIndex, totalBatches)
+	}
+	WriteStringList(b, "batch_files", batchFiles)
+	switch phase {
+	case protocol.BatchPhasePackageBatch:
+		b.WriteString("rule: Report findings ONLY for incremental changes inside batch_files. You may inspect callers across the full read-only TreeSHA workspace; anchor cross-package breakage on the breaking line in batch_files and cite affected callers in evidence. Do NOT report missing features belonging to pending batches.\n")
+	case protocol.BatchPhaseHolisticFinal:
+		b.WriteString("rule: Final holistic pass across the full branch change. Prefer snapshot_patch_path and <cr_global_change_overview> for on-demand inspection instead of reading giant inline diffs linearly.\n")
+	case protocol.BatchPhaseComplete:
+	}
+	b.WriteString("</cr_batch_scope>\n")
+	WriteOptionalBlock(b, overview)
 }
 
 func writeDiffManifest(b *strings.Builder, m *DiffManifest) {

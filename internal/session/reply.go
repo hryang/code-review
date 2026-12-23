@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -116,11 +117,6 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 		return protocol.SessionEnvelope{}, fmt.Errorf("session %s is %s; reply requires ACTIVE session", state.SessionID, state.SessionStatus)
 	}
 
-	findingByID := indexFindings(state.Findings)
-	if valErr := validateReplyCompleteness(findingByID, opts.Payload.Responses); valErr != nil {
-		return protocol.SessionEnvelope{}, valErr
-	}
-
 	nextRound := state.Round + 1
 	abortClass := ""
 	defer func() {
@@ -132,38 +128,108 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 		}
 	}()
 
+	if isBatchActive(state) && state.Batch.PendingAdvance && len(opts.Payload.Responses) == 0 {
+		return replyPendingBatchAdvance(ctx, stateRoot, root, rec, opts, state, &cfg.Session, nowFn, &abortClass)
+	}
+
+	findingByID := indexFindings(state.Findings)
+	if valErr := validateReplyCompleteness(findingByID, opts.Payload.Responses); valErr != nil {
+		return protocol.SessionEnvelope{}, valErr
+	}
+
+	return executeReplyRound(ctx, stateRoot, root, rec, opts, state, &cfg.Session, findingByID, nextRound, nowFn, &abortClass)
+}
+
+func executeReplyRound(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root string,
+	rec *telemetry.Recorder,
+	opts *ReplyOptions,
+	state *State,
+	cfg *config.SessionConfig,
+	findingByID map[string]*protocol.Finding,
+	nextRound int,
+	nowFn func() time.Time,
+	abortClass *string,
+) (protocol.SessionEnvelope, error) {
 	preflight := applyPreflightGates(rec, state.SessionID, nextRound, findingByID, opts.Payload.Responses)
 
-	captured, abortCode, err := captureReplySnapshot(ctx, stateRoot, root, state, nextRound, cfg.Session.MaxUntrackedFileBytes, nowFn)
+	captured, abortCode, err := captureReplySnapshot(ctx, stateRoot, root, state, nextRound, cfg.MaxUntrackedFileBytes, nowFn)
 	if err != nil {
-		abortClass = abortCode
+		*abortClass = abortCode
 		return protocol.SessionEnvelope{}, err
+	}
+
+	bctx, bAbort, bErr := prepareBatchReplyContext(ctx, stateRoot, root, state, cfg, &captured, nextRound, nowFn)
+	if bErr != nil {
+		*abortClass = bAbort
+		return protocol.SessionEnvelope{}, bErr
 	}
 
 	escalateReasons := append([]string(nil), preflight.escalateReasons...)
 	if len(preflight.eligible) > 0 {
 		updateReasons, replyAbort, replyErr := runEligibleReplyRound(ctx, stateRoot, root, rec, opts, state, findingByID, &preflight, &captured)
 		if replyErr != nil {
-			abortClass = replyAbort
+			*abortClass = replyAbort
 			return protocol.SessionEnvelope{}, replyErr
 		}
 		escalateReasons = append(escalateReasons, updateReasons...)
 	}
 
-	if err = maybeRunHeavyRewriteSweep(ctx, rec, opts, state, &cfg.Session, &captured.netDiff, &captured.deltaDiff); err != nil {
-		abortClass = "final_check_failed"
-		return protocol.SessionEnvelope{}, err
+	if !isBatchActive(state) {
+		if err = maybeRunHeavyRewriteSweep(ctx, rec, opts, state, cfg, &captured.netDiff, &captured.deltaDiff); err != nil {
+			*abortClass = "final_check_failed"
+			return protocol.SessionEnvelope{}, err
+		}
 	}
 
-	stallReasons := applyStallBreaker(rec, state, nextRound, &cfg.Session)
+	breakerRound := nextRound
+	if isBatchActive(state) {
+		state.Batch.RoundsWithoutBatchAdvance++
+		breakerRound = state.Batch.RoundsWithoutBatchAdvance
+	}
+	stallReasons := applyStallBreaker(rec, state, breakerRound, cfg)
 	escalateReasons = append(escalateReasons, stallReasons...)
 
 	finalizeReplyState(state, escalateReasons)
 
+	if isBatchActive(state) && state.SessionStatus == protocol.SessionStatusApproved {
+		out, bErr := finalizeClearedBatchReply(ctx, stateRoot, root, rec, opts, state, &bctx.cov, cfg, bctx.baseBlobs, bctx.curBlobs, bctx.spilloverPaths, bctx.spilloverLines, nowFn)
+		if bErr != nil {
+			*abortClass = "batch_advance_failed"
+			return protocol.SessionEnvelope{}, bErr
+		}
+		rec.RecordRoundLifecycle(state.SessionID, nextRound, &telemetry.RoundLifecyclePayload{
+			Phase:                     telemetry.PhaseReply,
+			SnapshotMs:                captured.snapshotMs,
+			ContextCompileMs:          0,
+			DiffFiles:                 len(captured.deltaDiff.Files),
+			DiffAddedLines:            captured.deltaDiff.TotalAdded,
+			DiffDeletedLines:          captured.deltaDiff.TotalDeleted,
+			SkippedLargeOrBinaryCount: len(captured.skipped),
+			ResolvedSpecFound:         state.ResolvedSpecPath != "",
+		})
+		return out, nil
+	}
+
 	endedAt := nowFn().UTC()
 	state.UpdatedAt = endedAt
-	if err = Save(stateRoot, state); err != nil {
-		abortClass = abortStateSaveFailed
+	return persistReplyOutcome(stateRoot, root, rec, state, &captured, nextRound, endedAt, abortClass)
+}
+
+func persistReplyOutcome(
+	stateRoot *statefs.RepoRoot,
+	root string,
+	rec *telemetry.Recorder,
+	state *State,
+	captured *replySnapshot,
+	nextRound int,
+	endedAt time.Time,
+	abortClass *string,
+) (protocol.SessionEnvelope, error) {
+	if err := Save(stateRoot, state); err != nil {
+		*abortClass = abortStateSaveFailed
 		return protocol.SessionEnvelope{}, err
 	}
 
@@ -187,11 +253,16 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 }
 
 type replySnapshot struct {
-	treeSHA    string
-	netDiff    snapshot.DiffResult
-	deltaDiff  snapshot.DiffResult
-	skipped    []snapshot.SkippedFile
-	snapshotMs int64
+	treeSHA            string
+	netPath            string
+	netDiff            snapshot.DiffResult
+	deltaDiff          snapshot.DiffResult
+	spilloverDiff      snapshot.DiffResult
+	spilloverPatchPath string
+	batchOverview      string
+	batchDigest        string
+	skipped            []snapshot.SkippedFile
+	snapshotMs         int64
 }
 
 func captureReplySnapshot(
@@ -225,7 +296,8 @@ func captureReplySnapshot(
 	}
 	snapshotMs := elapsedMs(nowFn().Sub(snapStart))
 
-	if _, _, err = WritePatch(stateRoot, state.SessionID, nextRound, netDiff.Patch, deltaDiff.Patch); err != nil {
+	netPath, _, err := WritePatch(stateRoot, state.SessionID, nextRound, netDiff.Patch, deltaDiff.Patch)
+	if err != nil {
 		return replySnapshot{}, abortPatchWriteFailed, err
 	}
 
@@ -240,6 +312,7 @@ func captureReplySnapshot(
 
 	return replySnapshot{
 		treeSHA:    snap.TreeSHA,
+		netPath:    netPath,
 		netDiff:    netDiff,
 		deltaDiff:  deltaDiff,
 		skipped:    snap.SkippedFiles,
@@ -261,18 +334,28 @@ func runEligibleReplyRound(
 	if opts.Orchestrator == nil {
 		return nil, "reply_orchestrator_missing", errors.New("review orchestrator not configured")
 	}
+	var batchPhase protocol.BatchPhase
+	if state.Batch != nil {
+		batchPhase = state.Batch.Phase
+	}
 	res, err := opts.Orchestrator.ReplyRound(ctx, protocol.ReplyRoundRequest{
-		RepoRoot:     root,
-		SessionID:    state.SessionID,
-		Round:        state.Round,
-		BaseRef:      state.BaseRef,
-		TreeSHA:      captured.treeSHA,
-		NetDiff:      captured.netDiff.Patch,
-		DeltaDiff:    captured.deltaDiff.Patch,
-		Findings:     snapshotFindings(state.Findings),
-		Responses:    preflight.eligible,
-		ResumeToken:  state.ResumeToken,
-		IsFinalCheck: false,
+		RepoRoot:             root,
+		SessionID:            state.SessionID,
+		Round:                state.Round,
+		BaseRef:              state.BaseRef,
+		TreeSHA:              captured.treeSHA,
+		NetDiff:              captured.netDiff.Patch,
+		DeltaDiff:            captured.deltaDiff.Patch,
+		PatchPath:            captured.netPath,
+		SpilloverDiff:        captured.spilloverDiff.Patch,
+		SpilloverPatchPath:   captured.spilloverPatchPath,
+		Findings:             snapshotFindings(state.Findings),
+		Responses:            preflight.eligible,
+		ResumeToken:          state.ResumeToken,
+		IsFinalCheck:         false,
+		BatchPhase:           batchPhase,
+		GlobalChangeOverview: captured.batchOverview,
+		PriorBatchesDigest:   captured.batchDigest,
 	})
 	if err != nil {
 		return nil, "reply_round_failed", fmt.Errorf("round %d review: %w", state.Round, err)
@@ -288,7 +371,11 @@ func runEligibleReplyRound(
 		res.Output.FindingUpdates,
 		opts.DraftCandidateFn,
 	)
-	applyDeltaNewFindings(rec, state, captured.deltaDiff, res.Output.DeltaNewFindings, true)
+	scopeDiff := captured.deltaDiff
+	if !captured.spilloverDiff.Empty {
+		scopeDiff = snapshot.UnionDiffRanges(captured.deltaDiff, captured.spilloverDiff)
+	}
+	applyDeltaNewFindings(rec, state, scopeDiff, res.Output.DeltaNewFindings, true)
 	return updateReasons, "", nil
 }
 
@@ -737,7 +824,7 @@ func finalizeReplyState(state *State, escalateReasons []string) {
 		state.SessionStatus = protocol.SessionStatusApproved
 		state.ExitCode = protocol.ExitApproved
 		state.EscalationReason = nil
-		state.NextActionHint = "Review approved with zero open blocking Findings."
+		state.NextActionHint = approvedNextActionHint
 	}
 }
 
@@ -793,4 +880,230 @@ func elapsedMs(d time.Duration) int64 {
 		return 0
 	}
 	return d.Milliseconds()
+}
+
+func replyPendingBatchAdvance(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root string,
+	rec *telemetry.Recorder,
+	opts *ReplyOptions,
+	state *State,
+	cfg *config.SessionConfig,
+	nowFn func() time.Time,
+	abortClass *string,
+) (protocol.SessionEnvelope, error) {
+	now := nowFn().UTC()
+	cov, covWarns := LoadBatchCoverage(stateRoot, now)
+	state.Warnings = append(state.Warnings, covWarns...)
+	snap, baseBlobs, curBlobs, err := captureBatchBlobs(ctx, stateRoot, root, state.SessionID, state.BaseTreeSHA, cfg.MaxUntrackedFileBytes)
+	if err != nil {
+		*abortClass = abortSnapshotFailed
+		return protocol.SessionEnvelope{}, err
+	}
+	recCov, recWarns, err := ReconcileCoverage(ctx, root, &cov, baseBlobs, curBlobs)
+	if err != nil {
+		*abortClass = abortDiffFailed
+		return protocol.SessionEnvelope{}, err
+	}
+	state.Warnings = append(state.Warnings, recWarns...)
+
+	if state.Batch.Phase == protocol.BatchPhaseHolisticFinal && len(recCov.Pending) == 0 {
+		out, cErr := completeBatchSession(stateRoot, root, rec, state, &cov, recCov.TotalChangedFiles, now)
+		if cErr != nil {
+			*abortClass = abortStateSaveFailed
+		}
+		return out, cErr
+	}
+
+	out, err := advanceBatchAndBuildEnvelope(ctx, stateRoot, root, rec, opts, state, &cov, cfg, nowFn, &snap, baseBlobs, curBlobs)
+	if err != nil {
+		*abortClass = "batch_advance_failed"
+	}
+	return out, err
+}
+
+func completeBatchSession(stateRoot *statefs.RepoRoot, root string, rec *telemetry.Recorder, state *State, cov *BatchCoverage, totalFiles int, now time.Time) (protocol.SessionEnvelope, error) {
+	markBatchComplete(state, cov, totalFiles, now)
+	if err := persistBatchCheckpoint(stateRoot, state, cov, now, nil); err != nil {
+		return protocol.SessionEnvelope{}, err
+	}
+	rec.RecordOutcome(BuildOutcome(state, now))
+	out := ToEnvelope(state)
+	out.Warnings = withLiveUnpromotedWarning(stateRoot, root, out.Warnings)
+	return out, nil
+}
+
+func advanceBatchAndBuildEnvelope(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root string,
+	rec *telemetry.Recorder,
+	opts *ReplyOptions,
+	state *State,
+	cov *BatchCoverage,
+	cfg *config.SessionConfig,
+	nowFn func() time.Time,
+	initialSnap *snapshot.Snapshot,
+	initialBase, initialCur map[string]string,
+) (protocol.SessionEnvelope, error) {
+	if err := runBatchAdvanceLoop(ctx, &batchLoopParams{
+		stateRoot:   stateRoot,
+		repoRoot:    root,
+		state:       state,
+		cov:         cov,
+		cfg:         cfg,
+		orch:        opts.Orchestrator,
+		stderr:      opts.Stderr,
+		nowFn:       nowFn,
+		initialSnap: initialSnap,
+		initialBase: initialBase,
+		initialCur:  initialCur,
+	}); err != nil {
+		return protocol.SessionEnvelope{}, err
+	}
+	if state.SessionStatus == protocol.SessionStatusApproved {
+		rec.RecordOutcome(BuildOutcome(state, nowFn().UTC()))
+	}
+	out := ToEnvelope(state)
+	out.Warnings = withLiveUnpromotedWarning(stateRoot, root, out.Warnings)
+	return out, nil
+}
+
+type batchReplyContext struct {
+	cov            BatchCoverage
+	baseBlobs      map[string]string
+	curBlobs       map[string]string
+	spilloverPaths []string
+	spilloverLines int
+}
+
+func prepareBatchReplyContext(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root string,
+	state *State,
+	cfg *config.SessionConfig,
+	captured *replySnapshot,
+	nextRound int,
+	nowFn func() time.Time,
+) (bctx batchReplyContext, abortCode string, err error) {
+	if !isBatchActive(state) {
+		return bctx, "", nil
+	}
+	var covWarns []protocol.Warning
+	bctx.cov, covWarns = LoadBatchCoverage(stateRoot, nowFn())
+	state.Warnings = append(state.Warnings, covWarns...)
+	bctx.baseBlobs, err = snapshot.TreeBlobs(ctx, root, state.BaseTreeSHA)
+	if err != nil {
+		return bctx, abortDiffFailed, err
+	}
+	bctx.curBlobs, err = snapshot.TreeBlobs(ctx, root, captured.treeSHA)
+	if err != nil {
+		return bctx, abortDiffFailed, err
+	}
+	// Run ReconcileCoverage before computeSpillover so GC-pruned blobs reset gracefully.
+	recCov, recWarns, recErr := ReconcileCoverageWithTreeDiff(ctx, root, &bctx.cov, bctx.baseBlobs, bctx.curBlobs, &captured.netDiff)
+	if recErr != nil {
+		return bctx, abortDiffFailed, recErr
+	}
+	state.Warnings = append(state.Warnings, recWarns...)
+
+	var spilloverDiff snapshot.DiffResult
+	bctx.spilloverPaths, spilloverDiff, err = computeSpillover(ctx, root, state, &bctx.cov, bctx.curBlobs)
+	if err != nil {
+		return bctx, abortDiffFailed, err
+	}
+	bctx.spilloverLines = spilloverDiff.TotalChangedLines()
+	// Only expose spillover inline & to Delta Scope Lock when within the inline cap.
+	if len(bctx.spilloverPaths) > 0 && bctx.spilloverLines <= cfg.BatchSpilloverInlineMaxLines {
+		captured.spilloverDiff = spilloverDiff
+		captured.spilloverPatchPath, err = WriteBatchPatch(stateRoot, state.SessionID, nextRound, "spillover", spilloverDiff.Patch)
+		if err != nil {
+			return bctx, abortPatchWriteFailed, err
+		}
+	}
+
+	cleanPaths, pendingByPath := buildBatchSnapshotMaps(&recCov)
+	bfSet := make(map[string]bool, len(state.Batch.BatchFiles))
+	batchDirs := make([]string, 0, len(state.Batch.BatchFiles))
+	for _, p := range state.Batch.BatchFiles {
+		bfSet[p] = true
+		batchDirs = append(batchDirs, path.Dir(p))
+	}
+	var overviewPlan *BatchPlan
+	if len(cleanPaths)+len(pendingByPath) > 40 {
+		p := BuildFullPackageGraph(root, cleanPaths, pendingByPath)
+		overviewPlan = &p
+	}
+	captured.batchOverview = FormatGlobalChangeOverview(overviewPlan, bfSet, cleanPaths, pendingByPath)
+	captured.batchDigest = FormatPriorBatchesDigest(bctx.cov.PriorDigestItems, batchDirs)
+	return bctx, "", nil
+}
+
+func tryApproveHolisticFinal(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root string,
+	rec *telemetry.Recorder,
+	state *State,
+	cov *BatchCoverage,
+	baseBlobs, curBlobs map[string]string,
+	now time.Time,
+) (protocol.SessionEnvelope, bool, error) {
+	recCov, recWarns, err := ReconcileCoverage(ctx, root, cov, baseBlobs, curBlobs)
+	if err != nil {
+		return protocol.SessionEnvelope{}, false, err
+	}
+	state.Warnings = append(state.Warnings, recWarns...)
+	if len(recCov.Pending) > 0 {
+		return protocol.SessionEnvelope{}, false, nil
+	}
+	out, err := completeBatchSession(stateRoot, root, rec, state, cov, recCov.TotalChangedFiles, now)
+	if err != nil {
+		return protocol.SessionEnvelope{}, false, err
+	}
+	return out, true, nil
+}
+
+func finalizeClearedBatchReply(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root string,
+	rec *telemetry.Recorder,
+	opts *ReplyOptions,
+	state *State,
+	cov *BatchCoverage,
+	cfg *config.SessionConfig,
+	baseBlobs, curBlobs map[string]string,
+	spilloverPaths []string,
+	spilloverLines int,
+	nowFn func() time.Time,
+) (protocol.SessionEnvelope, error) {
+	now := nowFn().UTC()
+	advanceFilesToCurBlobs(cov, state.Batch.BatchFiles, baseBlobs, curBlobs)
+	inlineOK := spilloverLines <= cfg.BatchSpilloverInlineMaxLines
+	if inlineOK {
+		advanceFilesToCurBlobs(cov, spilloverPaths, baseBlobs, curBlobs)
+	}
+	recordDigestFromFindings(cov, state, nil, baseBlobs)
+
+	if state.Batch.Phase == protocol.BatchPhaseHolisticFinal && inlineOK {
+		if out, done, err := tryApproveHolisticFinal(ctx, stateRoot, root, rec, state, cov, baseBlobs, curBlobs, now); err != nil || done {
+			return out, err
+		}
+	}
+
+	cov.HolisticFinalDone = false
+	state.ResumeToken = ""
+	state.Batch.PendingAdvance = true
+	state.Batch.RoundsWithoutBatchAdvance = 0
+	state.SessionStatus = protocol.SessionStatusActive
+	state.ExitCode = protocol.ExitChangesRequested
+	state.NextActionHint = pendingAdvanceHint(state.SessionID)
+	if err := persistBatchCheckpoint(stateRoot, state, cov, now, nil); err != nil {
+		return protocol.SessionEnvelope{}, err
+	}
+	writeHeartbeat(opts.Stderr, fmt.Sprintf("[batch %d/%d approved; advancing]", state.Batch.BatchIndex, state.Batch.TotalBatchesEstimated))
+	return advanceBatchAndBuildEnvelope(ctx, stateRoot, root, rec, opts, state, cov, cfg, nowFn, nil, nil, nil)
 }

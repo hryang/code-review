@@ -11,6 +11,7 @@ import (
 
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
 )
@@ -86,6 +87,12 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 	finalizeResolveState(state)
 	state.UpdatedAt = now
 
+	if isBatchActive(state) {
+		if err := persistResolveBatchCoverage(ctx, senv.stateRoot, root, state, now); err != nil {
+			return ResolveResult{}, err
+		}
+	}
+
 	if err := Save(senv.stateRoot, state); err != nil {
 		return ResolveResult{}, err
 	}
@@ -135,6 +142,32 @@ func DraftCandidateFromNomination(stateRoot *statefs.RepoRoot, nom protocol.Lead
 		Scope:  p.Scope,
 		Source: p.Source,
 	}, nil
+}
+
+func persistResolveBatchCoverage(ctx context.Context, stateRoot *statefs.RepoRoot, root string, state *State, now time.Time) error {
+	cov, covWarns := LoadBatchCoverage(stateRoot, now)
+	state.Warnings = append(state.Warnings, covWarns...)
+	baseBlobs, err := snapshot.TreeBlobs(ctx, root, state.BaseTreeSHA)
+	if err != nil {
+		return err
+	}
+	recordDigestFromFindings(&cov, state, nil, baseBlobs)
+	counts := ComputeCounts(state.Findings)
+	if counts.BlockingEscalated == 0 && counts.BlockingOpen == 0 {
+		if state.Batch.Phase == protocol.BatchPhasePackageBatch {
+			treeBlobs, tbErr := snapshot.TreeBlobs(ctx, root, state.TreeSHA)
+			if tbErr != nil {
+				return tbErr
+			}
+			advanceFilesToCurBlobs(&cov, state.Batch.BatchFiles, baseBlobs, treeBlobs)
+		}
+		state.Batch.PendingAdvance = true
+		state.SessionStatus = protocol.SessionStatusActive
+		state.ExitCode = protocol.ExitChangesRequested
+		state.EscalationReason = nil
+		state.NextActionHint = pendingAdvanceHint(state.SessionID)
+	}
+	return persistBatchCheckpoint(stateRoot, state, &cov, now, nil)
 }
 
 func loadTargetSession(stateRoot *statefs.RepoRoot, sessionID string) (*State, error) {

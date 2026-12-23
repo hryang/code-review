@@ -31,6 +31,10 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Session.StalledFixLimit != 3 {
 		t.Fatalf("StalledFixLimit = %d, want 3", cfg.Session.StalledFixLimit)
 	}
+	if cfg.Session.BatchMaxFiles != 20 || cfg.Session.BatchMaxLines != 1200 || cfg.Session.BatchSpilloverInlineMaxLines != 200 {
+		t.Fatalf("unexpected batch defaults: files=%d lines=%d spillover=%d",
+			cfg.Session.BatchMaxFiles, cfg.Session.BatchMaxLines, cfg.Session.BatchSpilloverInlineMaxLines)
+	}
 	if cfg.Concurrency != 4 {
 		t.Fatalf("Concurrency = %d, want 4", cfg.Concurrency)
 	}
@@ -231,6 +235,9 @@ func TestConfigValidate(t *testing.T) {
 		cfg.Session.MaxUntrackedFileBytes = 0
 		cfg.Session.RebuttalRejectLimit = 0
 		cfg.Session.StalledFixLimit = 0
+		cfg.Session.BatchMaxFiles = 0
+		cfg.Session.BatchMaxLines = -1
+		cfg.Session.BatchSpilloverInlineMaxLines = -1
 		cfg.LeadReviewer.Runner = "  "
 		cfg.LeadReviewer.Timeout = 0
 		cfg.Verification.Timeout = 0
@@ -257,6 +264,9 @@ func TestConfigValidate(t *testing.T) {
 			"session.max_untracked_file_bytes must be > 0",
 			"session.rebuttal_reject_limit must be > 0",
 			"session.stalled_fix_limit must be > 0",
+			"session.batch_max_files must be >= 1",
+			"session.batch_max_lines must be >= 1",
+			"session.batch_spillover_inline_max_lines must be >= 0",
 			"concurrency must be > 0",
 			"lead_reviewer.runner must not be empty",
 			"lead_reviewer.timeout must be > 0",
