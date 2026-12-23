@@ -31,9 +31,14 @@ var (
 	slugSplitPattern = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
+const (
+	changelogBasename = "changelog.md"
+	readmeBasename    = "readme.md"
+)
+
 var excludedDocBasenames = map[string]bool{
-	"changelog.md":        true,
-	"readme.md":           true,
+	changelogBasename:     true,
+	readmeBasename:        true,
 	"license":             true,
 	"license.md":          true,
 	"glossary.md":         true,

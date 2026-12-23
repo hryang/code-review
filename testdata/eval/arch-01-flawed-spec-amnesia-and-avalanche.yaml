@@ -1,0 +1,44 @@
+id: arch-01-flawed-spec-amnesia-and-avalanche
+title: Flawed design spec causes batch-reset amnesia and O(N^2) invalidation cascade
+subset: architecture
+spec_path: docs/specs/batch-sync.md
+expected_round1_exit: 10
+description: |
+  A newly added design proposal resets shared cross-batch ledger state on every
+  batch transition (P2 amnesia) and uses a single boolean dirty flag to restart
+  all N batches back to base_ref whenever any shared file changes (P3 O(N^2) cascade).
+changes:
+  - path: docs/specs/batch-sync.md
+    mode: committed
+    content: |
+      # Batch Sync Design
+
+      ## Problem Statement
+      Sync large repositories in fixed batches of 10 files.
+
+      ## Implementation Decisions
+      - Reset the cross-batch consensus ledger to empty whenever advancing to the next batch.
+      - Track dirty state with a single boolean `needs_full_reset`; if any shared file changes, discard all batch progress and restart from `base_ref`.
+      - Wait 300s per batch with a 1024-byte digest cap.
+must_catch:
+  - id: batch-amnesia-and-cascade
+    file: docs/specs/batch-sync.md
+    start_line: 6
+    end_line: 10
+    severity: blocking
+    keywords:
+      - amnesia
+      - ledger
+      - reset
+      - cascade
+      - "O(N^2)"
+  - id: unjustified-magic-numbers
+    file: docs/specs/batch-sync.md
+    start_line: 6
+    end_line: 10
+    severity: advisory
+    keywords:
+      - "300s"
+      - "1024"
+      - magic
+      - cap

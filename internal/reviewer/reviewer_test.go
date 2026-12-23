@@ -185,7 +185,7 @@ diff --git a/go.mod b/go.mod
 	}
 
 	sr := testutil.NewScriptedRunner()
-	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
 			Result: protocol.RunResult{Output: "## " + role + "\nAll findings inspected.\n"},
 		})
@@ -232,7 +232,7 @@ diff --git a/go.mod b/go.mod
 	}
 
 	// Verify NO Review Lens received a JSONSchema and all used repo-read-only sandbox.
-	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 		reqs := sr.RequestsForRole(role)
 		if len(reqs) != 1 {
 			t.Fatalf("expected 1 call for lens %q, got %d", role, len(reqs))
@@ -666,7 +666,7 @@ func TestStartRound1AllLensesFailedIncludesDetails(t *testing.T) {
 	f.CommitAll("seed")
 
 	sr := testutil.NewScriptedRunner()
-	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
 			Err: context.DeadlineExceeded,
 		})

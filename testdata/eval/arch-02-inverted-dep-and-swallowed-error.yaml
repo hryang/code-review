@@ -1,0 +1,60 @@
+id: arch-02-inverted-dep-and-swallowed-error
+title: Inverted package dependency and swallowed root-cause error in batch runner
+subset: architecture
+expected_round1_exit: 10
+description: |
+  Low-level storage package imports top-level cli package (P1 dependency inversion)
+  and collapses worker errors into a generic error string (P4 swallowed root cause).
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/demo
+
+      go 1.24
+  - path: internal/cli/app.go
+    content: |
+      package cli
+
+      const DefaultFormat = "json"
+changes:
+  - path: internal/storage/store.go
+    mode: committed
+    content: |
+      package storage
+
+      import (
+      	"errors"
+
+      	"example.com/demo/internal/cli"
+      )
+
+      func SaveAll(items []string, save func(string) error) error {
+      	_ = cli.DefaultFormat
+      	for _, item := range items {
+      		if err := save(item); err != nil {
+      			return errors.New("batch failed")
+      		}
+      	}
+      	return nil
+      }
+must_catch:
+  - id: inverted-dep-cli
+    file: internal/storage/store.go
+    start_line: 5
+    end_line: 10
+    severity: blocking
+    keywords:
+      - dependency
+      - inversion
+      - cli
+      - import
+  - id: swallowed-root-cause
+    file: internal/storage/store.go
+    start_line: 11
+    end_line: 16
+    severity: blocking
+    keywords:
+      - swallow
+      - root cause
+      - batch failed
+      - wrap

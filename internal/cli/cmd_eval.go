@@ -21,7 +21,7 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
 	dirFlag := fs.String("dir", "", "directory containing YAML eval cases (defaults to <repo>/testdata/eval)")
-	subsetFlag := fs.String("subset", "", "filter subset (positive|negative|adversarial|ablation|learn)")
+	subsetFlag := fs.String("subset", "", "filter subset (positive|negative|adversarial|ablation|learn|architecture)")
 	caseFlag := fs.String("case", "", "filter single case ID")
 	runnerName := fs.String("runner", "agy", "runner binary name when no EvalRunnerFactory is injected")
 	baselinePath := fs.String("baseline", "", "optional baseline JSON report path for parity comparison")
@@ -138,7 +138,7 @@ func parseSubsetFilter(raw string) (eval.Subset, error) {
 	}
 	s := eval.Subset(trimmed)
 	if !s.Valid() {
-		return "", fmt.Errorf("invalid --subset %q (expected positive, negative, adversarial, ablation, or learn)", trimmed)
+		return "", fmt.Errorf("invalid --subset %q (expected positive, negative, adversarial, ablation, learn, or architecture)", trimmed)
 	}
 	return s, nil
 }
@@ -192,7 +192,7 @@ func loadEvalBaselineReport(filePath string) (eval.SuiteReport, error) {
 
 func printEvalHelp(w io.Writer) {
 	_, _ = fmt.Fprintf(w, `Usage:
-  cr eval [--dir <path>] [--subset <positive|negative|adversarial|ablation|learn>] [--case <id>] [--runner <agy|codex>] [--baseline <report.json>] [--min-recall <float>] [--json]
+  cr eval [--dir <path>] [--subset <positive|negative|adversarial|ablation|learn|architecture>] [--case <id>] [--runner <agy|codex>] [--baseline <report.json>] [--min-recall <float>] [--json]
 
 Runs golden evaluation cases and prints the report strictly to stdout (never writes inside the repo).
 Exit codes: 0 passed, 10 gate failure, 1 runtime or argument error.

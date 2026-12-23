@@ -22,7 +22,7 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 
 		var verifyWorkDir string
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
 				Result: protocol.RunResult{Output: "OK\n"},
 			})
@@ -77,7 +77,7 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 		f.WriteFile("internal/foo/service.go", []byte("package foo\nfunc Run() int { return 1 }\n"))
 
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
 				Result: protocol.RunResult{Output: "OK\n"},
 			})
@@ -125,7 +125,7 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 		f.WriteFile("internal/foo/service.go", []byte("package foo\nfunc Run() int { return 1 }\n"))
 
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
 				Result: protocol.RunResult{Output: "OK\n"},
 			})

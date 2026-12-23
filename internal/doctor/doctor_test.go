@@ -133,6 +133,8 @@ lenses:
     runner: codex
   standards:
     runner: codex
+  architecture:
+    runner: codex
   correctness:
     runner: codex
   simplification:

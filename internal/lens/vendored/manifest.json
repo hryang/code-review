@@ -71,6 +71,18 @@
         "languages",
         "infrastructure"
       ]
+    },
+    {
+      "id": "architecture",
+      "upstream_repo": "https://github.com/hryang/code-review",
+      "commit_sha": "adfc3644c0ce427252d46497b27097b37db49b6b",
+      "license": "MIT",
+      "license_file": "LICENSE",
+      "upstream_path": "docs/agents/architecture-falsification.md",
+      "axis_focus": "",
+      "companion_assets": [
+        "principle-four-plane-falsification/SKILL.md"
+      ]
     }
   ]
 }

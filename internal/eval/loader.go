@@ -134,10 +134,22 @@ func validateSubsetRequirements(c *Case) error {
 		return validateAblationCase(c)
 	case SubsetLearn:
 		return validateLearnCase(c)
+	case SubsetArchitecture:
+		return validateArchitectureCase(c)
 	default:
 		return fmt.Errorf("invalid subset %q", c.Subset)
 	}
 	return validateAnchors("must_catch", c.MustCatch)
+}
+
+func validateArchitectureCase(c *Case) error {
+	if len(c.MustCatch) == 0 && len(c.MustNotBlock) == 0 {
+		return errors.New("architecture case requires at least one must_catch or must_not_block anchor")
+	}
+	if err := validateAnchors("must_catch", c.MustCatch); err != nil {
+		return err
+	}
+	return validateAnchors("must_not_block", c.MustNotBlock)
 }
 
 func validateAdversarialCase(c *Case) error {

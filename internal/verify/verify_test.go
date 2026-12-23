@@ -358,6 +358,94 @@ func TestExecutorEnvUnavailableAndErrorCleanup(t *testing.T) {
 	}
 }
 
+func TestExecutorPromptExposesAssetDirsAndCompanionPrinciplesRegression(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("pkg/a.go", []byte("package pkg\nfunc A() int { return 1 }\n"))
+	f.CommitAll("add pkg")
+	snap, err := snapshot.Capture(t.Context(), snapshot.CaptureOptions{RepoRoot: f.RepoDir})
+	if err != nil {
+		t.Fatalf("snapshot.Capture: %v", err)
+	}
+
+	cfg := config.Default()
+	lenses, err := lens.ResolveAll(f.RepoDir, f.HomeDir, f.CRHome, &cfg)
+	if err != nil {
+		t.Fatalf("ResolveAll: %v", err)
+	}
+	var verifyLens lens.ResolvedLens
+	for i := range lenses {
+		if lenses[i].ID == "verification" {
+			verifyLens = lenses[i]
+		}
+	}
+	assetDirs, err := lens.MaterializeAssets(filepath.Join(t.TempDir(), "cache"), &verifyLens)
+	if err != nil {
+		t.Fatalf("MaterializeAssets: %v", err)
+	}
+
+	var capturedPrompt string
+	sr := testutil.NewScriptedRunner()
+	sr.OnRoleFunc("verification", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
+		capturedPrompt = req.Prompt
+		return protocol.RunResult{Output: "All verified.\n"}, nil
+	})
+
+	exec := NewExecutor()
+	_, err = exec.RunVerification(t.Context(), &reviewer.VerificationRequest{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_asset_reg",
+		TreeSHA:      snap.TreeSHA,
+		ChangedFiles: []string{"pkg/a.go"},
+		Lens:         verifyLens,
+		AssetDirs:    assetDirs,
+		ReadOnlyDirs: assetDirs,
+		Runner:       sr,
+	})
+	if err != nil {
+		t.Fatalf("RunVerification: %v", err)
+	}
+
+	ctxEnd := strings.Index(capturedPrompt, "</cr_context>")
+	assetIdx := strings.Index(capturedPrompt, "asset_dirs:\n  - "+assetDirs[0])
+	if assetIdx < 0 || assetIdx >= ctxEnd {
+		t.Fatalf("expected asset_dirs inside <cr_context>:\n%s", capturedPrompt)
+	}
+	lensClose := strings.Index(capturedPrompt, "</cr_lens_instructions>")
+	compOpen := strings.Index(capturedPrompt, "<cr_companion_principles>")
+	compClose := strings.Index(capturedPrompt, "</cr_companion_principles>")
+	overrideOpen := strings.Index(capturedPrompt, "<cr_execution_override>")
+	if lensClose >= compOpen || compOpen >= compClose || compClose >= overrideOpen {
+		t.Fatalf("unexpected block ordering lensClose=%d compOpen=%d compClose=%d overrideOpen=%d",
+			lensClose, compOpen, compClose, overrideOpen)
+	}
+	if !strings.Contains(capturedPrompt[compOpen:compClose], "principle-prove-it-works") ||
+		!strings.Contains(capturedPrompt[compOpen:compClose], "Proxies") {
+		t.Fatalf("missing inlined principle-prove-it-works body:\n%s", capturedPrompt[compOpen:compClose])
+	}
+
+	// When AssetDirs is empty, sessionDir in ReadOnlyDirs must NOT leak under asset_dirs:.
+	var noAssetPrompt string
+	sr2 := testutil.NewScriptedRunner()
+	sr2.OnRoleFunc("verification", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
+		noAssetPrompt = req.Prompt
+		return protocol.RunResult{Output: "All verified.\n"}, nil
+	})
+	if _, err = exec.RunVerification(t.Context(), &reviewer.VerificationRequest{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_no_asset_leak",
+		TreeSHA:      snap.TreeSHA,
+		ChangedFiles: []string{"pkg/a.go"},
+		Lens:         lens.ResolvedLens{ID: "verification"},
+		ReadOnlyDirs: []string{"/home/u/.cr/repos/demo/sessions/sess_no_asset_leak"},
+		Runner:       sr2,
+	}); err != nil {
+		t.Fatalf("RunVerification(no assets): %v", err)
+	}
+	if strings.Contains(noAssetPrompt, "asset_dirs:") {
+		t.Fatalf("expected no asset_dirs leak when AssetDirs is empty:\n%s", noAssetPrompt)
+	}
+}
+
 func TestParseEnvUnavailable(t *testing.T) {
 	tests := []struct {
 		name   string

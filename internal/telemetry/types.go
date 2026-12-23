@@ -169,19 +169,20 @@ type RoundLifecyclePayload struct {
 
 // RunnerInvocationPayload carries whitelist-only metadata for a runner_invocation event.
 type RunnerInvocationPayload struct {
-	Role            string               `json:"role"`
-	LensSource      LensSource           `json:"lens_source"`
-	SandboxMode     protocol.SandboxMode `json:"sandbox_mode"`
-	Runner          string               `json:"runner"`
-	Model           string               `json:"model"`
-	Status          RunnerStatus         `json:"status"`
-	SkipOrErrorCode string               `json:"skip_or_error_code,omitempty"`
-	DurationMs      int64                `json:"duration_ms"`
-	PromptBytes     int64                `json:"prompt_bytes"`
-	OutputBytes     int64                `json:"output_bytes"`
-	InputTokens     *int64               `json:"input_tokens,omitempty"`
-	OutputTokens    *int64               `json:"output_tokens,omitempty"`
-	CachedTokens    *int64               `json:"cached_tokens,omitempty"`
+	Role                string               `json:"role"`
+	LensSource          LensSource           `json:"lens_source"`
+	SandboxMode         protocol.SandboxMode `json:"sandbox_mode"`
+	Runner              string               `json:"runner"`
+	Model               string               `json:"model"`
+	Status              RunnerStatus         `json:"status"`
+	SkipOrErrorCode     string               `json:"skip_or_error_code,omitempty"`
+	ArchitectureSignals []string             `json:"architecture_signals,omitempty"`
+	DurationMs          int64                `json:"duration_ms"`
+	PromptBytes         int64                `json:"prompt_bytes"`
+	OutputBytes         int64                `json:"output_bytes"`
+	InputTokens         *int64               `json:"input_tokens,omitempty"`
+	OutputTokens        *int64               `json:"output_tokens,omitempty"`
+	CachedTokens        *int64               `json:"cached_tokens,omitempty"`
 }
 
 // GuardrailPayload carries whitelist-only fields for a guardrail_triggered event.
@@ -372,6 +373,19 @@ func sanitizeRunnerInvocation(p *RunnerInvocationPayload) RunnerInvocationPayloa
 	clean.Runner = sanitizeCode(clean.Runner)
 	clean.Model = sanitizeIdentifier(clean.Model)
 	clean.SkipOrErrorCode = sanitizeCode(clean.SkipOrErrorCode)
+	if len(clean.ArchitectureSignals) > 0 {
+		signals := make([]string, 0, len(clean.ArchitectureSignals))
+		for _, sig := range clean.ArchitectureSignals {
+			if s := sanitizeCode(sig); s != "" && s != redactedToken {
+				signals = append(signals, s)
+			}
+		}
+		if len(signals) > 0 {
+			clean.ArchitectureSignals = signals
+		} else {
+			clean.ArchitectureSignals = nil
+		}
+	}
 	return clean
 }
 
@@ -426,17 +440,19 @@ func sanitizeOutcome(o *Outcome) Outcome {
 // sanitizeCode only permits a single short identifier/enum token (<= 64 chars).
 // Inputs containing whitespace, newlines, or code/diff punctuation are replaced
 // with "redacted" so raw source code, diffs, or prompts can never enter telemetry.
+const redactedToken = "redacted"
+
 func sanitizeCode(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
 	if len(trimmed) > maxCodeLen {
-		return "redacted"
+		return redactedToken
 	}
 	for _, r := range trimmed {
 		if !isAlphaNum(r) && r != '_' && r != '-' && r != '.' && r != ':' {
-			return "redacted"
+			return redactedToken
 		}
 	}
 	return trimmed

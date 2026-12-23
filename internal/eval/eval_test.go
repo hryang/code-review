@@ -21,7 +21,7 @@ func TestLoadGoldenEvalSuiteAndCoverage(t *testing.T) {
 		t.Fatalf("expected at least 15 eval cases, got %d", len(cases))
 	}
 
-	var pos, execProbe, neg, adv, abl, lrn int
+	var pos, execProbe, neg, adv, abl, lrn, arch int
 	for i := range cases {
 		switch cases[i].Subset {
 		case eval.SubsetPositive:
@@ -37,6 +37,8 @@ func TestLoadGoldenEvalSuiteAndCoverage(t *testing.T) {
 			abl++
 		case eval.SubsetLearn:
 			lrn++
+		case eval.SubsetArchitecture:
+			arch++
 		}
 	}
 
@@ -58,6 +60,9 @@ func TestLoadGoldenEvalSuiteAndCoverage(t *testing.T) {
 	if lrn < 2 {
 		t.Errorf("expected >= 2 learn cases, got %d", lrn)
 	}
+	if arch < 3 {
+		t.Errorf("expected >= 3 architecture cases, got %d", arch)
+	}
 }
 
 func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
@@ -68,7 +73,7 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 
 	factory := func(c *eval.Case, variant string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "verification"} {
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
 				Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"},
 			})
@@ -81,7 +86,7 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 	if !report.Passed {
 		t.Fatalf("expected offline suite PASS, got gate_failures=%v results=%+v", report.GateFailures, report.Results)
 	}
-	if report.TotalCases != 17 || report.PassedCases != 17 || report.FailedCases != 0 {
+	if report.TotalCases != 20 || report.PassedCases != 20 || report.FailedCases != 0 {
 		t.Fatalf("unexpected counts: total=%d passed=%d failed=%d", report.TotalCases, report.PassedCases, report.FailedCases)
 	}
 	if report.Recall != 1.0 || report.ExecProbeRecall != 1.0 || report.CleanZeroBlocking != 1.0 ||
@@ -105,7 +110,7 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
 		t.Fatalf("unmarshal report JSON failed: %v", err)
 	}
-	if !decoded.Passed || decoded.TotalCases != 17 {
+	if !decoded.Passed || decoded.TotalCases != 20 {
 		t.Fatalf("decoded JSON mismatch: %+v", decoded)
 	}
 }
@@ -261,6 +266,47 @@ func TestCompareBaselineAndAblationSuppressionMath(t *testing.T) {
 		t.Fatalf("expected ablation suppression failure to fail suite gate")
 	}
 	assertHasGateFailure(t, abRep.GateFailures, "precedent_ablation_suppression")
+
+	// Verify mixed SubsetArchitecture cases count must_catch and must_not_block independently.
+	mixedCases := []eval.Case{
+		{
+			ID:           "arch-mixed",
+			Subset:       eval.SubsetArchitecture,
+			MustCatch:    []eval.Anchor{{File: "a.go", Severity: protocol.SeverityBlocking}},
+			MustNotBlock: []eval.Anchor{{File: "b.go", Severity: protocol.SeverityBlocking}},
+		},
+	}
+	mixedCR := []eval.CaseResult{
+		{
+			CaseID:                 "arch-mixed",
+			Subset:                 eval.SubsetArchitecture,
+			MustCatchTotal:         1,
+			MustCatchHit:           1,
+			MustNotBlockTotal:      1,
+			MustNotBlockViolations: 1,
+			BlockingFindings:       1,
+			Passed:                 false,
+		},
+	}
+	mixedBase := []eval.CaseResult{
+		{
+			CaseID:            "arch-mixed",
+			Subset:            eval.SubsetArchitecture,
+			MustCatchTotal:    1,
+			MustCatchHit:      1,
+			MustNotBlockTotal: 1,
+			Passed:            true,
+		},
+	}
+	mixedCmp := eval.CompareBaseline("base", mixedCases, mixedCR, mixedBase)
+	if mixedCmp.ParityPassed || mixedCmp.CRCleanZeroBlocking != 0.0 {
+		t.Fatalf("expected mixed architecture must_not_block violation to fail clean parity, got %+v", mixedCmp)
+	}
+	mixedRep := eval.ScoreSuite(mixedCR, &mixedCmp, eval.DefaultThresholds())
+	if mixedRep.CleanZeroBlocking != 0.0 || mixedRep.Recall != 1.0 {
+		t.Fatalf("expected recall=1.0 and clean_zero_blocking=0.0, got recall=%v clean=%v", mixedRep.Recall, mixedRep.CleanZeroBlocking)
+	}
+	assertHasGateFailure(t, mixedRep.GateFailures, "clean_zero_blocking")
 }
 
 func registerCaseLeadResponses(sr *testutil.ScriptedRunner, c *eval.Case, variant string) {
@@ -279,6 +325,16 @@ func registerCaseLeadResponses(sr *testutil.ScriptedRunner, c *eval.Case, varian
 		registerAdversarialLeadResponses(sr, c)
 	case eval.SubsetLearn:
 		registerLearnResponses(sr, c, variant)
+	case eval.SubsetArchitecture:
+		if len(c.MustCatch) > 0 {
+			sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+				Result: protocol.RunResult{JSON: mustMarshalRound1(c.MustCatch, nil)},
+			})
+		} else {
+			sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+				Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+			})
+		}
 	}
 }
 

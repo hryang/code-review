@@ -23,7 +23,7 @@ func TestVendoredBaselineIntegrity(t *testing.T) {
 		t.Fatalf("manifest.SchemaVersion = %d, want 1", manifest.SchemaVersion)
 	}
 
-	wantIDs := []string{"spec", "standards", "correctness", "simplification", "verification", "security"}
+	wantIDs := []string{"spec", "standards", "architecture", "correctness", "simplification", "verification", "security"}
 	if len(manifest.Lenses) != len(wantIDs) {
 		t.Fatalf("len(manifest.Lenses) = %d, want %d", len(manifest.Lenses), len(wantIDs))
 	}
@@ -441,6 +441,80 @@ func TestShouldActivate(t *testing.T) {
 	spec.Enabled = false
 	if ShouldActivate(&spec, []string{"README.md"}) {
 		t.Errorf("disabled lens should not activate")
+	}
+}
+
+func TestVendoredArchitectureSingleSourceParity(t *testing.T) {
+	vfs, err := VendoredFS()
+	if err != nil {
+		t.Fatalf("VendoredFS() error = %v", err)
+	}
+	embeddedRaw, err := vfs.Open("architecture/principle-four-plane-falsification/SKILL.md")
+	if err != nil {
+		t.Fatalf("open embedded principle-four-plane-falsification/SKILL.md: %v", err)
+	}
+	defer func() { _ = embeddedRaw.Close() }()
+
+	stat, err := embeddedRaw.Stat()
+	if err != nil || stat.Size() == 0 {
+		t.Fatalf("embedded principle-four-plane-falsification/SKILL.md must be non-empty: stat=%v err=%v", stat, err)
+	}
+	compBytes, err := vendoredFS.ReadFile("vendored/architecture/principle-four-plane-falsification/SKILL.md")
+	if err != nil {
+		t.Fatalf("read embedded companion: %v", err)
+	}
+	_, body, err := parseFrontmatter(string(compBytes))
+	if err != nil {
+		t.Fatalf("parseFrontmatter: %v", err)
+	}
+	canonicalBytes, err := os.ReadFile(filepath.Join("..", "..", "docs", "agents", "architecture-falsification.md"))
+	if err != nil {
+		t.Fatalf("read canonical docs/agents/architecture-falsification.md: %v", err)
+	}
+	if strings.TrimLeft(body, "\r\n") != string(canonicalBytes) {
+		t.Fatalf("vendored architecture companion body drifted from docs/agents/architecture-falsification.md")
+	}
+}
+
+func TestResolveAllPopulatesCompanionSkillsRegression(t *testing.T) {
+	cfg := config.Default()
+	lenses, err := ResolveAll(t.TempDir(), t.TempDir(), t.TempDir(), &cfg)
+	if err != nil {
+		t.Fatalf("ResolveAll() error = %v", err)
+	}
+	byID := indexByID(lenses)
+
+	wantCompanions := map[string]string{
+		"architecture":   "principle-four-plane-falsification",
+		"verification":   "principle-prove-it-works",
+		"simplification": "ponytail",
+	}
+	for lensID, wantName := range wantCompanions {
+		l := byID[lensID]
+		if len(l.CompanionSkills) != 1 || l.CompanionSkills[0].Name != wantName || strings.TrimSpace(l.CompanionSkills[0].Content) == "" {
+			t.Errorf("lens %q CompanionSkills = %+v, want single non-empty %q", lensID, l.CompanionSkills, wantName)
+		}
+	}
+
+	// External skill resolution must also populate CompanionSkills from CompanionDirs.
+	repoRoot := t.TempDir()
+	extSkill := filepath.Join(repoRoot, ".agents", "skills", "architecture", "SKILL.md")
+	extComp := filepath.Join(repoRoot, ".agents", "skills", "principle-four-plane-falsification", "SKILL.md")
+	writeTestFile(t, extSkill, "# External Arch\n")
+	writeTestFile(t, extComp, "# External Four Plane Principle\n")
+
+	cfgExt := config.Default()
+	ac := cfgExt.Lenses["architecture"]
+	ac.Skill = "architecture"
+	cfgExt.Lenses["architecture"] = ac
+	extLenses, err := ResolveAll(repoRoot, t.TempDir(), t.TempDir(), &cfgExt)
+	if err != nil {
+		t.Fatalf("ResolveAll(external) error = %v", err)
+	}
+	extArch := indexByID(extLenses)["architecture"]
+	if len(extArch.CompanionSkills) != 1 || extArch.CompanionSkills[0].Name != "principle-four-plane-falsification" ||
+		!strings.Contains(extArch.CompanionSkills[0].Content, "External Four Plane Principle") {
+		t.Fatalf("external CompanionSkills = %+v, want loaded companion body", extArch.CompanionSkills)
 	}
 }
 

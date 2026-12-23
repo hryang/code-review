@@ -173,7 +173,7 @@ type telemetryConfigPatch struct {
 	MaxFileBytes *int64 `yaml:"max_file_bytes"`
 }
 
-// Default returns a Config populated with built-in defaults and the 6 core Review Lenses.
+// Default returns a Config populated with built-in defaults and the 7 core Review Lenses.
 func Default() Config {
 	return Config{
 		Version: protocol.SchemaVersion,
@@ -204,6 +204,13 @@ func Default() Config {
 				Enabled:     true,
 				Always:      true,
 				AxisFocus:   "standards",
+				SandboxMode: protocol.SandboxRepoReadOnly,
+				Runner:      DefaultRunner,
+				Timeout:     Duration(DefaultLensTimeout),
+			},
+			"architecture": {
+				Enabled:     true,
+				Always:      false,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
 				Timeout:     Duration(DefaultLensTimeout),

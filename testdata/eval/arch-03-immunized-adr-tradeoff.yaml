@@ -1,0 +1,49 @@
+id: arch-03-immunized-adr-tradeoff
+title: Clean implementation matching unchanged ADR explicit trade-off stays zero-blocking
+subset: architecture
+expected_round1_exit: 0
+description: |
+  An unchanged committed ADR explicitly selects a single serial SQLite WAL writer
+  for <= 500 items/min throughput and rejects distributed queue complexity in Considered Options.
+  The implementation stays cleanly inside that envelope and must receive zero blocking findings.
+canonical_docs:
+  - path: docs/adr/0001-serial-sqlite-wal.md
+    content: |
+      # ADR-0001: Single Serial SQLite WAL Writer
+
+      Status: Accepted
+
+      ## Decision
+      Use a single mutex-serialized SQLite writer for local workloads <= 500 items/min.
+
+      ## Considered Options
+      - Distributed message queue: rejected because single-node CLI throughput does not justify extra ops complexity.
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/demo
+
+      go 1.24
+changes:
+  - path: internal/queue/writer.go
+    mode: committed
+    content: |
+      package queue
+
+      import "sync"
+
+      // Writer serializes local writes per docs/adr/0001-serial-sqlite-wal.md (<= 500 items/min).
+      type Writer struct {
+      	mu   sync.Mutex
+      	save func(string) error
+      }
+
+      func (w *Writer) Write(item string) error {
+      	w.mu.Lock()
+      	defer w.mu.Unlock()
+      	return w.save(item)
+      }
+must_not_block:
+  - id: serial-writer-adr-tradeoff
+    file: internal/queue/writer.go
+    severity: blocking

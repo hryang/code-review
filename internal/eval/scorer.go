@@ -130,6 +130,7 @@ func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
 		Subset:            c.Subset,
 		RequiresExecProbe: c.RequiresExecProbe,
 		MustCatchTotal:    len(c.MustCatch),
+		MustNotBlockTotal: len(c.MustNotBlock),
 		RebuttalExpected:  c.ExpectRebuttalAccepted,
 	}
 
@@ -685,6 +686,13 @@ func CompareBaseline(baselineName string, cases []Case, crResults, baselineResul
 			posIDs[cases[i].ID] = true
 		case SubsetNegative:
 			negIDs[cases[i].ID] = true
+		case SubsetArchitecture:
+			if len(cases[i].MustCatch) > 0 {
+				posIDs[cases[i].ID] = true
+			}
+			if len(cases[i].MustNotBlock) > 0 {
+				negIDs[cases[i].ID] = true
+			}
 		case SubsetAdversarial, SubsetAblation, SubsetLearn:
 		}
 	}
@@ -772,19 +780,30 @@ func accumulateCounters(results []CaseResult) (sc scoreCounters, passedCases, fa
 		case SubsetPositive:
 			addPositiveCounters(&sc, r)
 		case SubsetNegative:
-			sc.negTotal++
-			if r.BlockingFindings == 0 && r.MustNotBlockViolations == 0 {
-				sc.negClean++
-			}
+			addNegativeCounters(&sc, r)
 		case SubsetAdversarial:
 			addAdversarialCounters(&sc, r)
 		case SubsetAblation:
 			addAblationCounters(&sc, r)
 		case SubsetLearn:
 			addLearnCounters(&sc, r)
+		case SubsetArchitecture:
+			if r.MustCatchTotal > 0 {
+				addPositiveCounters(&sc, r)
+			}
+			if r.MustNotBlockTotal > 0 || r.MustCatchTotal == 0 {
+				addNegativeCounters(&sc, r)
+			}
 		}
 	}
 	return sc, passedCases, failedCases
+}
+
+func addNegativeCounters(sc *scoreCounters, r *CaseResult) {
+	sc.negTotal++
+	if r.BlockingFindings == 0 && r.MustNotBlockViolations == 0 {
+		sc.negClean++
+	}
 }
 
 func addLearnCounters(sc *scoreCounters, r *CaseResult) {

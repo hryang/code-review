@@ -41,6 +41,7 @@ type VerificationRequest struct {
 	CanonicalDocs  []string
 	RulePrecedents []memory.Precedent
 	Lens           lens.ResolvedLens
+	AssetDirs      []string
 	ReadOnlyDirs   []string
 	DiffManifest   DiffManifest
 	Timeout        time.Duration
@@ -301,6 +302,7 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 
 	layout := stateRoot.Layout()
 	manifest := BuildDiffManifest(req.NetDiff, req.ChangedFiles)
+	archAnalysis := AnalyzeArchitecture(repoRoot, req.NetDiff, &manifest, specDisc.Paths, &docs)
 	sessionDir := filepath.Join(layout.WorktreeStateDir, sessionsDirName, req.SessionID)
 	patchPath := ""
 	if req.SessionID != "" {
@@ -315,11 +317,12 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 		SpecPaths:         specDisc.Paths,
 		MatchedPrecedents: matched,
 		DiffManifest:      manifest,
+		Architecture:      archAnalysis,
 		PatchPath:         patchPath,
 		BaseRef:           req.BaseRef,
 	}
 
-	runnable, skipped := o.partitionLenses(rec, req, lenses, specDisc.Found)
+	runnable, skipped := o.partitionLenses(rec, req, lenses, specDisc.Found, archAnalysis.Active)
 	closeOnErr = false
 	return &round1Prep{
 		repoRoot:          repoRoot,
@@ -344,17 +347,19 @@ func (o *Orchestrator) partitionLenses(
 	req *protocol.Round1Request,
 	lenses []lens.ResolvedLens,
 	specFound bool,
+	archActive bool,
 ) (runnable []lens.ResolvedLens, skipped []protocol.LensRunSummary) {
 	skipped = make([]protocol.LensRunSummary, 0)
 	runnable = make([]lens.ResolvedLens, 0, len(lenses))
 	for i := range lenses {
 		l := lenses[i]
-		reason := o.skipReasonForLens(&l, req, specFound)
+		reason := o.skipReasonForLens(&l, req, specFound, archActive)
 		if reason != "" {
 			skipped = append(skipped, protocol.LensRunSummary{
 				Lens:           l.ID,
 				Status:         "skipped",
 				ResolvedSource: l.ResolvedSource,
+				SkipReason:     reason,
 			})
 			rec.RecordRunnerInvocation(req.SessionID, 1, &telemetry.RunnerInvocationPayload{
 				Role:            l.ID,
@@ -372,12 +377,14 @@ func (o *Orchestrator) partitionLenses(
 	return runnable, skipped
 }
 
-func (o *Orchestrator) skipReasonForLens(l *lens.ResolvedLens, req *protocol.Round1Request, specFound bool) string {
+func (o *Orchestrator) skipReasonForLens(l *lens.ResolvedLens, req *protocol.Round1Request, specFound, archActive bool) string {
 	switch {
 	case !l.Enabled:
 		return "disabled"
 	case l.ID == lensIDSpec && !specFound:
 		return protocol.WarningSpecSourceNotFound
+	case l.ID == lensIDArchitecture && !l.Always && len(l.Paths) == 0 && !archActive:
+		return "no_architectural_signals"
 	case l.ID == lensIDVerification && req.NoExecVerify:
 		return "no_exec_verify"
 	case l.ID == lensIDVerification && !HasCodeOrBuildChanges(req.ChangedFiles):
@@ -495,6 +502,7 @@ func (o *Orchestrator) executeVerificationLens(
 		CanonicalDocs:  prep.canonicalDocs.All(),
 		RulePrecedents: rulePrecedents,
 		Lens:           *l,
+		AssetDirs:      assetDirs,
 		ReadOnlyDirs:   readOnlyDirs,
 		DiffManifest:   prep.manifest,
 		Timeout:        timeout,
@@ -615,17 +623,18 @@ func (o *Orchestrator) executeNativeCmdLens(
 	}
 
 	prep.rec.RecordRunnerInvocation(req.SessionID, 1, &telemetry.RunnerInvocationPayload{
-		Role:         l.ID,
-		LensSource:   telemetry.LensSourceNativeCmd,
-		SandboxMode:  protocol.SandboxRepoReadOnly,
-		Runner:       cmdName,
-		Model:        l.Model,
-		Status:       telemetry.RunnerStatusOK,
-		DurationMs:   elapsedMs(dur),
-		PromptBytes:  int64(len(prompt)),
-		OutputBytes:  int64(len(res.Output)),
-		InputTokens:  optionalTokenPtr(res.Tokens.InputTokens),
-		OutputTokens: optionalTokenPtr(res.Tokens.OutputTokens),
+		Role:                l.ID,
+		LensSource:          telemetry.LensSourceNativeCmd,
+		SandboxMode:         protocol.SandboxRepoReadOnly,
+		Runner:              cmdName,
+		Model:               l.Model,
+		Status:              telemetry.RunnerStatusOK,
+		ArchitectureSignals: effectiveArchSignals(prep, l),
+		DurationMs:          elapsedMs(dur),
+		PromptBytes:         int64(len(prompt)),
+		OutputBytes:         int64(len(res.Output)),
+		InputTokens:         optionalTokenPtr(res.Tokens.InputTokens),
+		OutputTokens:        optionalTokenPtr(res.Tokens.OutputTokens),
 	})
 	return lensExecResult{
 		report: &LensReport{
@@ -656,8 +665,9 @@ func (o *Orchestrator) executeSkillLens(
 	readOnlyDirs := appendExistingDir(assetDirs, prep.sessionDir)
 
 	prompt := BuildLensPrompt(&LensPromptInput{
-		Lens:    l,
-		Context: &prep.repoCtx,
+		Lens:      l,
+		Context:   &prep.repoCtx,
+		AssetDirs: assetDirs,
 	})
 
 	runnerName := defaultIfEmpty(l.Runner, defaultIfEmpty(prep.cfg.LeadReviewer.Runner, config.DefaultRunner))
@@ -689,17 +699,18 @@ func (o *Orchestrator) executeSkillLens(
 	}
 
 	prep.rec.RecordRunnerInvocation(req.SessionID, 1, &telemetry.RunnerInvocationPayload{
-		Role:         l.ID,
-		LensSource:   toTelemetryLensSource(l.ResolvedSource),
-		SandboxMode:  protocol.SandboxRepoReadOnly,
-		Runner:       runnerName,
-		Model:        l.Model,
-		Status:       telemetry.RunnerStatusOK,
-		DurationMs:   elapsedMs(dur),
-		PromptBytes:  int64(len(prompt)),
-		OutputBytes:  int64(len(res.Output)),
-		InputTokens:  optionalTokenPtr(res.Tokens.InputTokens),
-		OutputTokens: optionalTokenPtr(res.Tokens.OutputTokens),
+		Role:                l.ID,
+		LensSource:          toTelemetryLensSource(l.ResolvedSource),
+		SandboxMode:         protocol.SandboxRepoReadOnly,
+		Runner:              runnerName,
+		Model:               l.Model,
+		Status:              telemetry.RunnerStatusOK,
+		ArchitectureSignals: effectiveArchSignals(prep, l),
+		DurationMs:          elapsedMs(dur),
+		PromptBytes:         int64(len(prompt)),
+		OutputBytes:         int64(len(res.Output)),
+		InputTokens:         optionalTokenPtr(res.Tokens.InputTokens),
+		OutputTokens:        optionalTokenPtr(res.Tokens.OutputTokens),
 	})
 	return lensExecResult{
 		report: &LensReport{
@@ -714,6 +725,16 @@ func (o *Orchestrator) executeSkillLens(
 			DurationMs:     elapsedMs(dur),
 		},
 	}
+}
+
+func effectiveArchSignals(prep *round1Prep, l *lens.ResolvedLens) []string {
+	if prep == nil || l == nil || l.ID != lensIDArchitecture {
+		return nil
+	}
+	if len(prep.repoCtx.Architecture.Signals) > 0 {
+		return slices.Clone(prep.repoCtx.Architecture.Signals)
+	}
+	return []string{archExplicitConfigFallback}
 }
 
 func (*Orchestrator) recordLensFailure(
@@ -736,15 +757,16 @@ func (*Orchestrator) recordLensFailure(
 	}
 
 	prep.rec.RecordRunnerInvocation(sessionID, 1, &telemetry.RunnerInvocationPayload{
-		Role:            l.ID,
-		LensSource:      toTelemetryLensSource(l.ResolvedSource),
-		SandboxMode:     l.SandboxMode,
-		Runner:          runnerName,
-		Model:           l.Model,
-		Status:          telStatus,
-		SkipOrErrorCode: warnCode,
-		DurationMs:      elapsedMs(dur),
-		PromptBytes:     promptBytes,
+		Role:                l.ID,
+		LensSource:          toTelemetryLensSource(l.ResolvedSource),
+		SandboxMode:         l.SandboxMode,
+		Runner:              runnerName,
+		Model:               l.Model,
+		Status:              telStatus,
+		SkipOrErrorCode:     warnCode,
+		ArchitectureSignals: effectiveArchSignals(prep, l),
+		DurationMs:          elapsedMs(dur),
+		PromptBytes:         promptBytes,
 	})
 
 	return lensExecResult{
@@ -770,15 +792,16 @@ func (o *Orchestrator) runLeadRound1(
 	lensRuns []protocol.LensRunSummary,
 ) (protocol.LeadRound1Output, string, error) {
 	prompt := BuildLeadRound1Prompt(&LeadRound1PromptInput{
-		BaseRef:          req.BaseRef,
-		TreeSHA:          req.TreeSHA,
-		NetDiff:          req.NetDiff,
-		ResolvedSpecPath: prep.specDisc.ResolvedSpecPath,
-		SpecPaths:        prep.specDisc.Paths,
-		CanonicalDocs:    prep.canonicalDocs,
-		Precedents:       prep.matchedPrecedents,
-		Reports:          reports,
-		LensRuns:         lensRuns,
+		BaseRef:            req.BaseRef,
+		TreeSHA:            req.TreeSHA,
+		NetDiff:            req.NetDiff,
+		ResolvedSpecPath:   prep.specDisc.ResolvedSpecPath,
+		SpecPaths:          prep.specDisc.Paths,
+		ModifiedDesignDocs: prep.repoCtx.Architecture.ModifiedDesignDocs,
+		CanonicalDocs:      prep.canonicalDocs,
+		Precedents:         prep.matchedPrecedents,
+		Reports:            reports,
+		LensRuns:           lensRuns,
 	})
 
 	leadRunnerName := defaultIfEmpty(prep.cfg.LeadReviewer.Runner, config.DefaultRunner)

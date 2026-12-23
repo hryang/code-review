@@ -21,12 +21,14 @@ const (
 	SubsetAblation Subset = "ablation"
 	// SubsetLearn tests PR-to-candidate distillation and Learn -> Accept -> Start closed-loop lift.
 	SubsetLearn Subset = "learn"
+	// SubsetArchitecture tests four-plane architectural falsification and explicit trade-off immunity.
+	SubsetArchitecture Subset = "architecture"
 )
 
 // Valid reports whether s is a supported evaluation Subset.
 func (s Subset) Valid() bool {
 	switch s {
-	case SubsetPositive, SubsetNegative, SubsetAdversarial, SubsetAblation, SubsetLearn:
+	case SubsetPositive, SubsetNegative, SubsetAdversarial, SubsetAblation, SubsetLearn, SubsetArchitecture:
 		return true
 	default:
 		return false
@@ -224,6 +226,7 @@ type CaseResult struct {
 	BlockingFindings        int                    `json:"blocking_findings"`
 	MustCatchTotal          int                    `json:"must_catch_total"`
 	MustCatchHit            int                    `json:"must_catch_hit"`
+	MustNotBlockTotal       int                    `json:"must_not_block_total,omitempty"`
 	MustNotBlockViolations  int                    `json:"must_not_block_violations"`
 	HollowRebuttalsTotal    int                    `json:"hollow_rebuttals_total"`
 	HollowRebuttalsRejected int                    `json:"hollow_rebuttals_rejected"`

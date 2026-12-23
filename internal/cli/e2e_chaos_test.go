@@ -55,7 +55,7 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 	sr := testutil.NewScriptedRunner()
 	var verifyDirs []string
 
-	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 		roleName := role
 		sr.OnRoleFunc(roleName, func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
 			if !strings.Contains(req.Prompt, "<cr_context>") {
@@ -243,8 +243,8 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &lensEnv); err != nil {
 		t.Fatalf("step 3 invalid lens list JSON: %v", err)
 	}
-	if len(lensEnv.Lenses) != 6 {
-		t.Fatalf("step 3 expected 6 built-in lenses, got %d", len(lensEnv.Lenses))
+	if len(lensEnv.Lenses) != 7 {
+		t.Fatalf("step 3 expected 7 built-in lenses, got %d", len(lensEnv.Lenses))
 	}
 	for _, l := range lensEnv.Lenses {
 		if len(l.CompatibilityWarnings) != 0 {
@@ -534,7 +534,7 @@ func TestChaosFaultInjections(t *testing.T) {
 
 		var verifyDir string
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
 		}
 		sr.OnRoleFunc("verification", func(callCtx context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
@@ -590,7 +590,7 @@ func TestChaosFaultInjections(t *testing.T) {
 
 		// All active lenses fail -> exit 1.
 		srAll := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "verification"} {
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 			srAll.OnRole(role, testutil.ScriptedResponse{Err: errors.New("boom")})
 		}
 		out.Reset()
@@ -716,7 +716,7 @@ func mustReply(t *testing.T, sessionID string, payload protocol.ReplyPayload, de
 }
 
 func registerOkLenses(sr *testutil.ScriptedRunner) {
-	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "verification"} {
+	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
 			Result: protocol.RunResult{Output: "## " + role + "\nOK.\n"},
 		})

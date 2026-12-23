@@ -18,7 +18,7 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	realState := f.SnapshotRealGitState()
 
 	sr := testutil.NewScriptedRunner()
-	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
 			Result: protocol.RunResult{Output: "## " + role + "\nChecked auth/token.go.\n"},
 		})
@@ -64,7 +64,7 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	}
 
 	// Verify no lens received a JSONSchema through the real CLI wiring.
-	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security"} {
+	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
 		for _, req := range sr.RequestsForRole(role) {
 			if req.JSONSchema != "" {
 				t.Fatalf("lens %q unexpectedly received JSONSchema via CLI seam", role)

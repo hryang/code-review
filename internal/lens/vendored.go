@@ -26,6 +26,12 @@ type Manifest struct {
 	Lenses        []ManifestEntry `json:"lenses"`
 }
 
+// CompanionSkill holds an embedded or external companion principle SKILL.md body.
+type CompanionSkill struct {
+	Name    string
+	Content string
+}
+
 // ManifestEntry records provenance metadata for a single vendored Review Lens.
 type ManifestEntry struct {
 	ID              string   `json:"id"`
@@ -81,4 +87,44 @@ func VendoredSkillContent(lensID string) (string, bool) {
 		return "", false
 	}
 	return string(data), true
+}
+
+// VendoredCompanionSkills loads embedded companion SKILL.md files declared in
+// manifest.json for lensID so callers can inline them without extra tool turns.
+func VendoredCompanionSkills(lensID string) ([]CompanionSkill, error) {
+	if lensID == "" {
+		return nil, nil
+	}
+	manifest, err := LoadManifest()
+	if err != nil {
+		return nil, err
+	}
+	for i := range manifest.Lenses {
+		entry := &manifest.Lenses[i]
+		if entry.ID != lensID {
+			continue
+		}
+		var skills []CompanionSkill
+		for _, asset := range entry.CompanionAssets {
+			cleanAsset := path.Clean(asset)
+			if path.Base(cleanAsset) != skillFileName {
+				continue
+			}
+			assetPath := path.Join(vendoredRootDir, lensID, cleanAsset)
+			data, readErr := vendoredFS.ReadFile(assetPath)
+			if readErr != nil {
+				return nil, fmt.Errorf("read embedded companion skill %s: %w", assetPath, readErr)
+			}
+			name := path.Dir(cleanAsset)
+			if name == "." {
+				name = lensID
+			}
+			skills = append(skills, CompanionSkill{
+				Name:    name,
+				Content: string(data),
+			})
+		}
+		return skills, nil
+	}
+	return nil, nil
 }

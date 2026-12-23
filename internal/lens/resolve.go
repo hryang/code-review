@@ -22,6 +22,7 @@ const (
 var canonicalLensOrder = []string{
 	"spec",
 	"standards",
+	"architecture",
 	"correctness",
 	"simplification",
 	"verification",
@@ -31,6 +32,7 @@ var canonicalLensOrder = []string{
 var companionSkillMap = map[string][]string{
 	"ponytail-review": {"ponytail"},
 	"interrogate":     {"principle-prove-it-works"},
+	"architecture":    {"principle-four-plane-falsification"},
 }
 
 // ResolvedLens represents a single Review Lens after three-tier resolution,
@@ -51,6 +53,7 @@ type ResolvedLens struct {
 	VendoredSubdir        string
 	ExternalDir           string
 	CompanionDirs         []string
+	CompanionSkills       []CompanionSkill
 	CompatibilityWarnings []protocol.CompatibilityWarning
 }
 
@@ -278,6 +281,11 @@ func resolveVendored(item *ResolvedLens) (ResolvedLens, error) {
 	res.OriginPath = "vendored://" + item.ID
 	res.VendoredSubdir = vendoredRootDir + "/" + item.ID
 	res.SkillContent = content
+	companions, err := VendoredCompanionSkills(item.ID)
+	if err != nil {
+		return ResolvedLens{}, fmt.Errorf("lens %q: %w", item.ID, err)
+	}
+	res.CompanionSkills = companions
 	res.CompatibilityWarnings = CheckCompatibility(content)
 	return res, nil
 }
@@ -387,7 +395,9 @@ func resolveExternalSkillPath(item *ResolvedLens, repoRoot, skillSpec string) (R
 	res.ResolvedSource = resolvedSource
 	res.OriginPath = skillPath
 	res.ExternalDir = externalDir
-	res.CompanionDirs = detectCompanionDirs(externalDir, filepath.Base(externalDir))
+	if err := attachExternalCompanions(&res, externalDir, filepath.Base(externalDir)); err != nil {
+		return ResolvedLens{}, err
+	}
 	res.SkillContent = content
 	res.CompatibilityWarnings = CheckCompatibility(content)
 	return res, nil
@@ -417,10 +427,22 @@ func trySkillDir(item *ResolvedLens, skillDir, skillName string, resolvedSource 
 	res.ResolvedSource = resolvedSource
 	res.OriginPath = skillPath
 	res.ExternalDir = cleanDir
-	res.CompanionDirs = detectCompanionDirs(cleanDir, skillName)
+	if err := attachExternalCompanions(&res, cleanDir, skillName); err != nil {
+		return ResolvedLens{}, false, err
+	}
 	res.SkillContent = content
 	res.CompatibilityWarnings = CheckCompatibility(content)
 	return res, true, nil
+}
+
+func attachExternalCompanions(res *ResolvedLens, skillDir, skillName string) error {
+	res.CompanionDirs = detectCompanionDirs(skillDir, skillName)
+	companions, err := loadExternalCompanionSkills(res.CompanionDirs)
+	if err != nil {
+		return fmt.Errorf("lens %q: %w", res.ID, err)
+	}
+	res.CompanionSkills = companions
+	return nil
 }
 
 func detectCompanionDirs(skillDir, skillName string) []string {
@@ -439,6 +461,28 @@ func detectCompanionDirs(skillDir, skillName string) []string {
 		}
 	}
 	return found
+}
+
+func loadExternalCompanionSkills(companionDirs []string) ([]CompanionSkill, error) {
+	if len(companionDirs) == 0 {
+		return nil, nil
+	}
+	var skills []CompanionSkill
+	for _, dir := range companionDirs {
+		skillPath := filepath.Clean(filepath.Join(dir, skillFileName))
+		data, err := os.ReadFile(skillPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("read companion skill %s: %w", skillPath, err)
+		}
+		skills = append(skills, CompanionSkill{
+			Name:    filepath.Base(dir),
+			Content: string(data),
+		})
+	}
+	return skills, nil
 }
 
 func missingExternalSkillError(id, skillName string) error {

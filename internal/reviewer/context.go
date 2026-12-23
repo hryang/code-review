@@ -94,6 +94,7 @@ var exactDependencyManifests = map[string]bool{
 // DiffFileEntry describes one changed file inside a compiled <cr_diff_manifest>.
 type DiffFileEntry struct {
 	Path         string
+	OldPath      string
 	Status       string
 	AddedLines   int
 	DeletedLines int
@@ -120,14 +121,16 @@ type RepoContextSummary struct {
 	SpecPaths         []string
 	MatchedPrecedents []memory.Precedent
 	DiffManifest      DiffManifest
+	Architecture      ArchitectureAnalysis
 	PatchPath         string
 	BaseRef           string
 }
 
 // LensPromptInput carries the data required to render a tailored <cr_context> lens prompt.
 type LensPromptInput struct {
-	Lens    *lens.ResolvedLens
-	Context *RepoContextSummary
+	Lens      *lens.ResolvedLens
+	Context   *RepoContextSummary
+	AssetDirs []string
 }
 
 // DetectLinterConfigs scans repoRoot for recognized linter and formatter configuration files.
@@ -344,6 +347,7 @@ func BuildLensPrompt(in *LensPromptInput) string {
 			_, _ = fmt.Fprintf(&b, "companion_dirs: %s\n", strings.Join(in.Lens.CompanionDirs, ", "))
 		}
 	}
+	WriteStringList(&b, "asset_dirs", in.AssetDirs)
 
 	b.WriteString("\n[NON-INTERACTIVE HEADLESS CONSTRAINTS]\n")
 	b.WriteString("- Automated headless review: do NOT ask the user questions or wait for confirmation.\n")
@@ -371,6 +375,8 @@ func BuildLensPrompt(in *LensPromptInput) string {
 		b.WriteString(strings.TrimSpace(in.Lens.SkillContent))
 		b.WriteString("\n</cr_lens_instructions>\n")
 	}
+
+	WriteCompanionPrinciples(&b, in.Lens.CompanionSkills)
 
 	b.WriteString("\n<cr_execution_override>\n")
 	b.WriteString("- Headless read-only single-process review: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")
@@ -418,6 +424,29 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 		writeStringList(b, "linter_configs", ctx.LinterConfigs)
 		b.WriteString("rule: Repository canonical docs and active Precedents override generic baselines. Skip style/formatting issues enforced by the listed linter_configs.\n")
 		writePrecedentsSection(b, ctx.MatchedPrecedents, "")
+
+	case lensIDArchitecture:
+		signals := ctx.Architecture.Signals
+		if len(signals) == 0 {
+			signals = []string{archExplicitConfigFallback}
+		}
+		writeStringList(b, "architecture_signals", signals)
+		writeStringList(b, "unchanged_adrs", ctx.Architecture.UnchangedADRs)
+		writeStringList(b, "modified_design_docs", ctx.Architecture.ModifiedDesignDocs)
+		writeStringList(b, "canonical_docs", ctx.Architecture.UnchangedCanonicalDocs)
+		if len(ctx.SpecPaths) > 0 {
+			writeStringList(b, "spec_paths", ctx.SpecPaths)
+		}
+		writeStringList(b, "package_imports", ctx.Architecture.PackageImports)
+		if ctx.TrustBoundary != "" {
+			b.WriteString("project_trust_boundary:\n")
+			b.WriteString(ctx.TrustBoundary)
+			b.WriteByte('\n')
+		}
+		writeCommitLogSection(b, ctx.CommitLog)
+		writeDepHighlights(b, &ctx.DiffManifest)
+		writePrecedentsSection(b, ctx.MatchedPrecedents, "")
+		b.WriteString("rule: unchanged_adrs, canonical_docs, and active Precedents are binding authority. modified_design_docs are subjects under audit and MUST NOT self-exempt broken invariants or falsified [P1..P4] flaws.\n")
 
 	case "correctness":
 		writeCommitLogSection(b, ctx.CommitLog)
@@ -467,7 +496,31 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 	b.WriteString("</cr_knowledge_pack>\n")
 }
 
-func writeStringList(b *strings.Builder, key string, items []string) {
+// WriteCompanionPrinciples renders mandatory companion principle SKILL.md bodies
+// directly into a lens prompt so models receive them with zero extra read turns.
+func WriteCompanionPrinciples(b *strings.Builder, skills []lens.CompanionSkill) {
+	if len(skills) == 0 {
+		return
+	}
+	var written bool
+	for i := range skills {
+		body := strings.TrimSpace(skills[i].Content)
+		if body == "" {
+			continue
+		}
+		if !written {
+			b.WriteString("\n<cr_companion_principles>\n")
+			written = true
+		}
+		_, _ = fmt.Fprintf(b, "<companion_skill name=%q>\n%s\n</companion_skill>\n", skills[i].Name, body)
+	}
+	if written {
+		b.WriteString("</cr_companion_principles>\n")
+	}
+}
+
+// WriteStringList renders a YAML-style key/list block when items is non-empty.
+func WriteStringList(b *strings.Builder, key string, items []string) {
 	if len(items) == 0 {
 		return
 	}
@@ -475,6 +528,10 @@ func writeStringList(b *strings.Builder, key string, items []string) {
 	for _, item := range items {
 		_, _ = fmt.Fprintf(b, "  - %s\n", item)
 	}
+}
+
+func writeStringList(b *strings.Builder, key string, items []string) {
+	WriteStringList(b, key, items)
 }
 
 func writeCommitLogSection(b *strings.Builder, commitLog string) {
@@ -546,6 +603,7 @@ type lineInterval struct {
 
 type rawDiffEntry struct {
 	path    string
+	oldPath string
 	status  string
 	added   int
 	deleted int
@@ -564,12 +622,13 @@ func parseDiffManifestFiles(netDiff string) map[string]*rawDiffEntry {
 }
 
 type manifestParserState struct {
-	result      map[string]*rawDiffEntry
-	current     *rawDiffEntry
-	inHunk      bool
-	newLine     int
-	hunkAdded   bool
-	hunkDeleted bool
+	result            map[string]*rawDiffEntry
+	current           *rawDiffEntry
+	pendingRenameFrom string
+	inHunk            bool
+	newLine           int
+	hunkAdded         bool
+	hunkDeleted       bool
 }
 
 func (s *manifestParserState) finalizeHunk() {
@@ -588,12 +647,16 @@ func (s *manifestParserState) consumeLine(line string) {
 		s.finalizeHunk()
 		oldPath, newPath := parseGitDiffPaths(line)
 		s.current = nil
+		s.pendingRenameFrom = ""
 		target := newPath
 		if target == "" {
 			target = oldPath
 		}
 		if target != "" {
 			s.current = ensureRawEntry(s.result, target)
+			if oldPath != "" && newPath != "" && oldPath != newPath {
+				s.current.oldPath = oldPath
+			}
 		}
 	case strings.HasPrefix(line, "new file mode "):
 		if s.current != nil {
@@ -603,6 +666,8 @@ func (s *manifestParserState) consumeLine(line string) {
 		if s.current != nil {
 			s.current.status = "D"
 		}
+	case strings.HasPrefix(line, "rename from "):
+		s.pendingRenameFrom = normalizeRepoPath(strings.TrimPrefix(line, "rename from "))
 	case strings.HasPrefix(line, "rename to "):
 		s.handleRenameTo(strings.TrimPrefix(line, "rename to "))
 	case strings.HasPrefix(line, "+++ "):
@@ -623,11 +688,23 @@ func (s *manifestParserState) handleRenameTo(raw string) {
 	if target == "" {
 		return
 	}
+	old := s.pendingRenameFrom
+	if old == "" && s.current != nil {
+		if s.current.oldPath != "" {
+			old = s.current.oldPath
+		} else if s.current.path != target {
+			old = s.current.path
+		}
+	}
 	if s.current != nil && s.current.path != target {
 		delete(s.result, s.current.path)
 	}
 	s.current = ensureRawEntry(s.result, target)
 	s.current.status = "R"
+	if old != "" && old != target {
+		s.current.oldPath = old
+	}
+	s.pendingRenameFrom = ""
 }
 
 func (s *manifestParserState) handlePlusHeader(raw string) {
@@ -681,6 +758,7 @@ func finalizeDiffEntry(raw *rawDiffEntry) DiffFileEntry {
 	}
 	return DiffFileEntry{
 		Path:         raw.path,
+		OldPath:      raw.oldPath,
 		Status:       raw.status,
 		AddedLines:   raw.added,
 		DeletedLines: raw.deleted,

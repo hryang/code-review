@@ -327,6 +327,7 @@ type LensRunSummary struct {
 	Status         string             `json:"status"`
 	ResolvedSource LensResolvedSource `json:"resolved_source"`
 	DurationMs     int64              `json:"duration_ms"`
+	SkipReason     string             `json:"skip_reason,omitempty"`
 }
 
 // Warning carries a non-fatal structured diagnostic emitted during execution.

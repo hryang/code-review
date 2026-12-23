@@ -166,6 +166,7 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 	if req.TreeSHA != "" {
 		_, _ = fmt.Fprintf(&b, "snapshot_tree_sha: %s\n", req.TreeSHA)
 	}
+	reviewer.WriteStringList(&b, "asset_dirs", req.AssetDirs)
 
 	b.WriteString("\n[NON-INTERACTIVE EPHEMERAL SANDBOX DISCIPLINE]\n")
 	b.WriteString("- Automated headless empirical verification inside an isolated disposable copy of the snapshot tree.\n")
@@ -216,6 +217,8 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 		b.WriteString(strings.TrimSpace(req.Lens.SkillContent))
 		b.WriteString("\n</cr_lens_instructions>\n")
 	}
+
+	reviewer.WriteCompanionPrinciples(&b, req.Lens.CompanionSkills)
 
 	b.WriteString("\n<cr_execution_override>\n")
 	b.WriteString("- Headless single-process verification: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")

@@ -22,7 +22,7 @@ func TestEvalCLIDefaultDirSubsetLearnBaselineAndExitCodes(t *testing.T) {
 
 	learnFactory := func(c *eval.Case, variant string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "verification"} {
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
 				Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"},
 			})
@@ -79,7 +79,7 @@ func TestEvalCLIDefaultDirSubsetLearnBaselineAndExitCodes(t *testing.T) {
 	stderr.Reset()
 	emptyFactory := func(_ *eval.Case, _ string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "verification"} {
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "ok"}})
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{

@@ -161,7 +161,8 @@ telemetry:
     { "id": "cand_001", "kind": "exemption", "scope": ["src/hot-path/**"], "source": "rebuttal" }
   ],
   "lens_runs": [
-    { "lens": "spec", "status": "ok", "resolved_source": "vendored", "duration_ms": 18200 }
+    { "lens": "spec", "status": "ok", "resolved_source": "vendored", "duration_ms": 18200 },
+    { "lens": "architecture", "status": "skipped", "resolved_source": "vendored", "duration_ms": 0, "skip_reason": "no_architectural_signals" }
   ],
   "warnings": [
     { "code": "spec_source_not_found", "message": "...", "lens": "spec" }
@@ -171,6 +172,7 @@ telemetry:
 ```
 
 标准 `warnings[].code` 枚举：`"spec_source_not_found"`、`"lens_timeout"`、`"lens_failed"`、`"verification_env_unavailable"`、`"orphan_precedent_scope"`、`"unpromoted_precedents"`、`"skipped_untracked_files"`、`"corrupt_telemetry_lines"`。
+`architecture` 透镜激活时，触发的确定性结构信号列表（`design_doc_change` | `topology_or_manifest_change` | `contract_or_boundary_change` | `substantial_code_rewrite` | `explicit_config`）同时记录于 `<cr_knowledge_pack>` 与本地遥测事件 `stats/events.jsonl`（`runner_invocation.architecture_signals`）；跳过时记录 `lens_runs[].skip_reason: "no_architectural_signals"`。
 
 ### 4.2 `cr reply <session-id> --input <file|->` 请求载荷
 

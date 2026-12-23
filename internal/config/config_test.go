@@ -41,7 +41,7 @@ func TestDefaultConfig(t *testing.T) {
 		t.Fatalf("unexpected Telemetry defaults: %+v", cfg.Telemetry)
 	}
 
-	wantLenses := []string{"spec", "standards", "correctness", "simplification", "verification", "security"}
+	wantLenses := []string{"spec", "standards", "architecture", "correctness", "simplification", "verification", "security"}
 	if len(cfg.Lenses) != len(wantLenses) {
 		t.Fatalf("got %d default lenses, want %d", len(cfg.Lenses), len(wantLenses))
 	}
@@ -61,6 +61,9 @@ func TestDefaultConfig(t *testing.T) {
 	}
 	if cfg.Lenses["security"].Always {
 		t.Errorf("security lens should default to always=false")
+	}
+	if cfg.Lenses["architecture"].Always {
+		t.Errorf("architecture lens should default to always=false")
 	}
 	if cfg.Lenses["verification"].SandboxMode != protocol.SandboxEphemeralWorktreeExec {
 		t.Errorf("verification lens sandbox_mode = %q, want %q",

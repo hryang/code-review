@@ -36,8 +36,8 @@ func TestLensListJSONAndText(t *testing.T) {
 		if env.SchemaVersion != protocol.SchemaVersion {
 			t.Errorf("schema_version = %d, want %d", env.SchemaVersion, protocol.SchemaVersion)
 		}
-		if len(env.Lenses) != 6 {
-			t.Fatalf("len(lenses) = %d, want 6", len(env.Lenses))
+		if len(env.Lenses) != 7 {
+			t.Fatalf("len(lenses) = %d, want 7", len(env.Lenses))
 		}
 		for _, item := range env.Lenses {
 			if item.ResolvedSource != protocol.LensResolvedVendored {

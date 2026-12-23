@@ -132,15 +132,16 @@ type LensReport struct {
 
 // LeadRound1PromptInput aggregates inputs sent to Lead Reviewer on Round 1.
 type LeadRound1PromptInput struct {
-	BaseRef          string
-	TreeSHA          string
-	NetDiff          string
-	ResolvedSpecPath string
-	SpecPaths        []string
-	CanonicalDocs    memory.CanonicalDocs
-	Precedents       []memory.Precedent
-	Reports          []LensReport
-	LensRuns         []protocol.LensRunSummary
+	BaseRef            string
+	TreeSHA            string
+	NetDiff            string
+	ResolvedSpecPath   string
+	SpecPaths          []string
+	ModifiedDesignDocs []string
+	CanonicalDocs      memory.CanonicalDocs
+	Precedents         []memory.Precedent
+	Reports            []LensReport
+	LensRuns           []protocol.LensRunSummary
 }
 
 // BuildLeadRound1Prompt renders the Lead Reviewer Round 1 arbitration prompt.
@@ -165,9 +166,10 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, drop the finding from new_findings and record it in suppressed_by_precedent.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
 	b.WriteString("8. Hard turn budget: rely primarily on <lens_reports> and <net_diff>; use at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output the JSON object immediately.\n")
+	writeArchitecturalArbitrationGuard(&b)
 	writeAdvisoryQualityBar(&b)
 
-	if allDocs := in.CanonicalDocs.All(); len(allDocs) > 0 {
+	if allDocs := filterModifiedCanonicalDocs(in.CanonicalDocs.All(), in.ModifiedDesignDocs, in.NetDiff); len(allDocs) > 0 {
 		b.WriteString("\n<canonical_docs>\n")
 		for _, doc := range allDocs {
 			_, _ = fmt.Fprintf(&b, "- %s\n", doc)
@@ -183,6 +185,14 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 		b.WriteString("</spec_paths>\n")
 	}
 
+	if len(in.ModifiedDesignDocs) > 0 {
+		b.WriteString("\n<modified_design_docs>\n")
+		for _, doc := range in.ModifiedDesignDocs {
+			_, _ = fmt.Fprintf(&b, "- %s\n", doc)
+		}
+		b.WriteString("</modified_design_docs>\n")
+	}
+
 	if len(in.Precedents) > 0 {
 		b.WriteString("\n<matched_precedents>\n")
 		writePrecedentsSection(&b, in.Precedents, "")
@@ -191,6 +201,11 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 
 	b.WriteString("\n<lens_run_status>\n")
 	for _, run := range in.LensRuns {
+		if run.SkipReason != "" {
+			_, _ = fmt.Fprintf(&b, "- %s: status=%s source=%s duration_ms=%d skip_reason=%s\n",
+				run.Lens, run.Status, run.ResolvedSource, run.DurationMs, run.SkipReason)
+			continue
+		}
 		_, _ = fmt.Fprintf(&b, "- %s: status=%s source=%s duration_ms=%d\n",
 			run.Lens, run.Status, run.ResolvedSource, run.DurationMs)
 	}
@@ -238,16 +253,31 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	b.WriteString("4. For accepted Rebuttals representing a durable repo convention or exception, populate nominate_precedent.\n")
 	b.WriteString("5. When final_check=false, emit delta_new_findings ('blocking' regressions or 'advisory' items passing [ADVISORY QUALITY BAR]) ONLY for lines modified in delta_diff (or broken callers outside delta lines with is_downstream_breakage: true); NEVER emit belated findings on untouched Round 1 lines. When final_check=true, inspect all of net_diff.\n")
 	b.WriteString("6. Respond with ONLY a valid JSON object matching the required Round 2 schema.\n")
+	writeArchitecturalArbitrationGuard(&b)
 	writeAdvisoryQualityBar(&b)
 
+	diffSrc := req.NetDiff
+	if strings.TrimSpace(diffSrc) == "" {
+		diffSrc = req.DeltaDiff
+	}
+	manifest := BuildDiffManifest(diffSrc, nil)
+	arch := AnalyzeArchitecture(req.RepoRoot, diffSrc, &manifest, nil, docs)
+
 	if docs != nil {
-		if allDocs := docs.All(); len(allDocs) > 0 {
+		if allDocs := filterModifiedCanonicalDocs(docs.All(), arch.ModifiedDesignDocs, diffSrc); len(allDocs) > 0 {
 			b.WriteString("\n<canonical_docs>\n")
 			for _, doc := range allDocs {
 				_, _ = fmt.Fprintf(&b, "- %s\n", doc)
 			}
 			b.WriteString("</canonical_docs>\n")
 		}
+	}
+	if len(arch.ModifiedDesignDocs) > 0 {
+		b.WriteString("\n<modified_design_docs>\n")
+		for _, doc := range arch.ModifiedDesignDocs {
+			_, _ = fmt.Fprintf(&b, "- %s\n", doc)
+		}
+		b.WriteString("</modified_design_docs>\n")
 	}
 
 	if len(precedents) > 0 {
@@ -289,6 +319,32 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()
+}
+
+func filterModifiedCanonicalDocs(allDocs, modifiedDocs []string, diff string) []string {
+	if len(allDocs) == 0 {
+		return nil
+	}
+	excluded := normalizePathSet(modifiedDocs)
+	for line := range strings.SplitSeq(diff, "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			oldP, newP := parseGitDiffPaths(line)
+			if newP != "" {
+				excluded[newP] = true
+			}
+			if oldP != "" {
+				excluded[oldP] = true
+			}
+		}
+	}
+	return filterOutPaths(allDocs, excluded)
+}
+
+func writeArchitecturalArbitrationGuard(b *strings.Builder) {
+	b.WriteString("\n[CIRCULAR-AUTHORITY & ARCHITECTURAL ARBITRATION GUARD]\n")
+	b.WriteString("- Unchanged committed ADRs, CODING_STANDARDS.md, and active Precedents hold supreme authority. Any Spec or design document added or modified in the current diff (<modified_design_docs>) is a subject under audit and MUST NOT self-exempt falsified [P1..P4] architectural defects reported by the 'architecture' lens.\n")
+	b.WriteString("- Explicit Trade-off Immunity: do NOT grade inherent downsides of trade-offs explicitly declared in unchanged ADRs, Considered Options, Out of Scope (within their stated envelope), active Precedents, or 'shortcut:' comments as findings; drop speculative future-extensibility abstractions.\n")
+	b.WriteString("- Architectural grading: proven [P1..P4] counterexamples (Trigger -> State Trace -> Broken Invariant, broken unchanged ADR, package dependency inversion, silent data loss or swallowed root-cause errors, O(N^2) cascade) -> 'blocking'; 1x-10x capacity tightness or unjustified magic numbers with quantitative math -> 'advisory'; genuine non-dominated route forks -> note that Author Agent may escalate to human 'cr resolve'.\n")
 }
 
 func writeAdvisoryQualityBar(b *strings.Builder) {
