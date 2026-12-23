@@ -162,12 +162,13 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	b.WriteString("2. Non-empty evidence is MANDATORY for every finding; unsupported speculation MUST NOT be graded 'blocking'.\n")
 	b.WriteString("3. Deduplicate overlapping root causes across lenses into a single finding, merging all contributing lens IDs into lenses[].\n")
 	b.WriteString("4. Undocumented Fowler code smells and 'simplification' lens findings default to 'advisory'; upgrade to 'blocking' only when violating canonical docs, ADRs, rule Precedents, or Spec Out of Scope.\n")
-	b.WriteString("5. Logic, behavior, concurrency, security defects, and critical test gaps MUST set requires_verification: true.\n")
+	b.WriteString("5. Logic, behavior, concurrency, security defects, and critical invariant/test gaps MUST set requires_verification: true; pure docs, lint/style, or mechanical refactors set requires_verification: false.\n")
 	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, drop the finding from new_findings and record it in suppressed_by_precedent.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
 	b.WriteString("8. Hard turn budget: rely primarily on <lens_reports> and <net_diff>; use at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output the JSON object immediately.\n")
 	writeArchitecturalArbitrationGuard(&b)
 	writeAdvisoryQualityBar(&b)
+	writeVerificationQualityBar(&b)
 
 	if allDocs := filterModifiedCanonicalDocs(in.CanonicalDocs.All(), in.ModifiedDesignDocs, in.NetDiff); len(allDocs) > 0 {
 		b.WriteString("\n<canonical_docs>\n")
@@ -255,6 +256,7 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	b.WriteString("6. Respond with ONLY a valid JSON object matching the required Round 2 schema.\n")
 	writeArchitecturalArbitrationGuard(&b)
 	writeAdvisoryQualityBar(&b)
+	writeVerificationQualityBar(&b)
 
 	diffSrc := req.NetDiff
 	if strings.TrimSpace(diffSrc) == "" {
@@ -359,6 +361,15 @@ func writeAdvisoryQualityBar(b *strings.Builder) {
 	b.WriteString("  (2) Trivial compatibility forwarding wrappers, existing internal parameter-grouping nits, or subjective naming/style preferences;\n")
 	b.WriteString("  (3) Oscillating trade-off nits that fault a reasonable reuse/decoupling choice for its inherent flip side;\n")
 	b.WriteString("  (4) Vague 'consider...' suggestions lacking a concrete failure trigger or measurable simplification.\n")
+}
+
+func writeVerificationQualityBar(b *strings.Builder) {
+	b.WriteString("\n[HIGH-VALUE VERIFICATION BAR — PROPORTIONAL PROOF, NO TRIVIAL TESTS]\n")
+	b.WriteString("- Do NOT require a new persistent regression test for every Finding; match verification effort to regression risk across 3 tiers:\n")
+	b.WriteString("  (T1) Persistent regression test (merge into existing table-driven/invariant tests, named after the invariant rather than F-xxx): core state-machine invariants, concurrency/data-race bugs, security/trust-boundary holes, algorithmic properties, or real fault-recovery paths.\n")
+	b.WriteString("  (T2) Command check only (no new test required): local fixes, threshold tweaks, or cases already covered by existing tests — accept a real command/test run in verification.output_summary.\n")
+	b.WriteString("  (T3) Static/no test: doc drift, naming/clarity cleanups, or compiler/linter-enforced rules — accept make lint / build verification without asking for tests.\n")
+	b.WriteString("- ANTI-TRIVIAL RULES: in Round 2..N, NEVER force Author Agent to add a new test when existing tests or command output already prove the fix; reject new tests only if they are fake mocks/always-true assertions that would pass even with the fix reverted.\n")
 }
 
 func truncateDiffForPrompt(diff string, maxBytes int) string {

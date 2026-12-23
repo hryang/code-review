@@ -74,7 +74,7 @@ func buildGuideEnvelope() guideEnvelope {
 			"2. Run `cr start --json` on a focused vertical slice (e.g., per ticket/module) to snapshot the workspace (real .git/index and HEAD are never modified) and start Round 1.",
 			"3. Exit code 0 means APPROVED (or empty diff); stop and summarize.",
 			"4. Exit code 10 means CHANGES_REQUESTED; address every open/partial blocking Finding (advisory Findings never block; if you also choose to adopt high-value advisory Findings, fold them into the same fix batch before running cr reply rather than starting a recursive new cr start session on cleanup edits).",
-			"5. For action=fix on Findings with requires_verification=true, include verification.command and verification.output_summary (or verification.unverified_reason).",
+			"5. For action=fix on Findings with requires_verification=true, match proof to risk (do NOT add a trivial regression test for every Finding): (T1) add/extend a deterministic behavioral test (merged into existing table-driven/invariant suites, named after the invariant rather than F-xxx) ONLY for core invariants, concurrency/security bugs, algorithms, or fault recovery; (T2) otherwise run existing tests or a minimal command and report verification.command + output_summary; (T3) for doc/lint/mechanical cleanups, static check/lint output suffices (or provide verification.unverified_reason).",
 			"6. For action=rebut, include non-empty evidence_refs grounded in repo standards, specs, ADRs, or measured output.",
 			"7. Pipe the ReplyPayload JSON into `cr reply <session-id> --input - --json` and repeat based on the returned exit code.",
 			"8. Exit code 20 means ESCALATED; halt immediately and hand the session ID to a human for `cr resolve`.",

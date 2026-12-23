@@ -157,6 +157,8 @@ func TestBuildLeadPromptsIncludeHighValueAdvisoryQualityBar(t *testing.T) {
 	wantMarkers := []string{
 		"[ADVISORY QUALITY BAR",
 		"MANDATORY DROP LIST",
+		"[HIGH-VALUE VERIFICATION BAR",
+		"ANTI-TRIVIAL RULES",
 	}
 	for name, prompt := range map[string]string{"round1": round1, "round2": round2} {
 		for _, marker := range wantMarkers {
