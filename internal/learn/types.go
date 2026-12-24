@@ -69,19 +69,20 @@ type PRThread struct {
 
 // Options configures a single PR mining and distillation run.
 type Options struct {
-	RepoRoot  string
-	StateRoot *statefs.RepoRoot
-	Limit     int
-	Since     string
-	Repo      string
-	InputPath string
-	Runner    protocol.Runner
-	Model     string
-	Timeout   time.Duration
-	DryRun    bool
-	GHBin     string
-	RunCmd    func(ctx context.Context, name string, args ...string) ([]byte, error)
-	Now       func() time.Time
+	RepoRoot           string
+	StateRoot          *statefs.RepoRoot
+	Limit              int
+	Since              string
+	Repo               string
+	InputPath          string
+	Runner             protocol.Runner
+	Model              string
+	Timeout            time.Duration
+	DryRun             bool
+	KeepRunnerSessions bool
+	GHBin              string
+	RunCmd             func(ctx context.Context, name string, args ...string) ([]byte, error)
+	Now                func() time.Time
 }
 
 // DistillOutput is the strict JSON payload returned by the distiller Runner.

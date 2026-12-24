@@ -393,7 +393,7 @@ func TestBatchCoverageCorruptAndGitGCEviction(t *testing.T) {
 		t.Fatalf("expected canceled ctx error with no bogus warnings, got err=%v warns=%+v", cErr, cWarns)
 	}
 	// tryApproveHolisticFinal must fail closed on canceled ctx instead of returning APPROVED (F-036).
-	if _, done, tErr := tryApproveHolisticFinal(canceled, rr, f.RepoDir, nil, &State{SessionID: "sess_fc"}, &cov, baseBlobs, curBlobs, time.Now()); tErr == nil || done {
+	if _, done, tErr := tryApproveHolisticFinal(canceled, rr, f.RepoDir, nil, nil, &State{SessionID: "sess_fc"}, &cov, false, baseBlobs, curBlobs, time.Now()); tErr == nil || done {
 		t.Fatalf("tryApproveHolisticFinal must fail closed on error, got done=%v err=%v", done, tErr)
 	}
 }

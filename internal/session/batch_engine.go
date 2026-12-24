@@ -344,23 +344,50 @@ func finishPendingEmpty(
 	recCov *ReconciledCoverage,
 	baseBlobs, curBlobs map[string]string,
 ) error {
-	if params.cov.HolisticFinalDone {
-		markBatchComplete(params.state, params.cov, recCov.TotalChangedFiles, params.nowFn())
-		return persistBatchCheckpoint(params.stateRoot, params.state, params.cov, params.nowFn().UTC(), params.onCheckpoint)
-	}
-	done, finalErr := runHolisticFinalPass(ctx, params, snap, recCov, baseBlobs, curBlobs)
-	if finalErr != nil {
-		return finalErr
+	ranHolistic := !params.cov.HolisticFinalDone
+	done := !ranHolistic
+	var retired []string
+	if ranHolistic {
+		var finalErr error
+		done, retired, finalErr = runHolisticFinalPass(ctx, params, snap, recCov, baseBlobs, curBlobs)
+		if finalErr != nil {
+			return finalErr
+		}
 	}
 	if done {
-		markBatchComplete(params.state, params.cov, recCov.TotalChangedFiles, params.nowFn())
+		if err := persistAndCleanBatchComplete(ctx, params.stateRoot, params.orch, params.state, params.cov, params.cfg.KeepRunnerSessions, recCov.TotalChangedFiles, params.nowFn().UTC(), params.onCheckpoint, retired...); err != nil {
+			return err
+		}
+		if ranHolistic {
+			writeHeartbeat(params.stderr, "[holistic_final approved; review complete]")
+		}
+		return nil
 	}
 	if err := persistBatchCheckpoint(params.stateRoot, params.state, params.cov, params.nowFn().UTC(), params.onCheckpoint); err != nil {
 		return err
 	}
-	if done {
-		writeHeartbeat(params.stderr, "[holistic_final approved; review complete]")
+	cleanOrchestratorConversations(ctx, params.orch, retired)
+	return nil
+}
+
+func persistAndCleanBatchComplete(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	orch protocol.ReviewOrchestrator,
+	state *State,
+	cov *BatchCoverage,
+	keepRunnerSessions bool,
+	totalFiles int,
+	now time.Time,
+	onCheckpoint func(),
+	extraRetired ...string,
+) error {
+	markBatchComplete(state, cov, totalFiles, now)
+	retired := slices.Concat(extraRetired, state.DrainRunnerConversations(keepRunnerSessions))
+	if err := persistBatchCheckpoint(stateRoot, state, cov, now, onCheckpoint); err != nil {
+		return err
 	}
+	cleanOrchestratorConversations(ctx, orch, retired)
 	return nil
 }
 
@@ -386,12 +413,13 @@ func runBatchRound1(
 	snap *snapshot.Snapshot,
 	baseBlobs, curBlobs map[string]string,
 	spec *batchRound1Spec,
-) (cleared bool, err error) {
+) (cleared bool, retiredBefore []string, err error) {
 	nextRound := max(1, params.state.Round+1)
 	params.state.Round = nextRound
 	params.state.TreeSHA = snap.TreeSHA
 	params.state.RoundTreeSHAs = append(params.state.RoundTreeSHAs, snap.TreeSHA)
 	params.state.SkippedFiles = snap.SkippedFiles
+	oldToken := params.state.ResumeToken
 	params.state.ResumeToken = ""
 	params.state.BatchStartBlobs = snapshotBatchStartBlobs(baseBlobs, curBlobs, params.cov, spec.batchFiles)
 	params.state.Batch = &protocol.BatchState{
@@ -409,7 +437,8 @@ func runBatchRound1(
 	}
 
 	if params.orch == nil {
-		return false, fmt.Errorf("%s: review orchestrator not configured", spec.label)
+		params.state.ResumeToken = oldToken
+		return false, nil, fmt.Errorf("%s: review orchestrator not configured", spec.label)
 	}
 	req := protocol.Round1Request{
 		RepoRoot:             params.repoRoot,
@@ -433,7 +462,14 @@ func runBatchRound1(
 	}
 	res, err := params.orch.StartRound1(ctx, req)
 	if err != nil {
-		return false, err
+		params.state.ResumeToken = oldToken
+		return false, nil, err
+	}
+
+	params.state.ResumeToken = oldToken
+	retiredBefore = params.state.RetireResumeToken(params.cfg.KeepRunnerSessions)
+	if res.ResumeToken != "" && len(retiredBefore) > 0 && retiredBefore[0] == strings.TrimSpace(res.ResumeToken) {
+		retiredBefore = nil
 	}
 
 	newFindings, nextSeq := assignRound1Findings(res.Output.NewFindings, max(1, params.state.NextFindingSeq), nextRound)
@@ -445,7 +481,7 @@ func runBatchRound1(
 	if res.ResolvedSpecPath != "" {
 		params.state.ResolvedSpecPath = res.ResolvedSpecPath
 	}
-	params.state.ResumeToken = res.ResumeToken
+	params.state.RecordResumeToken(res.ResumeToken)
 
 	counts := ComputeCounts(params.state.Findings)
 	if counts.BlockingOpen > 0 || counts.BlockingEscalated > 0 {
@@ -455,9 +491,9 @@ func runBatchRound1(
 			"%s: fix %d open blocking Finding(s) and submit via 'cr reply %s --input <payload>'.",
 			spec.label, counts.BlockingOpen, params.state.SessionID,
 		)
-		return false, nil
+		return false, retiredBefore, nil
 	}
-	return true, nil
+	return true, retiredBefore, nil
 }
 
 func runOnePackageBatch(
@@ -498,7 +534,7 @@ func runOnePackageBatch(
 		overviewPlan = &full
 	}
 	totalEst := batchIndex + max(0, len(plan.Batches)-1)
-	cleared, err = runBatchRound1(ctx, params, snap, baseBlobs, curBlobs, &batchRound1Spec{
+	cleared, retiredBefore, err := runBatchRound1(ctx, params, snap, baseBlobs, curBlobs, &batchRound1Spec{
 		phase:        protocol.BatchPhasePackageBatch,
 		label:        fmt.Sprintf("Batch %d/%d", batchIndex, totalEst),
 		batchIndex:   batchIndex,
@@ -517,13 +553,17 @@ func runOnePackageBatch(
 		return false, err
 	}
 	if !cleared {
-		return false, persistBatchCheckpoint(params.stateRoot, params.state, params.cov, params.nowFn().UTC(), params.onCheckpoint)
+		if pErr := persistBatchCheckpoint(params.stateRoot, params.state, params.cov, params.nowFn().UTC(), params.onCheckpoint); pErr != nil {
+			return false, pErr
+		}
+		cleanOrchestratorConversations(ctx, params.orch, retiredBefore)
+		return false, nil
 	}
 
 	// Zero blocking in this batch -> advance cursors, persist intermediate ACTIVE checkpoint, heartbeat.
 	advanceFilesToCurBlobs(params.cov, batchFiles, baseBlobs, curBlobs)
 	recordDigestFromFindings(params.cov, params.state, plan, baseBlobs)
-	params.state.ResumeToken = ""
+	retired := slices.Concat(retiredBefore, params.state.RetireResumeToken(params.cfg.KeepRunnerSessions))
 	params.state.Batch.ApprovedFiles = len(recCov.Clean) + len(batchFiles)
 	params.state.Batch.RemainingFiles = max(0, len(recCov.Pending)-len(batchFiles))
 	params.state.Batch.PendingAdvance = true
@@ -534,6 +574,7 @@ func runOnePackageBatch(
 	if err := persistBatchCheckpoint(params.stateRoot, params.state, params.cov, params.nowFn().UTC(), params.onCheckpoint); err != nil {
 		return false, err
 	}
+	cleanOrchestratorConversations(ctx, params.orch, retired)
 	writeHeartbeat(params.stderr, fmt.Sprintf("[batch %d/%d approved; %d files remaining]", batchIndex, totalEst, params.state.Batch.RemainingFiles))
 	return true, nil
 }
@@ -544,15 +585,15 @@ func runHolisticFinalPass(
 	snap *snapshot.Snapshot,
 	recCov *ReconciledCoverage,
 	baseBlobs, curBlobs map[string]string,
-) (approved bool, err error) {
+) (approved bool, retired []string, err error) {
 	fullDiff, err := snapshot.DiffTrees(ctx, params.repoRoot, params.state.BaseTreeSHA, snap.TreeSHA)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	nextRound := max(1, params.state.Round+1)
 	netPath, _, err := WritePatch(params.stateRoot, params.state.SessionID, nextRound, fullDiff.Patch, "")
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 
 	cleanPaths, pendingByPath := buildBatchSnapshotMaps(recCov)

@@ -604,15 +604,30 @@ type Runner interface {
 
 // RunRequest describes one invocation sent to an external Agent CLI runner.
 type RunRequest struct {
-	Role         string
-	WorkDir      string
-	SandboxMode  SandboxMode
-	ReadOnlyDirs []string
-	Prompt       string
-	JSONSchema   string
-	ResumeToken  string
-	Model        string
-	Timeout      time.Duration
+	Role             string
+	WorkDir          string
+	SandboxMode      SandboxMode
+	ReadOnlyDirs     []string
+	Prompt           string
+	JSONSchema       string
+	ResumeToken      string
+	Model            string
+	Timeout          time.Duration
+	Ephemeral        bool
+	CleanOrphanRetry bool
+}
+
+// ConversationCleaner is optionally implemented by Runners whose headless CLI
+// persists conversations locally (such as agy) and supports deleting retired IDs.
+type ConversationCleaner interface {
+	CleanConversations(ctx context.Context, ids []string) error
+}
+
+// SessionConversationCleaner is optionally implemented by ReviewOrchestrator
+// implementations to clean retired Lead Reviewer conversation IDs when
+// session.keep_runner_sessions is false.
+type SessionConversationCleaner interface {
+	CleanSessionConversations(ctx context.Context, ids []string)
 }
 
 // RunResult captures the raw output and telemetry metadata returned by a Runner.

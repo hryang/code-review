@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/hryang/code-review/internal/config"
@@ -729,4 +731,164 @@ func dirContainsFile(dirs []string, rel string) bool {
 		}
 	}
 	return false
+}
+
+type recordingCleanerRunner struct {
+	mu      sync.Mutex
+	cleaned [][]string
+	onRun   func(protocol.RunRequest) (protocol.RunResult, error)
+}
+
+func (r *recordingCleanerRunner) Run(_ context.Context, req protocol.RunRequest) (protocol.RunResult, error) { //nolint:gocritic // satisfies protocol.Runner interface signature
+	return r.onRun(req)
+}
+
+func (r *recordingCleanerRunner) CleanConversations(_ context.Context, ids []string) error {
+	r.mu.Lock()
+	r.cleaned = append(r.cleaned, slices.Clone(ids))
+	r.mu.Unlock()
+	return nil
+}
+
+func TestOrchestratorEphemeralLensesAndKeepRunnerSessions(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		name := "default_ephemeral"
+		if keep {
+			name = "keep_runner_sessions"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := testutil.NewRepoFixture(t)
+			f.WriteFile("pkg/a.go", []byte("package pkg\nfunc A() int { return 1 }\n"))
+			f.CommitAll("add pkg")
+
+			cfg := config.Default()
+			cfg.Session.KeepRunnerSessions = keep
+
+			var mu sync.Mutex
+			var seenLensEphemeral []bool
+			var seenVerifyEphemeral []bool
+			var leadOrphanFlags []bool
+			rec := &recordingCleanerRunner{
+				onRun: func(req protocol.RunRequest) (protocol.RunResult, error) {
+					if req.Role == leadRoleName {
+						mu.Lock()
+						leadOrphanFlags = append(leadOrphanFlags, req.CleanOrphanRetry)
+						mu.Unlock()
+						return protocol.RunResult{ResumeToken: "lead-tok", JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}, nil
+					}
+					mu.Lock()
+					seenLensEphemeral = append(seenLensEphemeral, req.Ephemeral)
+					mu.Unlock()
+					return protocol.RunResult{Output: "ok"}, nil
+				},
+			}
+			vExec := &capturingVerifyExecutor{onRun: func(req *VerificationRequest) {
+				mu.Lock()
+				seenVerifyEphemeral = append(seenVerifyEphemeral, req.Ephemeral)
+				mu.Unlock()
+			}}
+			orch := NewOrchestrator(&OrchestratorOptions{
+				HomeDir:            f.HomeDir,
+				CRHome:             f.CRHome,
+				Config:             &cfg,
+				RunnerFactory:      func(string) (protocol.Runner, error) { return rec, nil },
+				VerificationRunner: vExec,
+				CacheRoot:          filepath.Join(t.TempDir(), "cache"),
+			})
+
+			if _, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+				RepoRoot:     f.RepoDir,
+				SessionID:    "sess_eph",
+				BaseRef:      "HEAD~1",
+				NetDiff:      "diff --git a/pkg/a.go b/pkg/a.go\n+var X = 1\n",
+				ChangedFiles: []string{"pkg/a.go"},
+			}); err != nil {
+				t.Fatalf("StartRound1: %v", err)
+			}
+
+			wantEphemeral := !keep
+			if len(seenLensEphemeral) == 0 || len(seenVerifyEphemeral) == 0 || len(leadOrphanFlags) == 0 {
+				t.Fatalf("missing invocations: lens=%v verify=%v lead=%v", seenLensEphemeral, seenVerifyEphemeral, leadOrphanFlags)
+			}
+			for _, got := range append(append(seenLensEphemeral, seenVerifyEphemeral...), leadOrphanFlags...) {
+				if got != wantEphemeral {
+					t.Fatalf("ephemeral/orphan flag = %v, want %v", got, wantEphemeral)
+				}
+			}
+
+			orch.CleanSessionConversations(t.Context(), []string{"lead-tok"})
+			if keep && len(rec.cleaned) != 0 {
+				t.Fatalf("expected zero clean calls when keep_runner_sessions=true, got %v", rec.cleaned)
+			}
+			if !keep && (len(rec.cleaned) != 1 || !slices.Equal(rec.cleaned[0], []string{"lead-tok"})) {
+				t.Fatalf("expected [lead-tok] cleaned, got %v", rec.cleaned)
+			}
+		})
+	}
+}
+
+type capturingVerifyExecutor struct {
+	onRun func(*VerificationRequest)
+}
+
+func (c *capturingVerifyExecutor) RunVerification(_ context.Context, req *VerificationRequest) (VerificationOutcome, error) {
+	if c.onRun != nil {
+		c.onRun(req)
+	}
+	return VerificationOutcome{Report: "ok"}, nil
+}
+
+func (*capturingVerifyExecutor) RunReplyVerification(context.Context, *ReplyVerificationRequest) ReplyVerificationOutcome {
+	return ReplyVerificationOutcome{Status: ReplyVerifySkipped}
+}
+
+func TestCleanSessionConversationsResolvesCRHomeAndWarnsOnError(t *testing.T) {
+	// F-004: Config == nil && CRHome == "" must resolve HomeDir/.cr/config.yaml.
+	home := t.TempDir()
+	crDir := filepath.Join(home, ".cr")
+	if err := os.MkdirAll(crDir, 0o750); err != nil {
+		t.Fatalf("mkdir .cr: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(crDir, "config.yaml"), []byte("session:\n  keep_runner_sessions: true\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv("CR_HOME", "")
+
+	rec := &recordingCleanerRunner{
+		onRun: func(protocol.RunRequest) (protocol.RunResult, error) { return protocol.RunResult{}, nil },
+	}
+	orch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir:       home,
+		RunnerFactory: func(string) (protocol.Runner, error) { return rec, nil },
+	})
+	orch.CleanSessionConversations(t.Context(), []string{"lead-keep"})
+	if len(rec.cleaned) != 0 {
+		t.Fatalf("expected zero clean calls when HomeDir/.cr/config.yaml sets keep_runner_sessions=true, got %v", rec.cleaned)
+	}
+
+	// F-007: cleanup errors stay non-fatal and emit a concise warning to stderr.
+	var stderrBuf strings.Builder
+	failRunner := &failingCleanerRunner{err: errors.New("agy storage locked")}
+	warnOrch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir:       t.TempDir(),
+		CRHome:        t.TempDir(),
+		RunnerFactory: func(string) (protocol.Runner, error) { return failRunner, nil },
+		Stderr:        &stderrBuf,
+	})
+	warnOrch.CleanSessionConversations(t.Context(), []string{"lead-warn"})
+	if !strings.Contains(stderrBuf.String(), "warning: runner conversation cleanup") || !strings.Contains(stderrBuf.String(), "agy storage locked") {
+		t.Fatalf("expected diagnostic warning on stderr, got %q", stderrBuf.String())
+	}
+}
+
+type failingCleanerRunner struct {
+	err error
+}
+
+func (*failingCleanerRunner) Run(context.Context, protocol.RunRequest) (protocol.RunResult, error) {
+	return protocol.RunResult{}, nil
+}
+
+func (f *failingCleanerRunner) CleanConversations(context.Context, []string) error {
+	return f.err
 }

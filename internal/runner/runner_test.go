@@ -869,3 +869,259 @@ func TestAgyRunnerStdoutErrorExtraction(t *testing.T) {
 		})
 	}
 }
+
+type fakeCleanableRunner struct {
+	calls   []protocol.RunRequest
+	results []protocol.RunResult
+	errs    []error
+	cleaned [][]string
+}
+
+func (f *fakeCleanableRunner) Run(_ context.Context, req protocol.RunRequest) (protocol.RunResult, error) { //nolint:gocritic // satisfies protocol.Runner interface signature
+	idx := len(f.calls)
+	f.calls = append(f.calls, req)
+	var res protocol.RunResult
+	if idx < len(f.results) {
+		res = f.results[idx]
+	}
+	var err error
+	if idx < len(f.errs) {
+		err = f.errs[idx]
+	}
+	return res, err
+}
+
+func (f *fakeCleanableRunner) CleanConversations(_ context.Context, ids []string) error {
+	f.cleaned = append(f.cleaned, slices.Clone(ids))
+	return nil
+}
+
+func TestAgyRunnerEphemeralAndCleanConversations(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "invocations.log")
+	script := filepath.Join(dir, "fake-agy")
+	body := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %q
+if [ "$1" = "conversations" ]; then
+  exit 0
+fi
+cat >/dev/null
+printf '%%s\n' '{"event":"init","conversation_id":"conv-eph-1"}'
+if [ "${FAKE_AGY_FAIL:-0}" = "1" ]; then
+  printf '%%s\n' '{"event":"result","result":{"conversation_id":"conv-eph-1","status":"ERROR","error":"boom"}}'
+  exit 1
+fi
+printf '%%s\n' '{"event":"result","result":{"conversation_id":"conv-eph-1","status":"SUCCESS","response":"ok"}}'
+`, logFile)
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil { //nolint:gosec // test helper stub
+		t.Fatalf("write fake-agy: %v", err)
+	}
+
+	r := NewAgyRunner(script)
+
+	// 1. Ephemeral success cleans conversation and clears ResumeToken.
+	res, err := r.Run(t.Context(), protocol.RunRequest{WorkDir: dir, Prompt: "hi", Ephemeral: true, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("ephemeral Run success: %v", err)
+	}
+	if res.ResumeToken != "" {
+		t.Fatalf("expected cleared ResumeToken, got %q", res.ResumeToken)
+	}
+
+	// 2. Ephemeral non-zero exit still cleans init conversation_id.
+	t.Setenv("FAKE_AGY_FAIL", "1")
+	failRes, failErr := r.Run(t.Context(), protocol.RunRequest{WorkDir: dir, Prompt: "hi", Ephemeral: true, Timeout: 5 * time.Second})
+	if failErr == nil || failRes.ResumeToken != "" {
+		t.Fatalf("expected error and cleared ResumeToken, got err=%v token=%q", failErr, failRes.ResumeToken)
+	}
+
+	// 3. Non-ephemeral preserves ResumeToken and does NOT call conversations clean.
+	t.Setenv("FAKE_AGY_FAIL", "0")
+	keepRes, keepErr := r.Run(t.Context(), protocol.RunRequest{WorkDir: dir, Prompt: "hi", Ephemeral: false, Timeout: 5 * time.Second})
+	if keepErr != nil || keepRes.ResumeToken != "conv-eph-1" {
+		t.Fatalf("expected preserved token conv-eph-1, got err=%v token=%q", keepErr, keepRes.ResumeToken)
+	}
+
+	// 4. CleanConversations validates allowlist (rejects flags/traversal/empty) and deduplicates.
+	if cleanErr := r.CleanConversations(t.Context(), []string{"", "--older-than=0s", "../bad", "conv-a", "conv-a", "conv-b"}); cleanErr != nil {
+		t.Fatalf("CleanConversations: %v", cleanErr)
+	}
+	if cleanErr := r.CleanConversations(t.Context(), []string{"--older-than=0s", "   "}); cleanErr != nil {
+		t.Fatalf("CleanConversations empty/invalid: %v", cleanErr)
+	}
+
+	rawLog, err := os.ReadFile(filepath.Clean(logFile))
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	var cleanLines []string
+	for line := range strings.SplitSeq(strings.TrimSpace(string(rawLog)), "\n") {
+		if strings.HasPrefix(line, "conversations clean -y ") {
+			cleanLines = append(cleanLines, line)
+		}
+	}
+	want := []string{
+		"conversations clean -y conv-eph-1",
+		"conversations clean -y conv-eph-1",
+		"conversations clean -y conv-a conv-b",
+	}
+	if !slices.Equal(cleanLines, want) {
+		t.Fatalf("clean invocations = %v, want %v", cleanLines, want)
+	}
+}
+
+func TestRunWithSchemaRetryCleansOrphanFirstAttempt(t *testing.T) {
+	fr := &fakeCleanableRunner{
+		results: []protocol.RunResult{
+			{ResumeToken: "conv-first", JSON: []byte(`{"wrong":true}`)},
+			{ResumeToken: "conv-second", JSON: []byte(`{"ok":true}`)},
+		},
+	}
+	res, err := RunWithSchemaRetry(t.Context(), fr, protocol.RunRequest{
+		Prompt:           "test",
+		JSONSchema:       `{"type":"object","required":["ok"]}`,
+		CleanOrphanRetry: true,
+	})
+	if err != nil || !res.Retried || res.ResumeToken != "conv-second" {
+		t.Fatalf("unexpected retry result: err=%v res=%+v", err, res)
+	}
+	if len(fr.cleaned) != 1 || !slices.Equal(fr.cleaned[0], []string{"conv-first"}) {
+		t.Fatalf("expected [conv-first] cleaned, got %v", fr.cleaned)
+	}
+
+	// F-002: attempt-1 error, attempt-2 error, and retry schema failure clean newly created orphans.
+	t.Run("attempt 1 error cleans orphan", func(t *testing.T) {
+		convID := "conv-a1-err"
+		r := &fakeCleanableRunner{
+			results: []protocol.RunResult{{ResumeToken: convID}},
+			errs:    []error{errors.New("timeout")},
+		}
+		res2, err2 := RunWithSchemaRetry(t.Context(), r, protocol.RunRequest{
+			Prompt:           "test",
+			JSONSchema:       `{"type":"object","required":["ok"]}`,
+			CleanOrphanRetry: true,
+		})
+		if err2 == nil || res2.ResumeToken != "" {
+			t.Fatalf("expected err and cleared token, got err=%v token=%q", err2, res2.ResumeToken)
+		}
+		if len(r.cleaned) != 1 || !slices.Equal(r.cleaned[0], []string{convID}) {
+			t.Fatalf("expected [%s] cleaned, got %v", convID, r.cleaned)
+		}
+	})
+
+	t.Run("attempt 2 error cleans both orphans", func(t *testing.T) {
+		convA1, convA2 := "conv-a1", "conv-a2-err"
+		r := &fakeCleanableRunner{
+			results: []protocol.RunResult{
+				{ResumeToken: convA1, JSON: []byte(`{"bad":1}`)},
+				{ResumeToken: convA2},
+			},
+			errs: []error{nil, errors.New("boom")},
+		}
+		res2, err2 := RunWithSchemaRetry(t.Context(), r, protocol.RunRequest{
+			Prompt:           "test",
+			JSONSchema:       `{"type":"object","required":["ok"]}`,
+			CleanOrphanRetry: true,
+		})
+		if err2 == nil || res2.ResumeToken != "" {
+			t.Fatalf("expected err and cleared token, got err=%v token=%q", err2, res2.ResumeToken)
+		}
+		if len(r.cleaned) != 2 || !slices.Equal(r.cleaned[0], []string{convA1}) || !slices.Equal(r.cleaned[1], []string{convA2}) {
+			t.Fatalf("expected %s and %s cleaned, got %v", convA1, convA2, r.cleaned)
+		}
+	})
+
+	t.Run("retry schema failure cleans second orphan", func(t *testing.T) {
+		convA1, convA2 := "conv-a1", "conv-a2-bad"
+		r := &fakeCleanableRunner{
+			results: []protocol.RunResult{
+				{ResumeToken: convA1, JSON: []byte(`{"bad":1}`)},
+				{ResumeToken: convA2, JSON: []byte(`{"still_bad":1}`)},
+			},
+		}
+		res2, err2 := RunWithSchemaRetry(t.Context(), r, protocol.RunRequest{
+			Prompt:           "test",
+			JSONSchema:       `{"type":"object","required":["ok"]}`,
+			CleanOrphanRetry: true,
+		})
+		if !errors.Is(err2, ErrSchemaValidation) || res2.ResumeToken != "" {
+			t.Fatalf("expected ErrSchemaValidation and cleared token, got err=%v token=%q", err2, res2.ResumeToken)
+		}
+		if len(r.cleaned) != 2 || !slices.Equal(r.cleaned[1], []string{convA2}) {
+			t.Fatalf("expected %s cleaned, got %v", convA2, r.cleaned)
+		}
+	})
+
+	t.Run("existing non-empty ResumeToken is never deleted", func(t *testing.T) {
+		r := &fakeCleanableRunner{
+			results: []protocol.RunResult{{ResumeToken: "conv-existing"}},
+			errs:    []error{errors.New("429 quota")},
+		}
+		if _, err2 := RunWithSchemaRetry(t.Context(), r, protocol.RunRequest{
+			Prompt:           "test",
+			JSONSchema:       `{"type":"object","required":["ok"]}`,
+			ResumeToken:      "conv-existing",
+			CleanOrphanRetry: true,
+		}); err2 == nil {
+			t.Fatal("expected error")
+		}
+		if len(r.cleaned) != 0 {
+			t.Fatalf("existing ResumeToken must never be cleaned, got %v", r.cleaned)
+		}
+	})
+}
+
+func TestAgyRunnerEphemeralTimeoutCleansInitConversationAndCancelableLock(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "timeout.log")
+	script := filepath.Join(dir, "fake-agy-timeout")
+	body := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "conversations" ]; then
+  echo "$@" >> %q
+  exit 0
+fi
+printf '%%s\n' '{"event":"init","conversation_id":"conv-timeout-1"}'
+exec sleep 5
+`, logFile)
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil { //nolint:gosec // test helper stub
+		t.Fatalf("write fake-agy-timeout: %v", err)
+	}
+
+	r := NewAgyRunner(script)
+	res, err := r.Run(t.Context(), protocol.RunRequest{
+		WorkDir:   dir,
+		Prompt:    "hang after init",
+		Ephemeral: true,
+		Timeout:   1500 * time.Millisecond,
+	})
+	if !errors.Is(err, ErrTimeout) || res.ResumeToken != "" {
+		t.Fatalf("expected ErrTimeout and cleared token, got err=%v token=%q", err, res.ResumeToken)
+	}
+	raw, readErr := os.ReadFile(filepath.Clean(logFile))
+	if readErr != nil {
+		t.Fatalf("read timeout log: %v", readErr)
+	}
+	if !strings.Contains(string(raw), "conversations clean -y conv-timeout-1") {
+		t.Fatalf("expected init conversation cleaned on timeout/cancel, got %q", string(raw))
+	}
+
+	// F-011: already-expired DeadlineExceeded context must still complete cleanup.
+	expiredCtx, expireCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	if expErr := r.CleanConversations(expiredCtx, []string{"conv-expired"}); expErr != nil {
+		t.Fatalf("expected cleanup to succeed under expired deadline, got %v", expErr)
+	}
+	rawAfter, readAfterErr := os.ReadFile(filepath.Clean(logFile))
+	if readAfterErr != nil || !strings.Contains(string(rawAfter), "conversations clean -y conv-expired") {
+		t.Fatalf("expected conv-expired cleaned under expired deadline, got %q err=%v", string(rawAfter), readAfterErr)
+	}
+
+	// F-006: caller cancellation while waiting for agyCleanSem returns promptly without blocking.
+	agyCleanSem <- struct{}{}
+	defer func() { <-agyCleanSem }()
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if cErr := r.CleanConversations(cancelCtx, []string{"conv-queued"}); !errors.Is(cErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled waiting on agyCleanSem, got %v", cErr)
+	}
+}

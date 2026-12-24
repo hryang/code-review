@@ -119,13 +119,15 @@ func Run(ctx context.Context, opts *Options) (Summary, error) {
 	}
 
 	schemaRes, err := runner.RunWithSchemaRetry(ctx, opts.Runner, protocol.RunRequest{
-		Role:        "learn-distiller",
-		WorkDir:     repoRoot,
-		SandboxMode: protocol.SandboxRepoReadOnly,
-		Prompt:      prompt,
-		JSONSchema:  distillerJSONSchema,
-		Model:       opts.Model,
-		Timeout:     timeout,
+		Role:             "learn-distiller",
+		WorkDir:          repoRoot,
+		SandboxMode:      protocol.SandboxRepoReadOnly,
+		Prompt:           prompt,
+		JSONSchema:       distillerJSONSchema,
+		Model:            opts.Model,
+		Timeout:          timeout,
+		Ephemeral:        !opts.KeepRunnerSessions,
+		CleanOrphanRetry: !opts.KeepRunnerSessions,
 	})
 	if err != nil {
 		return summary, fmt.Errorf("distill PR discussions: %w", err)

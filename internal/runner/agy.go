@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/hryang/code-review/internal/protocol"
 )
@@ -21,7 +23,17 @@ const (
 		"with ONLY a single valid JSON object conforming to this JSON Schema (no markdown code fences, no commentary):\n"
 	agyMaxStreamLineBytes = 4 * 1024 * 1024
 	agyErrorPrefix        = "AGY_ERROR:"
+	agyCleanTimeout       = 10 * time.Second
 )
+
+var (
+	agyConvIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	// agyCleanSem serializes concurrent lens cleanups across distinct AgyRunner instances
+	// while remaining cancelable via caller ctx.
+	agyCleanSem = make(chan struct{}, 1)
+)
+
+var _ protocol.ConversationCleaner = (*AgyRunner)(nil)
 
 // AgyRunner executes headless Review Lens and Lead Reviewer invocations via agy.
 type AgyRunner struct {
@@ -112,6 +124,10 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 	})
 	result := parseAgyOutput(out.Stdout, hasSchema)
 	result.Duration = out.Duration
+	if req.Ephemeral && result.ResumeToken != "" {
+		_ = r.CleanConversations(ctx, []string{result.ResumeToken})
+		result.ResumeToken = ""
+	}
 	if err != nil {
 		if errors.Is(err, ErrNonZeroExit) && strings.TrimSpace(string(out.Stderr)) == "" {
 			if detail := extractAgyStdoutError(out.Stdout); detail != "" {
@@ -121,6 +137,55 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 		return result, fmt.Errorf("agy run: %w", err)
 	}
 	return result, nil
+}
+
+// CleanConversations deletes persisted headless agy conversations by ID on a
+// best-effort basis after strict allowlist validation to prevent CLI flag injection.
+func (r *AgyRunner) CleanConversations(ctx context.Context, ids []string) error {
+	cleanIDs := sanitizeAgyConversationIDs(ids)
+	if len(cleanIDs) == 0 {
+		return nil
+	}
+	args := make([]string, 0, 3+len(cleanIDs))
+	args = append(args, "conversations", "clean", "-y")
+	args = append(args, cleanIDs...)
+
+	waitBase := ctx
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		waitBase = context.WithoutCancel(ctx)
+	}
+	waitCtx, waitCancel := context.WithTimeout(waitBase, agyCleanTimeout)
+	defer waitCancel()
+	select {
+	case agyCleanSem <- struct{}{}:
+		defer func() { <-agyCleanSem }()
+	case <-waitCtx.Done():
+		return waitCtx.Err()
+	}
+
+	_, err := execCommand(context.WithoutCancel(ctx), &execSpec{
+		Binary:  r.Binary,
+		Args:    args,
+		Timeout: agyCleanTimeout,
+	})
+	return err
+}
+
+func sanitizeAgyConversationIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if !agyConvIDPattern.MatchString(id) || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
 }
 
 func buildAgyPrompt(prompt, schema string) string {

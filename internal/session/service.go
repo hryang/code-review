@@ -216,7 +216,7 @@ func dispatchStartFlow(
 				return protocol.SessionEnvelope{}, abortStateSaveFailed, saveErr
 			}
 		}
-		return runStandardStartFlow(ctx, stateRoot, root, sessionID, baseRef, baseTreeSHA, snap, diff, warnings, opts, rec, snapshotMs, now, nowFn)
+		return runStandardStartFlow(ctx, stateRoot, root, sessionID, baseRef, baseTreeSHA, snap, diff, warnings, opts, cfg, rec, snapshotMs, now, nowFn)
 	}
 
 	prep, prepAbort, prepErr := prepareStartBatch(ctx, stateRoot, root, baseTreeSHA, snap.TreeSHA, diff, opts, now)
@@ -232,7 +232,7 @@ func dispatchStartFlow(
 	if shouldEnableBatchMode(opts, cfg, &prep.recCov) {
 		return runBatchStartFlow(ctx, stateRoot, root, sessionID, baseRef, baseTreeSHA, snap, diff, &prep, warnings, opts, cfg, rec, snapshotMs, now, nowFn, onCheckpoint)
 	}
-	return runStandardStartFlow(ctx, stateRoot, root, sessionID, baseRef, baseTreeSHA, snap, diff, warnings, opts, rec, snapshotMs, now, nowFn)
+	return runStandardStartFlow(ctx, stateRoot, root, sessionID, baseRef, baseTreeSHA, snap, diff, warnings, opts, cfg, rec, snapshotMs, now, nowFn)
 }
 
 func runStandardStartFlow(
@@ -243,6 +243,7 @@ func runStandardStartFlow(
 	diff *snapshot.DiffResult,
 	warnings []protocol.Warning,
 	opts *StartOptions,
+	cfg *config.SessionConfig,
 	rec *telemetry.Recorder,
 	snapshotMs int64,
 	now time.Time,
@@ -292,7 +293,6 @@ func runStandardStartFlow(
 		EmptyDiff:             false,
 		ResolvedSpecPath:      res.ResolvedSpecPath,
 		NoExecVerify:          opts.NoExecVerify,
-		ResumeToken:           res.ResumeToken,
 		EscalationReason:      nil,
 		Findings:              findings,
 		SuppressedByPrecedent: res.Output.SuppressedByPrecedent,
@@ -305,10 +305,17 @@ func runStandardStartFlow(
 		CreatedAt:             now,
 		UpdatedAt:             endedAt,
 	}
+	state.RecordResumeToken(res.ResumeToken)
+
+	var retired []string
+	if state.SessionStatus == protocol.SessionStatusApproved {
+		retired = state.DrainRunnerConversations(cfg.KeepRunnerSessions)
+	}
 
 	if err := Save(stateRoot, state); err != nil {
 		return protocol.SessionEnvelope{}, abortStateSaveFailed, err
 	}
+	cleanOrchestratorConversations(ctx, opts.Orchestrator, retired)
 
 	recordStartTelemetry(rec, state, diff, len(snap.SkippedFiles), snapshotMs, res.Warnings, endedAt)
 	out = ToEnvelope(state)

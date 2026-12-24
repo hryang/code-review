@@ -49,7 +49,7 @@
 - **Worktree 会话目录（`<CR_HOME>/repos/<repo-slug>-<hash8>/worktrees/<wt-hash8>/`）**：
   - `workspace.lock`：会话写操作非阻塞排他文件锁
   - `batch_coverage.json`：可选大 Diff 受控分批评审的文件级已审 Blob 游标与跨会话共识账本（`schema_version`, `updated_at`, `last_session_id`, `holistic_final_done`, `files`, `prior_digest_items`）
-  - `sessions/<session-id>/session.json`：会话与 **Finding** 账本（同目录临时文件 + `os.Rename` 原子替换；分批模式下额外持久化 `batch` 与 `batch_start_blob`）
+  - `sessions/<session-id>/session.json`：会话与 **Finding** 账本（同目录临时文件 + `os.Rename` 原子替换；分批模式下额外持久化 `batch` 与 `batch_start_blob`；内部字段 `runner_conversations` 用于追踪待回收的 `Lead Reviewer` 会话 ID）
   - `sessions/<session-id>/round-<k>.patch`：`Net Diff`；`round-<k>.delta.patch`：`Round Delta Diff`（`k >= 2`）；`round-<k>.batch.patch` / `round-<k>.spillover.patch`：分批与跨批溢出补丁
   - `sessions/<session-id>/tmp.index`：当轮临时 `GIT_INDEX_FILE`（`defer` 清理）
 
@@ -68,6 +68,7 @@ session:
   batch_max_files: 20
   batch_max_lines: 1200
   batch_spillover_inline_max_lines: 200
+  keep_runner_sessions: false         # false 时自动回收无头 agy 临时/已结案会话；true 保留供排障
 spec_paths: []                        # 可选显式规格文档路径列表
 concurrency: 7
 lead_reviewer:

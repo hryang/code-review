@@ -54,6 +54,7 @@ type VerificationRequest struct {
 	Runner               protocol.Runner
 	Config               config.VerificationConfig
 	LeadModel            string
+	Ephemeral            bool
 }
 
 // VerificationOutcome captures the result returned by a VerificationExecutor.
@@ -152,6 +153,8 @@ type Orchestrator struct {
 	stderr             io.Writer
 	now                func() time.Time
 }
+
+var _ protocol.SessionConversationCleaner = (*Orchestrator)(nil)
 
 // NewOrchestrator constructs an Orchestrator with defaults for unset optional fields.
 func NewOrchestrator(opts *OrchestratorOptions) *Orchestrator {
@@ -303,15 +306,16 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 	}
 
 	schemaRes, err := runner.RunWithSchemaRetry(ctx, leadRunner, protocol.RunRequest{
-		Role:         leadRoleName,
-		WorkDir:      repoRoot,
-		SandboxMode:  protocol.SandboxRepoReadOnly,
-		ReadOnlyDirs: readOnlyDirs,
-		Prompt:       prompt,
-		JSONSchema:   LeadRound2JSONSchema,
-		ResumeToken:  req.ResumeToken,
-		Model:        cfg.LeadReviewer.Model,
-		Timeout:      leadTimeout,
+		Role:             leadRoleName,
+		WorkDir:          repoRoot,
+		SandboxMode:      protocol.SandboxRepoReadOnly,
+		ReadOnlyDirs:     readOnlyDirs,
+		Prompt:           prompt,
+		JSONSchema:       LeadRound2JSONSchema,
+		ResumeToken:      req.ResumeToken,
+		Model:            cfg.LeadReviewer.Model,
+		Timeout:          leadTimeout,
+		CleanOrphanRetry: !cfg.Session.KeepRunnerSessions,
 	})
 	o.recordLeadTelemetry(rec, req.SessionID, req.Round, leadRunnerName, cfg.LeadReviewer.Model, prompt, &schemaRes, err)
 	if err != nil {
@@ -320,6 +324,9 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 
 	var out protocol.LeadRound2Output
 	if err := json.Unmarshal(schemaRes.JSON, &out); err != nil {
+		if !cfg.Session.KeepRunnerSessions && strings.TrimSpace(req.ResumeToken) == "" && schemaRes.ResumeToken != "" {
+			o.cleanRunnerConversations(ctx, leadRunner, []string{schemaRes.ResumeToken})
+		}
 		return protocol.ReplyRoundResult{}, fmt.Errorf("unmarshal lead reviewer round %d output: %w", req.Round, err)
 	}
 	normalizeRound2Output(&out)
@@ -789,6 +796,7 @@ func (o *Orchestrator) executeVerificationLens(
 		Runner:               r,
 		Config:               prep.cfg.Verification,
 		LeadModel:            prep.cfg.LeadReviewer.Model,
+		Ephemeral:            !prep.cfg.Session.KeepRunnerSessions,
 	})
 	dur := outcome.Duration
 	if dur <= 0 {
@@ -966,6 +974,7 @@ func (o *Orchestrator) executeSkillLens(
 		JSONSchema:   "", // Review Lenses always emit free Markdown.
 		Model:        l.Model,
 		Timeout:      timeout,
+		Ephemeral:    !prep.cfg.Session.KeepRunnerSessions,
 	})
 	dur := res.Duration
 	if dur <= 0 {
@@ -1100,14 +1109,15 @@ func (o *Orchestrator) runLeadRound1(
 
 	readOnlyDirs := existingSessionDirs(&prep.layout, req.SessionID)
 	schemaRes, err := runner.RunWithSchemaRetry(ctx, leadRunner, protocol.RunRequest{
-		Role:         leadRoleName,
-		WorkDir:      prep.repoRoot,
-		SandboxMode:  protocol.SandboxRepoReadOnly,
-		ReadOnlyDirs: readOnlyDirs,
-		Prompt:       prompt,
-		JSONSchema:   LeadRound1JSONSchema,
-		Model:        prep.cfg.LeadReviewer.Model,
-		Timeout:      leadTimeout,
+		Role:             leadRoleName,
+		WorkDir:          prep.repoRoot,
+		SandboxMode:      protocol.SandboxRepoReadOnly,
+		ReadOnlyDirs:     readOnlyDirs,
+		Prompt:           prompt,
+		JSONSchema:       LeadRound1JSONSchema,
+		Model:            prep.cfg.LeadReviewer.Model,
+		Timeout:          leadTimeout,
+		CleanOrphanRetry: !prep.cfg.Session.KeepRunnerSessions,
 	})
 	o.recordLeadTelemetry(prep.rec, req.SessionID, prep.round, leadRunnerName, prep.cfg.LeadReviewer.Model, prompt, &schemaRes, err)
 	if err != nil {
@@ -1116,6 +1126,9 @@ func (o *Orchestrator) runLeadRound1(
 
 	var out protocol.LeadRound1Output
 	if err := json.Unmarshal(schemaRes.JSON, &out); err != nil {
+		if !prep.cfg.Session.KeepRunnerSessions && schemaRes.ResumeToken != "" {
+			o.cleanRunnerConversations(ctx, leadRunner, []string{schemaRes.ResumeToken})
+		}
 		return protocol.LeadRound1Output{}, "", fmt.Errorf("unmarshal lead reviewer round %d output: %w", prep.round, err)
 	}
 	normalizeRound1Output(&out)
@@ -1187,6 +1200,56 @@ func (o *Orchestrator) effectiveConfig(crHome string) (config.Config, error) {
 		return *o.cfg, nil
 	}
 	return config.Load(config.LoadOptions{CRHome: crHome, ConfigPath: o.configPath})
+}
+
+// CleanSessionConversations deletes retired Lead Reviewer conversation IDs on a
+// best-effort basis unless session.keep_runner_sessions is enabled.
+func (o *Orchestrator) CleanSessionConversations(ctx context.Context, ids []string) {
+	if len(ids) == 0 || o == nil || o.runnerFactory == nil {
+		return
+	}
+	crHome := o.crHome
+	if o.cfg == nil {
+		resolved, err := statefs.ResolveCRHome(o.crHome, o.homeDir)
+		if err != nil {
+			o.warnCleanupFailure("resolve CR_HOME", err)
+			return
+		}
+		crHome = resolved
+	}
+	cfg, err := o.effectiveConfig(crHome)
+	if err != nil {
+		o.warnCleanupFailure("load config", err)
+		return
+	}
+	if cfg.Session.KeepRunnerSessions {
+		return
+	}
+	leadRunnerName := defaultIfEmpty(cfg.LeadReviewer.Runner, config.DefaultRunner)
+	leadRunner, err := o.runnerFactory(leadRunnerName)
+	if err != nil {
+		o.warnCleanupFailure("init runner "+leadRunnerName, err)
+		return
+	}
+	o.cleanRunnerConversations(ctx, leadRunner, ids)
+}
+
+func (o *Orchestrator) cleanRunnerConversations(ctx context.Context, r protocol.Runner, ids []string) {
+	if len(ids) == 0 || r == nil {
+		return
+	}
+	if cleaner, ok := r.(protocol.ConversationCleaner); ok {
+		if err := cleaner.CleanConversations(ctx, ids); err != nil {
+			o.warnCleanupFailure("delete conversations", err)
+		}
+	}
+}
+
+func (o *Orchestrator) warnCleanupFailure(op string, err error) {
+	if o == nil || o.stderr == nil || err == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(o.stderr, "warning: runner conversation cleanup (%s): %v\n", op, err)
 }
 
 func matchPrecedentsForFindings(all []memory.Precedent, findings []protocol.Finding) []memory.Precedent {

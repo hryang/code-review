@@ -97,6 +97,7 @@ type SessionConfig struct {
 	BatchMaxFiles                int     `yaml:"batch_max_files"`
 	BatchMaxLines                int     `yaml:"batch_max_lines"`
 	BatchSpilloverInlineMaxLines int     `yaml:"batch_spillover_inline_max_lines"`
+	KeepRunnerSessions           bool    `yaml:"keep_runner_sessions"`
 }
 
 // LeadReviewerConfig configures the Lead Reviewer Runner, model, and timeout.
@@ -153,6 +154,7 @@ type sessionConfigPatch struct {
 	BatchMaxFiles                *int     `yaml:"batch_max_files"`
 	BatchMaxLines                *int     `yaml:"batch_max_lines"`
 	BatchSpilloverInlineMaxLines *int     `yaml:"batch_spillover_inline_max_lines"`
+	KeepRunnerSessions           *bool    `yaml:"keep_runner_sessions"`
 }
 
 type leadReviewerConfigPatch struct {
@@ -469,6 +471,9 @@ func mergeSession(dst *SessionConfig, src *sessionConfigPatch) {
 	}
 	if src.BatchSpilloverInlineMaxLines != nil {
 		dst.BatchSpilloverInlineMaxLines = *src.BatchSpilloverInlineMaxLines
+	}
+	if src.KeepRunnerSessions != nil {
+		dst.KeepRunnerSessions = *src.KeepRunnerSessions
 	}
 }
 

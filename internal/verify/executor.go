@@ -80,6 +80,7 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 		JSONSchema:   "", // Empirical verification Review Lens emits free Markdown.
 		Model:        req.Lens.Model,
 		Timeout:      timeout,
+		Ephemeral:    req.Ephemeral,
 	})
 	dur := res.Duration
 	if dur <= 0 {

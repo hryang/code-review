@@ -216,23 +216,31 @@ func executeReplyRound(
 
 	endedAt := nowFn().UTC()
 	state.UpdatedAt = endedAt
-	return persistReplyOutcome(stateRoot, root, rec, state, &captured, nextRound, endedAt, abortClass)
+	return persistReplyOutcome(ctx, stateRoot, root, rec, opts.Orchestrator, state, cfg.KeepRunnerSessions, &captured, nextRound, endedAt, abortClass)
 }
 
 func persistReplyOutcome(
+	ctx context.Context,
 	stateRoot *statefs.RepoRoot,
 	root string,
 	rec *telemetry.Recorder,
+	orch protocol.ReviewOrchestrator,
 	state *State,
+	keepRunnerSessions bool,
 	captured *replySnapshot,
 	nextRound int,
 	endedAt time.Time,
 	abortClass *string,
 ) (protocol.SessionEnvelope, error) {
+	var retired []string
+	if state.SessionStatus == protocol.SessionStatusApproved {
+		retired = state.DrainRunnerConversations(keepRunnerSessions)
+	}
 	if err := Save(stateRoot, state); err != nil {
 		*abortClass = abortStateSaveFailed
 		return protocol.SessionEnvelope{}, err
 	}
+	cleanOrchestratorConversations(ctx, orch, retired)
 
 	rec.RecordRoundLifecycle(state.SessionID, nextRound, &telemetry.RoundLifecyclePayload{
 		Phase:                     telemetry.PhaseReply,
@@ -919,9 +927,7 @@ func finalizeReplyState(state *State, escalateReasons []string) {
 }
 
 func mergeReplyMetadata(state *State, res *protocol.ReplyRoundResult) {
-	if res.ResumeToken != "" {
-		state.ResumeToken = res.ResumeToken
-	}
+	state.RecordResumeToken(res.ResumeToken)
 	state.LensRuns = append(state.LensRuns, res.LensRuns...)
 	state.Warnings = append(state.Warnings, res.Warnings...)
 	state.SuppressedByPrecedent = append(state.SuppressedByPrecedent, res.Output.SuppressedByPrecedent...)
@@ -999,7 +1005,7 @@ func replyPendingBatchAdvance(
 	state.Warnings = append(state.Warnings, recWarns...)
 
 	if state.Batch.Phase == protocol.BatchPhaseHolisticFinal && len(recCov.Pending) == 0 {
-		out, cErr := completeBatchSession(stateRoot, root, rec, state, &cov, recCov.TotalChangedFiles, now)
+		out, cErr := completeBatchSession(ctx, stateRoot, root, rec, opts.Orchestrator, state, &cov, cfg.KeepRunnerSessions, recCov.TotalChangedFiles, now)
 		if cErr != nil {
 			*abortClass = abortStateSaveFailed
 		}
@@ -1013,9 +1019,19 @@ func replyPendingBatchAdvance(
 	return out, err
 }
 
-func completeBatchSession(stateRoot *statefs.RepoRoot, root string, rec *telemetry.Recorder, state *State, cov *BatchCoverage, totalFiles int, now time.Time) (protocol.SessionEnvelope, error) {
-	markBatchComplete(state, cov, totalFiles, now)
-	if err := persistBatchCheckpoint(stateRoot, state, cov, now, nil); err != nil {
+func completeBatchSession(
+	ctx context.Context,
+	stateRoot *statefs.RepoRoot,
+	root string,
+	rec *telemetry.Recorder,
+	orch protocol.ReviewOrchestrator,
+	state *State,
+	cov *BatchCoverage,
+	keepRunnerSessions bool,
+	totalFiles int,
+	now time.Time,
+) (protocol.SessionEnvelope, error) {
+	if err := persistAndCleanBatchComplete(ctx, stateRoot, orch, state, cov, keepRunnerSessions, totalFiles, now, nil); err != nil {
 		return protocol.SessionEnvelope{}, err
 	}
 	rec.RecordOutcome(BuildOutcome(state, now))
@@ -1136,8 +1152,10 @@ func tryApproveHolisticFinal(
 	stateRoot *statefs.RepoRoot,
 	root string,
 	rec *telemetry.Recorder,
+	orch protocol.ReviewOrchestrator,
 	state *State,
 	cov *BatchCoverage,
+	keepRunnerSessions bool,
 	baseBlobs, curBlobs map[string]string,
 	now time.Time,
 ) (protocol.SessionEnvelope, bool, error) {
@@ -1149,7 +1167,7 @@ func tryApproveHolisticFinal(
 	if len(recCov.Pending) > 0 {
 		return protocol.SessionEnvelope{}, false, nil
 	}
-	out, err := completeBatchSession(stateRoot, root, rec, state, cov, recCov.TotalChangedFiles, now)
+	out, err := completeBatchSession(ctx, stateRoot, root, rec, orch, state, cov, keepRunnerSessions, recCov.TotalChangedFiles, now)
 	if err != nil {
 		return protocol.SessionEnvelope{}, false, err
 	}
@@ -1179,13 +1197,13 @@ func finalizeClearedBatchReply(
 	recordDigestFromFindings(cov, state, nil, baseBlobs)
 
 	if state.Batch.Phase == protocol.BatchPhaseHolisticFinal && inlineOK {
-		if out, done, err := tryApproveHolisticFinal(ctx, stateRoot, root, rec, state, cov, baseBlobs, curBlobs, now); err != nil || done {
+		if out, done, err := tryApproveHolisticFinal(ctx, stateRoot, root, rec, opts.Orchestrator, state, cov, cfg.KeepRunnerSessions, baseBlobs, curBlobs, now); err != nil || done {
 			return out, err
 		}
 	}
 
 	cov.HolisticFinalDone = false
-	state.ResumeToken = ""
+	retired := state.RetireResumeToken(cfg.KeepRunnerSessions)
 	state.Batch.PendingAdvance = true
 	state.Batch.RoundsWithoutBatchAdvance = 0
 	state.SessionStatus = protocol.SessionStatusActive
@@ -1194,6 +1212,7 @@ func finalizeClearedBatchReply(
 	if err := persistBatchCheckpoint(stateRoot, state, cov, now, nil); err != nil {
 		return protocol.SessionEnvelope{}, err
 	}
+	cleanOrchestratorConversations(ctx, opts.Orchestrator, retired)
 	writeHeartbeat(opts.Stderr, fmt.Sprintf("[batch %d/%d approved; advancing]", state.Batch.BatchIndex, state.Batch.TotalBatchesEstimated))
 	return advanceBatchAndBuildEnvelope(ctx, stateRoot, root, rec, opts, state, cov, cfg, nowFn, nil, nil, nil)
 }

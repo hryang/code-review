@@ -156,19 +156,20 @@ func executeNonInteractiveResolve(
 	}
 
 	return session.Resolve(ctx, &session.ResolveOptions{
-		RepoRoot:       repoRoot,
-		HomeDir:        deps.HomeDir,
-		CRHome:         crHome,
-		ConfigPath:     deps.ConfigPath,
-		SessionID:      state.SessionID,
-		FindingID:      findingID,
-		Action:         opts.action,
-		Note:           opts.note,
-		Scopes:         []string(opts.scopes),
-		DraftPrecedent: opts.draftPrecedent,
-		NoTelemetry:    deps.NoTelemetry,
-		Stderr:         stderr,
-		Now:            deps.Now,
+		RepoRoot:             repoRoot,
+		HomeDir:              deps.HomeDir,
+		CRHome:               crHome,
+		ConfigPath:           deps.ConfigPath,
+		SessionID:            state.SessionID,
+		FindingID:            findingID,
+		Action:               opts.action,
+		Note:                 opts.note,
+		Scopes:               []string(opts.scopes),
+		DraftPrecedent:       opts.draftPrecedent,
+		NoTelemetry:          deps.NoTelemetry,
+		CleanConversationsFn: resolveCleanFn(repoRoot, deps, stderr),
+		Stderr:               stderr,
+		Now:                  deps.Now,
 	})
 }
 
@@ -260,20 +261,33 @@ func promptAndResolveFinding(
 	}
 
 	return session.Resolve(ctx, &session.ResolveOptions{
-		RepoRoot:       repoRoot,
-		HomeDir:        deps.HomeDir,
-		CRHome:         crHome,
-		ConfigPath:     deps.ConfigPath,
-		SessionID:      sessionID,
-		FindingID:      f.ID,
-		Action:         action,
-		Note:           note,
-		Scopes:         scopes,
-		DraftPrecedent: opts.draftPrecedent,
-		NoTelemetry:    deps.NoTelemetry,
-		Stderr:         stderr,
-		Now:            deps.Now,
+		RepoRoot:             repoRoot,
+		HomeDir:              deps.HomeDir,
+		CRHome:               crHome,
+		ConfigPath:           deps.ConfigPath,
+		SessionID:            sessionID,
+		FindingID:            f.ID,
+		Action:               action,
+		Note:                 note,
+		Scopes:               scopes,
+		DraftPrecedent:       opts.draftPrecedent,
+		NoTelemetry:          deps.NoTelemetry,
+		CleanConversationsFn: resolveCleanFn(repoRoot, deps, stderr),
+		Stderr:               stderr,
+		Now:                  deps.Now,
 	})
+}
+
+func resolveCleanFn(repoRoot string, deps *Dependencies, stderr io.Writer) func(context.Context, []string) {
+	orch, err := defaultOrchestrator(repoRoot, deps, stderr)
+	if err != nil {
+		return nil
+	}
+	cleaner, ok := orch.(protocol.SessionConversationCleaner)
+	if !ok {
+		return nil
+	}
+	return cleaner.CleanSessionConversations
 }
 
 func promptAction(reader *bufio.Reader, w io.Writer) (protocol.ResolveAction, error) {

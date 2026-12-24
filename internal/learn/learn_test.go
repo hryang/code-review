@@ -445,3 +445,36 @@ func TestFetchPRsViaFakeGHReadOnlyAndAuthError(t *testing.T) {
 		t.Fatalf("expected actionable auth error, got %v", err)
 	}
 }
+
+func TestLearnRunPassesEphemeralFlag(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	stateRoot := f.OpenRepoRoot()
+	inputPath := filepath.Join(t.TempDir(), "prs.json")
+	raw := `[{"number":7,"title":"Refactor","body":"b","merged_at":"2026-12-20T00:00:00Z","changed_files":["a.go"],"reviews":[{"author":"alice","is_bot":false,"state":"CHANGES_REQUESTED","body":"Always wrap external IO errors with explicit operation context."}],"comments":[],"threads":[]}]`
+	if err := os.WriteFile(inputPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+
+	for _, keep := range []bool{false, true} {
+		var captured protocol.RunRequest
+		sr := testutil.NewScriptedRunner()
+		sr.OnRoleFunc("learn-distiller", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
+			captured = req
+			return protocol.RunResult{JSON: []byte(`{"candidates":[]}`)}, nil
+		})
+		if _, err := Run(t.Context(), &Options{
+			RepoRoot:           f.RepoDir,
+			StateRoot:          stateRoot,
+			InputPath:          inputPath,
+			Runner:             sr,
+			DryRun:             true,
+			KeepRunnerSessions: keep,
+		}); err != nil {
+			t.Fatalf("learn.Run(keep=%v): %v", keep, err)
+		}
+		if captured.Ephemeral != !keep || captured.CleanOrphanRetry != !keep {
+			t.Fatalf("keep=%v: got Ephemeral=%v CleanOrphanRetry=%v, want %v",
+				keep, captured.Ephemeral, captured.CleanOrphanRetry, !keep)
+		}
+	}
+}

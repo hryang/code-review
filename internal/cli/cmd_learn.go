@@ -122,16 +122,17 @@ func runLearnMine(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	}
 
 	opts := learn.Options{
-		RepoRoot:  repoRoot,
-		StateRoot: stateRoot,
-		Limit:     *limit,
-		Since:     *since,
-		Repo:      *repo,
-		InputPath: *inputPath,
-		Runner:    distillRunner,
-		Model:     resolvedModel,
-		Timeout:   cfg.LeadReviewer.Timeout.Std(),
-		DryRun:    *dryRun,
+		RepoRoot:           repoRoot,
+		StateRoot:          stateRoot,
+		Limit:              *limit,
+		Since:              *since,
+		Repo:               *repo,
+		InputPath:          *inputPath,
+		Runner:             distillRunner,
+		Model:              resolvedModel,
+		Timeout:            cfg.LeadReviewer.Timeout.Std(),
+		DryRun:             *dryRun,
+		KeepRunnerSessions: cfg.Session.KeepRunnerSessions,
 	}
 	if deps != nil && deps.Now != nil {
 		opts.Now = deps.Now

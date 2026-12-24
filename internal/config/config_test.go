@@ -297,3 +297,19 @@ func writeTestFile(t *testing.T, path, content string) {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
+
+func TestKeepRunnerSessionsDefaultAndOverride(t *testing.T) {
+	def := Default()
+	if def.Session.KeepRunnerSessions {
+		t.Fatal("expected Session.KeepRunnerSessions default false")
+	}
+	crHome := t.TempDir()
+	writeTestFile(t, filepath.Join(crHome, "config.yaml"), "session:\n  keep_runner_sessions: true\n")
+	loaded, err := Load(LoadOptions{CRHome: crHome})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !loaded.Session.KeepRunnerSessions {
+		t.Fatal("expected Session.KeepRunnerSessions true when overridden in config.yaml")
+	}
+}

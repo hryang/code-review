@@ -1,12 +1,14 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +41,7 @@ type State struct {
 	ResolvedSpecPath      string                        `json:"resolved_spec_path"`
 	NoExecVerify          bool                          `json:"no_exec_verify"`
 	ResumeToken           string                        `json:"resume_token"`
+	RunnerConversations   []string                      `json:"runner_conversations,omitempty"`
 	EscalationReason      *string                       `json:"escalation_reason"`
 	Findings              []protocol.Finding            `json:"findings"`
 	SuppressedByPrecedent []protocol.SuppressedFinding  `json:"suppressed_by_precedent"`
@@ -304,6 +307,72 @@ func isNewerState(candidate, current *State) bool {
 		return false
 	}
 	return candidate.SessionID > current.SessionID
+}
+
+// RecordResumeToken sets the active ResumeToken and appends it to RunnerConversations if new.
+func (s *State) RecordResumeToken(token string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return
+	}
+	s.ResumeToken = trimmed
+	if !slices.Contains(s.RunnerConversations, trimmed) {
+		s.RunnerConversations = append(s.RunnerConversations, trimmed)
+	}
+}
+
+// RetireResumeToken clears the active ResumeToken and returns it for best-effort cleanup
+// unless keep is true.
+func (s *State) RetireResumeToken(keep bool) []string {
+	if s == nil {
+		return nil
+	}
+	old := strings.TrimSpace(s.ResumeToken)
+	s.ResumeToken = ""
+	if keep || old == "" {
+		return nil
+	}
+	s.RunnerConversations = slices.DeleteFunc(s.RunnerConversations, func(id string) bool {
+		return strings.TrimSpace(id) == old
+	})
+	return []string{old}
+}
+
+// DrainRunnerConversations clears all tracked Lead Reviewer conversation IDs and returns
+// them for best-effort cleanup unless keep is true.
+func (s *State) DrainRunnerConversations(keep bool) []string {
+	if s == nil || keep {
+		return nil
+	}
+	seen := make(map[string]bool, len(s.RunnerConversations)+1)
+	var out []string
+	add := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range s.RunnerConversations {
+		add(id)
+	}
+	add(s.ResumeToken)
+	s.RunnerConversations = nil
+	s.ResumeToken = ""
+	return out
+}
+
+func cleanOrchestratorConversations(ctx context.Context, orch protocol.ReviewOrchestrator, ids []string) {
+	if len(ids) == 0 || orch == nil {
+		return
+	}
+	if cleaner, ok := orch.(protocol.SessionConversationCleaner); ok {
+		cleaner.CleanSessionConversations(ctx, ids)
+	}
 }
 
 func validateSessionID(id string) error {

@@ -37,9 +37,14 @@ func RunWithSchemaRetry(ctx context.Context, r protocol.Runner, req protocol.Run
 	if err != nil {
 		return SchemaRunResult{}, fmt.Errorf("%w: invalid schema definition: %w", ErrSchemaValidation, err)
 	}
+	shouldCleanOrphans := (req.Ephemeral || req.CleanOrphanRetry) && strings.TrimSpace(req.ResumeToken) == ""
 
 	first, err := r.Run(ctx, req)
 	if err != nil {
+		if shouldCleanOrphans && first.ResumeToken != "" {
+			cleanOrphanConversation(ctx, r, first.ResumeToken)
+			first.ResumeToken = ""
+		}
 		return SchemaRunResult{RunResult: first}, err
 	}
 
@@ -59,14 +64,36 @@ func RunWithSchemaRetry(ctx context.Context, r protocol.Runner, req protocol.Run
 	second.Tokens.InputTokens += first.Tokens.InputTokens
 	second.Tokens.OutputTokens += first.Tokens.OutputTokens
 	second.Duration += first.Duration
+	if shouldCleanOrphans {
+		if first.ResumeToken != "" && first.ResumeToken != second.ResumeToken {
+			cleanOrphanConversation(ctx, r, first.ResumeToken)
+		}
+		if err != nil && second.ResumeToken != "" {
+			cleanOrphanConversation(ctx, r, second.ResumeToken)
+			second.ResumeToken = ""
+		}
+	}
 	if err != nil {
 		return SchemaRunResult{RunResult: second, Retried: true}, err
 	}
 
 	if retryValErr := validateObjectPayload(second.JSON, required); retryValErr != nil {
+		if shouldCleanOrphans && second.ResumeToken != "" {
+			cleanOrphanConversation(ctx, r, second.ResumeToken)
+			second.ResumeToken = ""
+		}
 		return SchemaRunResult{RunResult: second, Retried: true}, fmt.Errorf("%w: after retry: %w", ErrSchemaValidation, retryValErr)
 	}
 	return SchemaRunResult{RunResult: second, Retried: true}, nil
+}
+
+func cleanOrphanConversation(ctx context.Context, r protocol.Runner, id string) {
+	if id == "" {
+		return
+	}
+	if cleaner, ok := r.(protocol.ConversationCleaner); ok {
+		_ = cleaner.CleanConversations(ctx, []string{id})
+	}
 }
 
 // ValidateJSONSchema checks that payload is a single valid JSON object containing
