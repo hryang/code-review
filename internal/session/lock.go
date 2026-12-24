@@ -5,9 +5,7 @@ package session
 import (
 	"errors"
 	"fmt"
-	"math"
 	"os"
-	"syscall"
 
 	"github.com/hryang/code-review/internal/statefs"
 )
@@ -20,14 +18,14 @@ const (
 // ErrLocked is returned when another cr process already holds workspace.lock.
 var ErrLocked = errors.New("another cr session operation is already running")
 
-// Lock represents an exclusive non-blocking flock held on
+// Lock represents an exclusive non-blocking OS file lock held on
 // worktrees/<wt-hash8>/workspace.lock inside CR_HOME.
 type Lock struct {
 	file *os.File
 	path string
 }
 
-// AcquireLock acquires a non-blocking exclusive flock on
+// AcquireLock acquires a non-blocking exclusive lock on
 // worktrees/<wt-hash8>/workspace.lock via statefs.RepoRoot.
 func AcquireLock(root *statefs.RepoRoot) (*Lock, error) {
 	if root == nil {
@@ -44,15 +42,9 @@ func AcquireLock(root *statefs.RepoRoot) (*Lock, error) {
 		return nil, fmt.Errorf("open workspace lock %s: %w", lockRel, err)
 	}
 
-	fd := f.Fd()
-	if fd > math.MaxInt {
+	if err := lockExclusiveNB(f); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("lock file descriptor overflow for %s", lockRel)
-	}
-
-	if err := syscall.Flock(int(fd), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		if errors.Is(err, ErrLocked) {
 			return nil, fmt.Errorf("%w (%s)", ErrLocked, lockRel)
 		}
 		return nil, fmt.Errorf("acquire workspace lock %s: %w", lockRel, err)
@@ -61,7 +53,7 @@ func AcquireLock(root *statefs.RepoRoot) (*Lock, error) {
 	return &Lock{file: f, path: lockRel}, nil
 }
 
-// Release releases the held workspace flock and closes the underlying file descriptor.
+// Release releases the held workspace lock and closes the underlying file descriptor.
 func (l *Lock) Release() error {
 	if l == nil || l.file == nil {
 		return nil
@@ -69,11 +61,7 @@ func (l *Lock) Release() error {
 	f := l.file
 	l.file = nil
 
-	var unlockErr error
-	fd := f.Fd()
-	if fd <= math.MaxInt {
-		unlockErr = syscall.Flock(int(fd), syscall.LOCK_UN)
-	}
+	unlockErr := unlockFile(f)
 	closeErr := f.Close()
 	if unlockErr != nil {
 		return fmt.Errorf("unlock %s: %w", l.path, unlockErr)
