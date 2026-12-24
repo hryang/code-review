@@ -18,10 +18,13 @@ import (
 )
 
 type fakeVerificationExecutor struct {
-	called  int
-	lastReq VerificationRequest
-	outcome VerificationOutcome
-	err     error
+	called       int
+	lastReq      VerificationRequest
+	outcome      VerificationOutcome
+	err          error
+	replyCalled  int
+	lastReplyReq ReplyVerificationRequest
+	replyOutcome ReplyVerificationOutcome
 }
 
 func (f *fakeVerificationExecutor) RunVerification(_ context.Context, req *VerificationRequest) (VerificationOutcome, error) {
@@ -30,6 +33,17 @@ func (f *fakeVerificationExecutor) RunVerification(_ context.Context, req *Verif
 		f.lastReq = *req
 	}
 	return f.outcome, f.err
+}
+
+func (f *fakeVerificationExecutor) RunReplyVerification(_ context.Context, req *ReplyVerificationRequest) ReplyVerificationOutcome {
+	f.replyCalled++
+	if req != nil {
+		f.lastReplyReq = *req
+	}
+	if f.replyOutcome.Status == "" {
+		return ReplyVerificationOutcome{Status: ReplyVerifySkipped}
+	}
+	return f.replyOutcome
 }
 
 func TestDiscoverSpecsFourTiers(t *testing.T) {

@@ -436,7 +436,7 @@ func runBatchRound1(
 		return false, err
 	}
 
-	newFindings, nextSeq := assignRound1Findings(res.Output.NewFindings, max(1, params.state.NextFindingSeq))
+	newFindings, nextSeq := assignRound1Findings(res.Output.NewFindings, max(1, params.state.NextFindingSeq), nextRound)
 	params.state.Findings = append(params.state.Findings, newFindings...)
 	params.state.NextFindingSeq = nextSeq
 	params.state.SuppressedByPrecedent = append(params.state.SuppressedByPrecedent, res.Output.SuppressedByPrecedent...)

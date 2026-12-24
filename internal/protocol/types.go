@@ -115,6 +115,41 @@ func (s FindingStatus) IsClosed() bool {
 	}
 }
 
+// VerificationLevel specifies the authoritative proof requirement assigned by Lead Reviewer.
+type VerificationLevel string
+
+const (
+	// VerificationLevelNone requires no runtime test execution (docs, comments, mechanical refactors).
+	VerificationLevelNone VerificationLevel = "none"
+	// VerificationLevelExistingChecks requires existing checks/tests/lint to pass without adding new tests.
+	VerificationLevelExistingChecks VerificationLevel = "existing_checks"
+	// VerificationLevelNewRegressionTest requires adding/extending a regression test covering the bug trigger.
+	VerificationLevelNewRegressionTest VerificationLevel = "new_regression_test"
+)
+
+// Valid reports whether v is a recognized VerificationLevel.
+func (v VerificationLevel) Valid() bool {
+	switch v {
+	case VerificationLevelNone, VerificationLevelExistingChecks, VerificationLevelNewRegressionTest:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeVerification reconciles VerificationLevel and legacy RequiresVerification.
+// Missing/invalid levels fall back deterministically from legacyRequires, and
+// requires_verification is always derived as (level != VerificationLevelNone).
+func NormalizeVerification(level VerificationLevel, legacyRequires bool) (VerificationLevel, bool) {
+	if !level.Valid() {
+		if legacyRequires {
+			return VerificationLevelExistingChecks, true
+		}
+		return VerificationLevelNone, false
+	}
+	return level, level != VerificationLevelNone
+}
+
 // ReplyAction enumerates actions an Author Agent may submit via cr reply.
 type ReplyAction string
 
@@ -328,22 +363,24 @@ type Counts struct {
 
 // Finding represents a confirmed review Finding tracked across rounds.
 type Finding struct {
-	ID                   string          `json:"id"`
-	Severity             FindingSeverity `json:"severity"`
-	Status               FindingStatus   `json:"status"`
-	Lenses               []string        `json:"lenses"`
-	File                 string          `json:"file"`
-	StartLine            int             `json:"start_line"`
-	EndLine              int             `json:"end_line"`
-	Title                string          `json:"title"`
-	Summary              string          `json:"summary"`
-	Evidence             string          `json:"evidence"`
-	RuleOrSpecRef        string          `json:"rule_or_spec_ref"`
-	RequiresVerification bool            `json:"requires_verification"`
-	RebuttalRejectCount  int             `json:"rebuttal_reject_count"`
-	StalledFixCount      int             `json:"stalled_fix_count"`
-	HumanGuidance        *string         `json:"human_guidance"`
-	LastReviewerNote     *string         `json:"last_reviewer_note"`
+	ID                   string            `json:"id"`
+	Severity             FindingSeverity   `json:"severity"`
+	Status               FindingStatus     `json:"status"`
+	Lenses               []string          `json:"lenses"`
+	File                 string            `json:"file"`
+	StartLine            int               `json:"start_line"`
+	EndLine              int               `json:"end_line"`
+	Title                string            `json:"title"`
+	Summary              string            `json:"summary"`
+	Evidence             string            `json:"evidence"`
+	RuleOrSpecRef        string            `json:"rule_or_spec_ref"`
+	RequiresVerification bool              `json:"requires_verification"`
+	VerificationLevel    VerificationLevel `json:"verification_level"`
+	OpenedRound          int               `json:"opened_round,omitempty"`
+	RebuttalRejectCount  int               `json:"rebuttal_reject_count"`
+	StalledFixCount      int               `json:"stalled_fix_count"`
+	HumanGuidance        *string           `json:"human_guidance"`
+	LastReviewerNote     *string           `json:"last_reviewer_note"`
 }
 
 // SuppressedFinding records a raw finding suppressed by an active Precedent.
@@ -502,16 +539,17 @@ type LeadRound1Output struct {
 
 // LeadNewFinding describes a normalized Finding proposed by Lead Reviewer in Round 1.
 type LeadNewFinding struct {
-	Lenses               []string        `json:"lenses"`
-	Severity             FindingSeverity `json:"severity"`
-	File                 string          `json:"file"`
-	StartLine            int             `json:"start_line"`
-	EndLine              int             `json:"end_line"`
-	Title                string          `json:"title"`
-	Summary              string          `json:"summary"`
-	Evidence             string          `json:"evidence"`
-	RuleOrSpecRef        string          `json:"rule_or_spec_ref"`
-	RequiresVerification bool            `json:"requires_verification"`
+	Lenses               []string          `json:"lenses"`
+	Severity             FindingSeverity   `json:"severity"`
+	File                 string            `json:"file"`
+	StartLine            int               `json:"start_line"`
+	EndLine              int               `json:"end_line"`
+	Title                string            `json:"title"`
+	Summary              string            `json:"summary"`
+	Evidence             string            `json:"evidence"`
+	RuleOrSpecRef        string            `json:"rule_or_spec_ref"`
+	RequiresVerification bool              `json:"requires_verification"`
+	VerificationLevel    VerificationLevel `json:"verification_level"`
 }
 
 // LeadRound2Output is the structured output required from Lead Reviewer on Round 2..N.
@@ -531,17 +569,18 @@ type LeadFindingUpdate struct {
 
 // LeadDeltaFinding describes a newly introduced Finding emitted during Round 2..N review.
 type LeadDeltaFinding struct {
-	Lenses               []string        `json:"lenses"`
-	Severity             FindingSeverity `json:"severity"`
-	File                 string          `json:"file"`
-	StartLine            int             `json:"start_line"`
-	EndLine              int             `json:"end_line"`
-	Title                string          `json:"title"`
-	Summary              string          `json:"summary"`
-	Evidence             string          `json:"evidence"`
-	RuleOrSpecRef        string          `json:"rule_or_spec_ref"`
-	RequiresVerification bool            `json:"requires_verification"`
-	IsDownstreamBreakage bool            `json:"is_downstream_breakage"`
+	Lenses               []string          `json:"lenses"`
+	Severity             FindingSeverity   `json:"severity"`
+	File                 string            `json:"file"`
+	StartLine            int               `json:"start_line"`
+	EndLine              int               `json:"end_line"`
+	Title                string            `json:"title"`
+	Summary              string            `json:"summary"`
+	Evidence             string            `json:"evidence"`
+	RuleOrSpecRef        string            `json:"rule_or_spec_ref"`
+	RequiresVerification bool              `json:"requires_verification"`
+	VerificationLevel    VerificationLevel `json:"verification_level"`
+	IsDownstreamBreakage bool              `json:"is_downstream_breakage"`
 }
 
 // LeadPrecedentNomination proposes a candidate Precedent distilled from a Finding resolution.
@@ -630,6 +669,10 @@ type ReplyRoundRequest struct {
 	Responses            []FindingResponse
 	ResumeToken          string
 	IsFinalCheck         bool
+	NoExecVerify         bool
+	TestVerifyDiff       string
+	FindingTestTouched   map[string]bool
+	EmpiricalTestReport  string
 	BatchPhase           BatchPhase
 	GlobalChangeOverview string
 	PriorBatchesDigest   string

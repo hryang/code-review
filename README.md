@@ -132,7 +132,7 @@ session:
   max_untracked_file_bytes: 1048576
   rebuttal_reject_limit: 2
   stalled_fix_limit: 3
-concurrency: 4
+concurrency: 7
 lead_reviewer:
   runner: agy
   model: ""

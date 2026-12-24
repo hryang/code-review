@@ -985,3 +985,201 @@ func TestReplyArgsBeforeAndAfterSessionIDAndHelp(t *testing.T) {
 		t.Fatalf("expected readable summary with APPROVED, got %q", stdout.String())
 	}
 }
+
+func TestReplyVerificationLevelGatesAndEmpiricalSandbox(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("go.mod", []byte("module example.com/vgate\n\ngo 1.24\n"))
+	f.WriteFile("calc/calc.go", []byte("package calc\n\nfunc Double(x int) int { return x }\n"))
+	f.WriteFile("calc/calc_test.go", []byte("package calc\n\nimport \"testing\"\n\nfunc TestZero(t *testing.T) {\n\tif Double(0) != 0 {\n\t\tt.Fatal(\"zero\")\n\t}\n}\n"))
+	f.CommitAll("base")
+	f.WriteFile("calc/calc.go", []byte("package calc\n\nfunc Double(x int) int { return x + 1 }\n"))
+
+	sr := testutil.NewScriptedRunner()
+	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
+	}
+	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"calc/calc.go","start_line":3,"end_line":3,"title":"Double adds 1 instead of multiplying","summary":"wrong math","evidence":"calc/calc.go:3","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"suppressed_by_precedent":[]}`),
+		},
+	})
+	// Round 2: LLM tries to mark F-001 fixed AND emits a delta advisory; no test touched -> clamped to partial while delta survives!
+	sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON: []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"fixed","reviewer_note":"looks ok"}],"delta_new_findings":[{"lenses":["standards"],"severity":"advisory","file":"calc/calc.go","start_line":3,"end_line":3,"title":"delta adv","summary":"note","evidence":"calc/calc.go:3","rule_or_spec_ref":"","requires_verification":false,"verification_level":"none","is_downstream_breakage":false}],"suppressed_by_precedent":[]}`),
+		},
+	})
+	// Round 3: test added but FAILS (calc still returns x+1) with fake PASS claim -> clamped to partial by empirical sandbox!
+	sr.OnRoleCall("lead_reviewer", 2, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON: []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"fixed","reviewer_note":"trusting author"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
+		},
+	})
+	// Round 4: prod code fixed ONLY (no test edit in Round 4) -> OpenedRound span retains Round 3 test, runs it in /tmp, approves!
+	sr.OnRoleCall("lead_reviewer", 3, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON: []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"fixed","reviewer_note":"empirical pass"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
+		},
+	})
+	// Heavy-rewrite final sweep (tiny 1-line Round 1 diff exceeded 40% once TestDouble was added).
+	sr.OnRoleCall("lead_reviewer", 4, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON: []byte(`{"finding_updates":[],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
+		},
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{"start", "--json"}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr,
+	})
+	if code != protocol.ExitChangesRequested {
+		t.Fatalf("start expected exit 10, got %d stderr=%s", code, stderr.String())
+	}
+	var env protocol.SessionEnvelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("decode start: %v", err)
+	}
+	if env.Findings[0].VerificationLevel != protocol.VerificationLevelNewRegressionTest || env.Findings[0].OpenedRound != 1 {
+		t.Fatalf("unexpected finding verification metadata: %+v", env.Findings[0])
+	}
+
+	fixPayload, _ := json.Marshal(protocol.ReplyPayload{
+		Responses: []protocol.FindingResponse{{
+			FindingID: "F-001", Action: protocol.ReplyActionFix, Summary: "fixed",
+			Verification: &protocol.VerificationEvidence{Command: "go test ./calc", OutputSummary: "PASS"},
+		}},
+	})
+
+	// Round 2: no test added -> clamped to partial AND delta advisory still admitted.
+	f.WriteFile("calc/calc.go", []byte("package calc\n\nfunc Double(x int) int { return x + 1 /* tweak */ }\n"))
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(t.Context(), []string{"reply", env.SessionID, "--input", "-", "--json"}, bytes.NewReader(fixPayload), &stdout, &stderr, Dependencies{
+		WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr,
+	})
+	if code != protocol.ExitChangesRequested {
+		t.Fatalf("round 2 missing regression test must clamp to exit 10, got %d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("decode r2: %v", err)
+	}
+	if env.Findings[0].Status != protocol.FindingStatusPartial || !strings.Contains(*env.Findings[0].LastReviewerNote, "missing regression test") {
+		t.Fatalf("expected F-001 clamped partial for missing regression test: %+v", env.Findings[0])
+	}
+	if len(env.Findings) != 2 || env.Findings[1].Title != "delta adv" {
+		t.Fatalf("expected Lead Reviewer delta_new_findings still admitted: %+v", env.Findings)
+	}
+
+	// Round 3: adds real failing test while claiming PASS -> empirical sandbox catches it and clamps to partial.
+	f.WriteFile("calc/calc_test.go", []byte("package calc\n\nimport \"testing\"\n\nfunc TestZero(t *testing.T) {\n\tif Double(0) != 0 { t.Fatal(\"zero\") }\n}\n\nfunc TestDouble(t *testing.T) {\n\tif got := Double(3); got != 6 { t.Fatalf(\"got %d want 6\", got) }\n}\n"))
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(t.Context(), []string{"reply", env.SessionID, "--input", "-", "--json"}, bytes.NewReader(fixPayload), &stdout, &stderr, Dependencies{
+		WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr,
+	})
+	if code != protocol.ExitChangesRequested {
+		t.Fatalf("round 3 failing empirical test must clamp to exit 10, got %d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("decode r3: %v", err)
+	}
+	if !strings.Contains(*env.Findings[0].LastReviewerNote, "empirical sandbox test run failed") {
+		t.Fatalf("expected empirical test failure note: %+v", env.Findings[0])
+	}
+
+	// Round 4: fixes prod code ONLY (test unchanged since Round 3) -> OpenedRound span keeps Round 3 test & approves!
+	f.WriteFile("calc/calc.go", []byte("package calc\n\nfunc Double(x int) int { return x * 2 }\n"))
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(t.Context(), []string{"reply", env.SessionID, "--input", "-", "--json"}, bytes.NewReader(fixPayload), &stdout, &stderr, Dependencies{
+		WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr,
+	})
+	if code != protocol.ExitApproved {
+		t.Fatalf("round 4 should converge to exit 0 APPROVED, got %d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	events := readTelemetryEvents(t, f)
+	if countGuardrails(events, telemetry.GuardrailMissingRegressionTest) != 1 || countGuardrails(events, telemetry.GuardrailEmpiricalTestFailed) != 1 {
+		t.Fatalf("expected 1 missing_regression_test and 1 empirical_test_failed guardrail event, got events=%+v", events)
+	}
+}
+
+func TestReplyRevertToOpenedRoundClampsMissingRegressionTest(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("go.mod", []byte("module example.com/revertcheck\n\ngo 1.24\n"))
+	f.WriteFile("calc/calc.go", []byte("package calc\n\nfunc Double(x int) int { return x + 1 }\n"))
+	f.WriteFile("calc/calc_test.go", []byte("package calc\n\nimport \"testing\"\n\nfunc TestZero(t *testing.T) {\n\tif Double(0) != 0 { t.Fatal(\"zero\") }\n}\n"))
+	f.CommitAll("seed")
+	f.WriteFile("calc/calc.go", []byte("package calc\n\nfunc Double(x int) int { return x + 1 /* r1 */ }\n"))
+
+	sr := testutil.NewScriptedRunner()
+	for _, role := range []string{"standards", "correctness", "simplification"} {
+		sr.OnRole(role, testutil.ScriptedResponse{
+			Result: protocol.RunResult{Output: "ok"},
+		})
+	}
+	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON:        []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"fixed","reviewer_note":"looks fixed"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
+			ResumeToken: "tok-rev",
+		},
+	})
+	sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON:        []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"calc/calc.go","start_line":3,"end_line":3,"title":"wrong math","summary":"bug","evidence":"calc/calc.go:3","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"suppressed_by_precedent":[]}`),
+			ResumeToken: "tok-rev-1",
+		},
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{"start", "--no-exec-verify", "--json"}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr,
+	})
+	if code != protocol.ExitChangesRequested {
+		t.Fatalf("start expected exit 10, got %d stderr=%s", code, stderr.String())
+	}
+	var env protocol.SessionEnvelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("decode start: %v", err)
+	}
+	fixPayload, _ := json.Marshal(protocol.ReplyPayload{
+		Responses: []protocol.FindingResponse{{
+			FindingID: "F-001", Action: protocol.ReplyActionFix, Summary: "fix",
+			Verification: &protocol.VerificationEvidence{Command: "go test ./calc", OutputSummary: "PASS"},
+		}},
+	})
+
+	// Round 2: modify test file (still missing fix -> partial).
+	sr.OnRoleCall("lead_reviewer", 2, testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON:        []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"partial","reviewer_note":"incomplete"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
+			ResumeToken: "tok-rev-2",
+		},
+	})
+	f.WriteFile("calc/calc_test.go", []byte("package calc\n\nimport \"testing\"\n\nfunc TestZero(t *testing.T) {\n\tif Double(0) != 0 { t.Fatal(\"zero\") }\n}\n\nfunc TestTmp(t *testing.T) {}\n"))
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(t.Context(), []string{"reply", env.SessionID, "--input", "-", "--json"}, bytes.NewReader(fixPayload), &stdout, &stderr, Dependencies{
+		WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr,
+	})
+	if code != protocol.ExitChangesRequested {
+		t.Fatalf("round 2 expected exit 10, got %d", code)
+	}
+
+	// Round 3: revert workspace back to Round 1 tree (removing TestTmp).
+	// Single-round delta touches calc_test.go, but cumulative diff since opened_round=1 is empty -> MUST clamp partial (F-012).
+	f.WriteFile("calc/calc_test.go", []byte("package calc\n\nimport \"testing\"\n\nfunc TestZero(t *testing.T) {\n\tif Double(0) != 0 { t.Fatal(\"zero\") }\n}\n"))
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(t.Context(), []string{"reply", env.SessionID, "--input", "-", "--json"}, bytes.NewReader(fixPayload), &stdout, &stderr, Dependencies{
+		WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: sr,
+	})
+	if code != protocol.ExitChangesRequested {
+		t.Fatalf("round 3 revert to opened_round must clamp to exit 10, got %d stdout=%s", code, stdout.String())
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("decode r3: %v", err)
+	}
+	if env.Findings[0].Status != protocol.FindingStatusPartial || !strings.Contains(*env.Findings[0].LastReviewerNote, "missing regression test") {
+		t.Fatalf("expected F-001 clamped partial after revert to openTree: %+v", env.Findings[0])
+	}
+}

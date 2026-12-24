@@ -415,6 +415,7 @@ func extractChangedTests(netDiff string) []string {
 		out = append(out, entry)
 	}
 
+	var cur diffFileCursor
 	currentFile := ""
 	currentFileIsTest := false
 	currentFileHasNamed := false
@@ -426,19 +427,16 @@ func extractChangedTests(netDiff string) []string {
 	}
 
 	for line := range strings.SplitSeq(netDiff, "\n") {
-		switch {
-		case strings.HasPrefix(line, "diff --git "):
-			flushFile()
-			currentFile = parseDiffTargetPath(line)
-			currentFileIsTest = isAnyTestFile(currentFile)
-			currentFileHasNamed = false
-		case strings.HasPrefix(line, "+++ "):
-			raw := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
-			if raw != "/dev/null" {
-				currentFile = normalizeSlashPath(strings.TrimPrefix(raw, "b/"))
-				currentFileIsTest = isAnyTestFile(currentFile)
+		if cur.step(line) {
+			if strings.HasPrefix(line, "diff --git ") {
+				flushFile()
+				currentFileHasNamed = false
 			}
-		case currentFileIsTest && strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
+			currentFile = cur.path
+			currentFileIsTest = !cur.deleted && isAnyTestFile(currentFile)
+			continue
+		}
+		if currentFileIsTest && strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
 			if fn := matchAddedTestFunc(currentFile, line); fn != "" {
 				add(currentFile + ": " + fn)
 				currentFileHasNamed = true
@@ -447,6 +445,39 @@ func extractChangedTests(netDiff string) []string {
 	}
 	flushFile()
 	return out
+}
+
+type diffFileCursor struct {
+	path    string
+	deleted bool
+	inHunk  bool
+}
+
+func (c *diffFileCursor) step(line string) bool {
+	switch {
+	case strings.HasPrefix(line, "diff --git "):
+		c.path = parseDiffTargetPath(line)
+		c.deleted = false
+		c.inHunk = false
+		return true
+	case !c.inHunk && strings.HasPrefix(line, "--- "):
+		return true
+	case !c.inHunk && strings.HasPrefix(line, "+++ "):
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+		if raw == devNullPath {
+			c.path = ""
+			c.deleted = true
+		} else {
+			c.path = normalizeSlashPath(strings.TrimPrefix(raw, "b/"))
+			c.deleted = false
+		}
+		return true
+	case strings.HasPrefix(line, "@@ "):
+		c.inHunk = true
+		return false
+	default:
+		return false
+	}
 }
 
 func matchAddedTestFunc(filePath, addedLine string) string {

@@ -33,8 +33,8 @@ const (
 	DefaultRebuttalRejectLimit = 2
 	// DefaultStalledFixLimit escalates a Finding after this many stalled fix attempts.
 	DefaultStalledFixLimit = 3
-	// DefaultConcurrency limits concurrent Review Lens executions.
-	DefaultConcurrency = 4
+	// DefaultConcurrency limits concurrent Review Lens executions (matches the 7 built-in Review Lenses).
+	DefaultConcurrency = 7
 	// DefaultLeadTimeout is the default timeout for Lead Reviewer invocations.
 	DefaultLeadTimeout = 300 * time.Second
 	// DefaultLensTimeout is the default timeout for Review Lens invocations.

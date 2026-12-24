@@ -57,3 +57,12 @@
    - 默认测试命令 `CGO_ENABLED=0 go test ./...` 必须在**零外网、零真实大模型调用**条件下稳定秒级通过。
 3. **评审效果防退化红线**：
    - 任何涉及内置 **Review Lens** 或 **Lead Reviewer** 提示词、分级门禁与仲裁规则的变更，合入前必须通过离线黄金评测集红线（干净负样本零阻塞率 `100%`、无硬依据空头抗辩驳回率 `100%`、判例豁免误报消除率 `100%`）。
+
+### 分级验证与 Bug 回归测试门禁
+
+- **评审侧拍板验证级别（Author Agent 无需猜测）**：每条 **Finding** 由 **Lead Reviewer** 权威标记 `verification_level` 枚举（兼容派生 `requires_verification = verification_level != "none"`）：
+  1. `"new_regression_test"`：凡被既有测试漏掉的真实逻辑、边界、状态机、并发、安全或故障恢复 Bug 及核心行为漏实现。修复时**必须新增或扩展覆盖原 Bug 触发路径的回归测试**（优先并入既有表驱动/不变量测试），仅重跑未修改的旧测试一律不得放行 `fixed`（确属无法自动化测试的系统边界时，必须填写客观 `unverified_reason` 交由评审仲裁）。
+  2. `"existing_checks"`：原本已失败的既有测试修复，或编译/Lint/配置接线检查——运行既有命令/测试通过即可，**无需新增测试**。
+  3. `"none"`：文档、注释、死代码删除或纯机械重构——无需执行验证，亦不得堆砌充数测试。
+- **防琐碎门禁与单向防摇摆律**：是否需要新增测试以及测试是否有效/琐碎，一律由评审方（`cr`）把关：对 `"new_regression_test"` 项，只要测试真实覆盖了故障触发条件且实跑通过，不得因组织形式或命名挑剔而阻断 `fixed`；对 `"existing_checks"` / `"none"` 项，严禁逼写额外测试。
+- **Round 2..N 临时沙箱实跑验证**：`cr reply`（未开 `--no-exec-verify`）在调用 `Lead Reviewer` 之前，由 `cr` 进程将最新 `TreeSHA` 物化至系统临时目录 `/tmp/cr-verify-*` 隔离执行窄范围两层测试（Layer 1 变更测试函数/文件 + Layer 2 受影响包单测，复用 `verification.timeout` 默认 `300s`，真实仓库 100% 零写入，绝不盲跑 Author Agent 传入的 shell 字符串），并将真实输出注入 `<cr_empirical_test_run>` 配合确定性后置钳制（`missing_regression_test` / `empirical_test_failed`）。

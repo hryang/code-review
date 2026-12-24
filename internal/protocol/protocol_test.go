@@ -100,6 +100,34 @@ func TestEnumValidation(t *testing.T) {
 	if EnforcementHint("unknown").Valid() {
 		t.Errorf("unexpectedly accepted invalid EnforcementHint")
 	}
+
+	for _, vl := range []VerificationLevel{VerificationLevelNone, VerificationLevelExistingChecks, VerificationLevelNewRegressionTest} {
+		if !vl.Valid() {
+			t.Errorf("VerificationLevel %q invalid", vl)
+		}
+	}
+	if VerificationLevel("command").Valid() {
+		t.Errorf("unexpectedly accepted removed VerificationLevel \"command\"")
+	}
+	normCases := []struct {
+		inLevel VerificationLevel
+		inReq   bool
+		wantLvl VerificationLevel
+		wantReq bool
+	}{
+		{"", false, VerificationLevelNone, false},
+		{"", true, VerificationLevelExistingChecks, true},
+		{"invalid", true, VerificationLevelExistingChecks, true},
+		{VerificationLevelNone, true, VerificationLevelNone, false},
+		{VerificationLevelExistingChecks, false, VerificationLevelExistingChecks, true},
+		{VerificationLevelNewRegressionTest, false, VerificationLevelNewRegressionTest, true},
+	}
+	for _, tc := range normCases {
+		gotLvl, gotReq := NormalizeVerification(tc.inLevel, tc.inReq)
+		if gotLvl != tc.wantLvl || gotReq != tc.wantReq {
+			t.Errorf("NormalizeVerification(%q, %t) = (%q, %t), want (%q, %t)", tc.inLevel, tc.inReq, gotLvl, gotReq, tc.wantLvl, tc.wantReq)
+		}
+	}
 	if WarningUnpromotedPrecedents != "unpromoted_precedents" {
 		t.Errorf("WarningUnpromotedPrecedents = %q", WarningUnpromotedPrecedents)
 	}

@@ -24,7 +24,7 @@ const LeadRound1JSONSchema = `{
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["lenses", "severity", "file", "start_line", "end_line", "title", "summary", "evidence", "rule_or_spec_ref", "requires_verification"],
+        "required": ["lenses", "severity", "file", "start_line", "end_line", "title", "summary", "evidence", "rule_or_spec_ref", "requires_verification", "verification_level"],
         "properties": {
           "lenses": { "type": "array", "items": { "type": "string" } },
           "severity": { "type": "string", "enum": ["blocking", "advisory"] },
@@ -35,7 +35,8 @@ const LeadRound1JSONSchema = `{
           "summary": { "type": "string" },
           "evidence": { "type": "string" },
           "rule_or_spec_ref": { "type": "string" },
-          "requires_verification": { "type": "boolean" }
+          "requires_verification": { "type": "boolean" },
+          "verification_level": { "type": "string", "enum": ["none", "existing_checks", "new_regression_test"] }
         }
       }
     },
@@ -91,7 +92,7 @@ const LeadRound2JSONSchema = `{
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["lenses", "severity", "file", "start_line", "end_line", "title", "summary", "evidence", "rule_or_spec_ref", "requires_verification", "is_downstream_breakage"],
+        "required": ["lenses", "severity", "file", "start_line", "end_line", "title", "summary", "evidence", "rule_or_spec_ref", "requires_verification", "verification_level", "is_downstream_breakage"],
         "properties": {
           "lenses": { "type": "array", "items": { "type": "string" } },
           "severity": { "type": "string", "enum": ["blocking", "advisory"] },
@@ -103,6 +104,7 @@ const LeadRound2JSONSchema = `{
           "evidence": { "type": "string" },
           "rule_or_spec_ref": { "type": "string" },
           "requires_verification": { "type": "boolean" },
+          "verification_level": { "type": "string", "enum": ["none", "existing_checks", "new_regression_test"] },
           "is_downstream_breakage": { "type": "boolean" }
         }
       }
@@ -172,7 +174,7 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	b.WriteString("2. Non-empty evidence is MANDATORY for every finding; unsupported speculation MUST NOT be graded 'blocking'.\n")
 	b.WriteString("3. Deduplicate overlapping root causes across lenses into a single finding, merging all contributing lens IDs into lenses[].\n")
 	b.WriteString("4. Undocumented Fowler code smells and 'simplification' lens findings default to 'advisory'; upgrade to 'blocking' only when violating canonical docs, ADRs, rule Precedents, or Spec Out of Scope.\n")
-	b.WriteString("5. Logic, behavior, concurrency, security defects, and critical invariant/test gaps MUST set requires_verification: true; pure docs, lint/style, or mechanical refactors set requires_verification: false.\n")
+	b.WriteString("5. Assign authoritative verification_level on every finding (and keep requires_verification = verification_level != 'none'): 'new_regression_test' for any logic, boundary, state-machine, concurrency, security, fault-recovery bug or core missing behavior that slipped past existing tests; 'existing_checks' for fixing an already-failing test or compiler/lint/config wiring; 'none' for pure docs, comments, dead-code removal, or mechanical refactors.\n")
 	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, drop the finding from new_findings and record it in suppressed_by_precedent.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
 	b.WriteString("8. Hard turn budget: rely primarily on <lens_reports> and <net_diff>; use at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output the JSON object immediately.\n")
@@ -313,6 +315,8 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 		}
 	}
 
+	WriteOptionalBlock(&b, req.EmpiricalTestReport)
+
 	writeLeadNetDiff(&b, req.BatchPhase, req.NetDiff, req.PatchPath)
 	b.WriteString("</cr_lead_reviewer>\n")
 
@@ -408,11 +412,11 @@ func writeAdvisoryQualityBar(b *strings.Builder) {
 
 func writeVerificationQualityBar(b *strings.Builder) {
 	b.WriteString("\n[HIGH-VALUE VERIFICATION BAR — PROPORTIONAL PROOF, NO TRIVIAL TESTS]\n")
-	b.WriteString("- Do NOT require a new persistent regression test for every Finding; match verification effort to regression risk across 3 tiers:\n")
-	b.WriteString("  (T1) Persistent regression test (merge into existing table-driven/invariant tests, named after the invariant rather than F-xxx): core state-machine invariants, concurrency/data-race bugs, security/trust-boundary holes, algorithmic properties, or real fault-recovery paths.\n")
-	b.WriteString("  (T2) Command check only (no new test required): local fixes, threshold tweaks, or cases already covered by existing tests — accept a real command/test run in verification.output_summary.\n")
-	b.WriteString("  (T3) Static/no test: doc drift, naming/clarity cleanups, or compiler/linter-enforced rules — accept make lint / build verification without asking for tests.\n")
-	b.WriteString("- ANTI-TRIVIAL RULES: in Round 2..N, NEVER force Author Agent to add a new test when existing tests or command output already prove the fix; reject new tests only if they are fake mocks/always-true assertions that would pass even with the fix reverted.\n")
+	b.WriteString("- Review-side owns the test bar via finding.verification_level (Author Agent does NOT guess):\n")
+	b.WriteString("  (1) 'new_regression_test': any real logic, boundary, state-machine, concurrency, security, fault-recovery bug or missing behavior that escaped existing tests. Re-running unmodified existing tests NEVER proves the fix — require a new or extended regression test (merged into existing table-driven/invariant suites when natural) that fails if the bug returns.\n")
+	b.WriteString("  (2) 'existing_checks': fixing an already-failing existing test, compiler/lint error, or config wiring — accept real command/test output; do NOT ask for new tests.\n")
+	b.WriteString("  (3) 'none': pure docs, comments, dead-code cleanup, or mechanical refactors — no runtime test execution required.\n")
+	b.WriteString("- ANTI-TRIVIAL RULES (single-direction anti-oscillation): for 'new_regression_test' items, once a test actually exercises the bug trigger and passes <cr_empirical_test_run>, mark 'fixed' — NEVER hold it 'partial' over test grouping/style nits. Reject tests only when they are tautological/always-true assertions or mock out the core logic under test. For 'existing_checks' and 'none' items, NEVER demand extra tests.\n")
 }
 
 func truncateDiffForPrompt(diff string, maxBytes int) string {

@@ -35,8 +35,8 @@ func TestDefaultConfig(t *testing.T) {
 		t.Fatalf("unexpected batch defaults: files=%d lines=%d spillover=%d",
 			cfg.Session.BatchMaxFiles, cfg.Session.BatchMaxLines, cfg.Session.BatchSpilloverInlineMaxLines)
 	}
-	if cfg.Concurrency != 4 {
-		t.Fatalf("Concurrency = %d, want 4", cfg.Concurrency)
+	if cfg.Concurrency != len(cfg.Lenses) || cfg.Concurrency != 7 {
+		t.Fatalf("Concurrency = %d, want len(cfg.Lenses) = %d (7)", cfg.Concurrency, len(cfg.Lenses))
 	}
 	if cfg.LeadReviewer.Runner != "agy" || cfg.LeadReviewer.Timeout.Std() != 300*time.Second {
 		t.Fatalf("unexpected LeadReviewer defaults: %+v", cfg.LeadReviewer)

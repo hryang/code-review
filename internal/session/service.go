@@ -270,7 +270,7 @@ func runStandardStartFlow(
 		return protocol.SessionEnvelope{}, "round1_failed", fmt.Errorf("round 1 review: %w", err)
 	}
 
-	findings, nextSeq := assignRound1Findings(res.Output.NewFindings, 1)
+	findings, nextSeq := assignRound1Findings(res.Output.NewFindings, 1, 1)
 	warnings = append(warnings, res.Warnings...)
 	counts := ComputeCounts(findings)
 	status, exitCode, hint := evaluateSessionOutcome(sessionID, counts)
@@ -407,9 +407,10 @@ func withLiveUnpromotedWarning(stateRoot *statefs.RepoRoot, repoRoot string, exi
 	return out
 }
 
-func assignRound1Findings(raw []protocol.LeadNewFinding, startSeq int) (findings []protocol.Finding, nextSeq int) {
+func assignRound1Findings(raw []protocol.LeadNewFinding, startSeq, openRound int) (findings []protocol.Finding, nextSeq int) {
 	findings = make([]protocol.Finding, 0, len(raw))
 	seq := max(1, startSeq)
+	effRound := max(1, openRound)
 	for i := range raw {
 		item := &raw[i]
 		lenses := item.Lenses
@@ -420,6 +421,7 @@ func assignRound1Findings(raw []protocol.LeadNewFinding, startSeq int) (findings
 		if !severity.Valid() {
 			severity = protocol.SeverityAdvisory
 		}
+		lvl, reqVerify := protocol.NormalizeVerification(item.VerificationLevel, item.RequiresVerification)
 		findings = append(findings, protocol.Finding{
 			ID:                   FormatFindingID(seq),
 			Severity:             severity,
@@ -432,7 +434,9 @@ func assignRound1Findings(raw []protocol.LeadNewFinding, startSeq int) (findings
 			Summary:              item.Summary,
 			Evidence:             item.Evidence,
 			RuleOrSpecRef:        item.RuleOrSpecRef,
-			RequiresVerification: item.RequiresVerification,
+			RequiresVerification: reqVerify,
+			VerificationLevel:    lvl,
+			OpenedRound:          effRound,
 		})
 		seq++
 	}

@@ -118,6 +118,10 @@ type GuardrailType string
 const (
 	// GuardrailMissingVerificationEvidence marks a fix blocked for missing verification evidence.
 	GuardrailMissingVerificationEvidence GuardrailType = "missing_verification_evidence"
+	// GuardrailMissingRegressionTest marks a new_regression_test fix clamped for missing test changes.
+	GuardrailMissingRegressionTest GuardrailType = "missing_regression_test"
+	// GuardrailEmpiricalTestFailed marks a fix clamped because empirical sandbox tests failed.
+	GuardrailEmpiricalTestFailed GuardrailType = "empirical_test_failed"
 	// GuardrailEmptyRebuttalRejected marks a Rebuttal rejected for empty evidence_refs.
 	GuardrailEmptyRebuttalRejected GuardrailType = "empty_rebuttal_rejected"
 	// GuardrailDeltaScopeLockFiltered marks an out-of-scope Finding filtered by Delta Scope Lock.

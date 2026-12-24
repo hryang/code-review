@@ -1,6 +1,6 @@
 # `cr` 跨模块协议、状态枚举与配置文件键树速查表
 
-本文档冻结 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 11](./specs/11-architecture-falsification-lens/spec.md) 之间共享的**退出码、状态枚举、`~/.cr/`（`CR_HOME`）持久化文件名、配置文件键树、CLI `--json` 载荷及 `Lead Reviewer` 输出 Schema**，避免多工单并行实施时出现字段名或枚举值漂移。
+本文档冻结 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 12](./specs/12-authoritative-verification-levels-and-reply-test-runner/spec.md) 之间共享的**退出码、状态枚举、`~/.cr/`（`CR_HOME`）持久化文件名、配置文件键树、CLI `--json` 载荷及 `Lead Reviewer` 输出 Schema**，避免多工单并行实施时出现字段名或枚举值漂移。
 
 全局标志与环境变量：`--config <path>`（显式指定配置文件，优先级高于 `CR_CONFIG` 与 `<CR_HOME>/config.yaml`）、`--no-telemetry`、`CR_HOME`（默认 `~/.cr`）、`CR_CONFIG`。
 
@@ -24,6 +24,7 @@
 | `session_status` | `"ACTIVE"` \| `"APPROVED"` \| `"ESCALATED"` \| `"ABORTED"` |
 | `Finding.severity` | `"blocking"` \| `"advisory"` |
 | `Finding.status` | `"open"` \| `"partial"` \| `"fixed"` \| `"rebuttal_accepted"` \| `"escalated"` \| `"overruled"` \| `"exempted"` |
+| `Finding.verification_level` | `"none"` \| `"existing_checks"` \| `"new_regression_test"` |
 | `cr reply` `action` | `"fix"` \| `"rebut"` \| `"escalate"` |
 | `cr resolve` `action` | `"uphold"` \| `"overrule"` \| `"exempt"` |
 | `Precedent.kind` | `"rule"` \| `"exemption"` |
@@ -68,7 +69,7 @@ session:
   batch_max_lines: 1200
   batch_spillover_inline_max_lines: 200
 spec_paths: []                        # 可选显式规格文档路径列表
-concurrency: 4
+concurrency: 7
 lead_reviewer:
   runner: agy                         # agy | codex
   model: ""                           # 空则沿用 Runner 默认模型
@@ -152,6 +153,8 @@ telemetry:
       "evidence": "go test -race ./pkg/store 触发 WARNING: DATA RACE at cache.go:47",
       "rule_or_spec_ref": "CODING_STANDARDS.md#3",
       "requires_verification": true,
+      "verification_level": "new_regression_test",
+      "opened_round": 1,
       "rebuttal_reject_count": 0,
       "stalled_fix_count": 0,
       "human_guidance": null,
@@ -212,7 +215,8 @@ telemetry:
 }
 ```
 
-前置硬门禁：① 必须覆盖全部 `open` / `partial` 状态的 `blocking` **Finding**；② `action: "fix"` 且 `requires_verification: true` 时，`verification.command` + `output_summary` 或 `unverified_reason` 至少一侧非空；③ `action: "rebut"` 时 `evidence_refs` 必须非空。
+前置硬门禁：① 必须覆盖全部 `open` / `partial` 状态的 `blocking` **Finding**；② `action: "fix"` 且 `requires_verification: true`（等价于 `verification_level != "none"`）时，`verification.command` + `output_summary` 或 `unverified_reason` 至少一侧非空；③ `action: "rebut"` 时 `evidence_refs` 必须非空。
+Round 2..N 实证预跑与后置确定性钳制（Spec 12）：未开启 `--no-exec-verify` 且存在需验证的 `action: "fix"` 响应时，`cr reply` 在调用 `Lead Reviewer` 前于临时目录 `/tmp/cr-verify-*` 物化最新 `TreeSHA` 执行窄范围两层测试（复用 `verification.timeout`），将真实输出注入 `<cr_empirical_test_run>`；`Lead Reviewer` 返回后，若某条 `fix` 项 `verification_level == "new_regression_test"` 且自 `opened_round` 起的累计 Diff 未触及测试且无 `unverified_reason`，强制钳制 `fixed` → `partial`（记录遥测护栏 `"missing_regression_test"`）；若临时沙箱实跑出现非 `env_unavailable` 的真实编译/测试失败，强制钳制 `fixed` → `partial`（记录 `"empirical_test_failed"`）。
 
 ### 4.3 `cr lens list --json` 与 `cr stats --json` 顶层键
 
@@ -268,7 +272,8 @@ telemetry:
         "summary": "...",
         "evidence": "非空源码位置/调用链/报错堆栈引用",
         "rule_or_spec_ref": "...",
-        "requires_verification": true
+        "requires_verification": true,
+        "verification_level": "new_regression_test"
       }
     ],
     "suppressed_by_precedent": [
@@ -304,6 +309,7 @@ telemetry:
         "evidence": "...",
         "rule_or_spec_ref": "...",
         "requires_verification": true,
+        "verification_level": "new_regression_test",
         "is_downstream_breakage": false
       }
     ],

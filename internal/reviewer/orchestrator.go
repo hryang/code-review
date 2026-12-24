@@ -68,9 +68,59 @@ type VerificationOutcome struct {
 }
 
 // VerificationExecutor runs the empirical verification lens inside an isolated
-// sandbox (plugged in by Ticket 11 with /tmp TreeSHA worktrees and test topology).
+// sandbox (plugged in by Ticket 11 with /tmp TreeSHA worktrees and test topology)
+// and executes deterministic Round 2..N reply test runs (Spec 12).
 type VerificationExecutor interface {
 	RunVerification(ctx context.Context, req *VerificationRequest) (VerificationOutcome, error)
+	RunReplyVerification(ctx context.Context, req *ReplyVerificationRequest) ReplyVerificationOutcome
+}
+
+// ReplyVerificationRequest configures deterministic two-layer sandbox test execution
+// before Lead Reviewer Round 2..N arbitration.
+type ReplyVerificationRequest struct {
+	RepoRoot     string
+	SessionID    string
+	Round        int
+	TreeSHA      string
+	TestDiff     string
+	ChangedFiles []string
+	FindingFiles []string
+	Config       config.VerificationConfig
+}
+
+// ReplyTestLayerResult records the outcome of one deterministic test layer.
+type ReplyTestLayerResult struct {
+	Layer          string
+	Command        string
+	ExitCode       int
+	EnvUnavailable bool
+	Duration       time.Duration
+	Output         string
+}
+
+// ReplyVerificationStatus classifies the outcome of a deterministic Round 2..N reply test run.
+type ReplyVerificationStatus string
+
+const (
+	// ReplyVerifyPassed indicates all executed reply test layers exited 0.
+	ReplyVerifyPassed ReplyVerificationStatus = "passed"
+	// ReplyVerifyFailed indicates at least one layer hit a real test/build failure.
+	ReplyVerifyFailed ReplyVerificationStatus = "failed"
+	// ReplyVerifyEnvUnavailable indicates failures were strictly sandbox/infra constraints or timeout.
+	ReplyVerifyEnvUnavailable ReplyVerificationStatus = "env_unavailable"
+	// ReplyVerifySkipped indicates reply verification did not execute.
+	ReplyVerifySkipped ReplyVerificationStatus = "skipped"
+)
+
+// ReplyVerificationOutcome aggregates deterministic Round 2..N sandbox test execution results.
+type ReplyVerificationOutcome struct {
+	Status         ReplyVerificationStatus
+	HardFailure    bool
+	EnvUnavailable bool
+	Reason         string
+	Duration       time.Duration
+	Layers         []ReplyTestLayerResult
+	Report         string
 }
 
 // OrchestratorOptions configures an Orchestrator instance.
@@ -221,6 +271,23 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 	}
 	matchedPrecedents := matchPrecedentsForFindings(allPrecedents, req.Findings)
 
+	replyVerify := o.maybeRunReplyVerification(ctx, rec, &req, &cfg)
+	if replyVerify.Report != "" {
+		req.EmpiricalTestReport = replyVerify.Report
+	}
+	warnings := make([]protocol.Warning, 0, 1)
+	if replyVerify.EnvUnavailable {
+		msg := strings.TrimSpace(replyVerify.Reason)
+		if msg == "" {
+			msg = "reply verification sandbox environment unavailable"
+		}
+		warnings = append(warnings, protocol.Warning{
+			Code:    protocol.WarningVerificationEnvUnavailable,
+			Message: msg,
+			Lens:    lensIDVerification,
+		})
+	}
+
 	prompt := BuildLeadRound2Prompt(&req, &docs, matchedPrecedents)
 	layout := stateRoot.Layout()
 	readOnlyDirs := existingSessionDirs(&layout, req.SessionID)
@@ -256,6 +323,7 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 		return protocol.ReplyRoundResult{}, fmt.Errorf("unmarshal lead reviewer round %d output: %w", req.Round, err)
 	}
 	normalizeRound2Output(&out)
+	enforceReplyVerificationGates(rec, &req, &replyVerify, &out)
 
 	resumeToken := schemaRes.ResumeToken
 	if resumeToken == "" {
@@ -265,9 +333,160 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 	return protocol.ReplyRoundResult{
 		Output:      out,
 		LensRuns:    []protocol.LensRunSummary{},
-		Warnings:    []protocol.Warning{},
+		Warnings:    warnings,
 		ResumeToken: resumeToken,
 	}, nil
+}
+
+func (o *Orchestrator) maybeRunReplyVerification(
+	ctx context.Context,
+	rec *telemetry.Recorder,
+	req *protocol.ReplyRoundRequest,
+	cfg *config.Config,
+) ReplyVerificationOutcome {
+	if o.verificationRunner == nil || req.NoExecVerify || strings.TrimSpace(req.TreeSHA) == "" {
+		return ReplyVerificationOutcome{Status: ReplyVerifySkipped}
+	}
+	if vCfg, ok := cfg.Lenses[lensIDVerification]; ok && !vCfg.Enabled {
+		return ReplyVerificationOutcome{Status: ReplyVerifySkipped}
+	}
+	findingFiles, needsRun := collectReplyVerifyFiles(req)
+	if !needsRun {
+		return ReplyVerificationOutcome{Status: ReplyVerifySkipped}
+	}
+	testDiff := req.TestVerifyDiff
+	if strings.TrimSpace(testDiff) == "" {
+		testDiff = req.DeltaDiff
+		if strings.TrimSpace(req.SpilloverDiff) != "" {
+			testDiff += "\n" + req.SpilloverDiff
+		}
+	}
+	manifest := BuildDiffManifest(testDiff, nil)
+	changedFiles := make([]string, 0, len(manifest.Files))
+	for i := range manifest.Files {
+		if manifest.Files[i].Path != "" {
+			changedFiles = append(changedFiles, manifest.Files[i].Path)
+		}
+	}
+	outcome := o.verificationRunner.RunReplyVerification(ctx, &ReplyVerificationRequest{
+		RepoRoot:     filepath.Clean(req.RepoRoot),
+		SessionID:    req.SessionID,
+		Round:        req.Round,
+		TreeSHA:      req.TreeSHA,
+		TestDiff:     testDiff,
+		ChangedFiles: changedFiles,
+		FindingFiles: findingFiles,
+		Config:       cfg.Verification,
+	})
+	status := telemetry.RunnerStatusOK
+	errCode := ""
+	switch outcome.Status {
+	case ReplyVerifyPassed:
+	case ReplyVerifyEnvUnavailable:
+		status = telemetry.RunnerStatusEnvUnavailable
+		errCode = protocol.WarningVerificationEnvUnavailable
+	case ReplyVerifyFailed:
+		status = telemetry.RunnerStatusError
+		errCode = string(telemetry.GuardrailEmpiricalTestFailed)
+	case ReplyVerifySkipped:
+		status = telemetry.RunnerStatusSkipped
+	}
+	rec.RecordRunnerInvocation(req.SessionID, req.Round, &telemetry.RunnerInvocationPayload{
+		Role:            "verification_reply",
+		LensSource:      telemetry.LensSourceNA,
+		SandboxMode:     protocol.SandboxEphemeralWorktreeExec,
+		Status:          status,
+		SkipOrErrorCode: errCode,
+		DurationMs:      elapsedMs(outcome.Duration),
+		OutputBytes:     int64(len(outcome.Report)),
+	})
+	return outcome
+}
+
+func collectReplyVerifyFiles(req *protocol.ReplyRoundRequest) (findingFiles []string, needsRun bool) {
+	findingByID := make(map[string]*protocol.Finding, len(req.Findings))
+	for i := range req.Findings {
+		findingByID[req.Findings[i].ID] = &req.Findings[i]
+	}
+	needsRun = req.IsFinalCheck
+	for i := range req.Responses {
+		resp := &req.Responses[i]
+		if resp.Action != protocol.ReplyActionFix {
+			continue
+		}
+		f := findingByID[resp.FindingID]
+		if f == nil {
+			continue
+		}
+		lvl, _ := protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
+		if lvl == protocol.VerificationLevelNone {
+			continue
+		}
+		needsRun = true
+		if f.File != "" {
+			findingFiles = append(findingFiles, f.File)
+		}
+	}
+	return findingFiles, needsRun
+}
+
+func enforceReplyVerificationGates(
+	rec *telemetry.Recorder,
+	req *protocol.ReplyRoundRequest,
+	verifyOut *ReplyVerificationOutcome,
+	out *protocol.LeadRound2Output,
+) {
+	findingByID := make(map[string]*protocol.Finding, len(req.Findings))
+	for i := range req.Findings {
+		findingByID[req.Findings[i].ID] = &req.Findings[i]
+	}
+	respByID := make(map[string]*protocol.FindingResponse, len(req.Responses))
+	for i := range req.Responses {
+		respByID[req.Responses[i].FindingID] = &req.Responses[i]
+	}
+	for i := range out.FindingUpdates {
+		upd := &out.FindingUpdates[i]
+		if upd.NextStatus != protocol.FindingStatusFixed {
+			continue
+		}
+		resp := respByID[upd.FindingID]
+		f := findingByID[upd.FindingID]
+		if resp == nil || f == nil || resp.Action != protocol.ReplyActionFix {
+			continue
+		}
+		lvl, _ := protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
+		unverifiedReason := ""
+		if resp.Verification != nil {
+			unverifiedReason = strings.TrimSpace(resp.Verification.UnverifiedReason)
+		}
+		if lvl == protocol.VerificationLevelNewRegressionTest && !req.FindingTestTouched[f.ID] && unverifiedReason == "" {
+			upd.NextStatus = protocol.FindingStatusPartial
+			upd.ReviewerNote = appendNote(upd.ReviewerNote, "missing regression test: verification_level=new_regression_test requires adding/extending a test covering the bug trigger (or providing verification.unverified_reason).")
+			rec.RecordGuardrail(req.SessionID, req.Round, telemetry.GuardrailPayload{
+				Guardrail: telemetry.GuardrailMissingRegressionTest,
+				FindingID: f.ID,
+				Count:     1,
+			})
+			continue
+		}
+		if lvl != protocol.VerificationLevelNone && verifyOut != nil && verifyOut.HardFailure {
+			upd.NextStatus = protocol.FindingStatusPartial
+			upd.ReviewerNote = appendNote(upd.ReviewerNote, "empirical sandbox test run failed; fix the failing test/compile error before marking fixed.")
+			rec.RecordGuardrail(req.SessionID, req.Round, telemetry.GuardrailPayload{
+				Guardrail: telemetry.GuardrailEmpiricalTestFailed,
+				FindingID: f.ID,
+				Count:     1,
+			})
+		}
+	}
+}
+
+func appendNote(base, extra string) string {
+	trimmed := strings.TrimSpace(base)
+	if trimmed == "" {
+		return extra
+	}
+	return trimmed + " | " + extra
 }
 
 func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Request) (*round1Prep, error) {
@@ -991,9 +1210,11 @@ func normalizeRound1Output(out *protocol.LeadRound1Output) {
 		out.SuppressedByPrecedent = []protocol.SuppressedFinding{}
 	}
 	for i := range out.NewFindings {
-		if out.NewFindings[i].Lenses == nil {
-			out.NewFindings[i].Lenses = []string{}
+		f := &out.NewFindings[i]
+		if f.Lenses == nil {
+			f.Lenses = []string{}
 		}
+		f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
 	}
 }
 
@@ -1008,9 +1229,11 @@ func normalizeRound2Output(out *protocol.LeadRound2Output) {
 		out.SuppressedByPrecedent = []protocol.SuppressedFinding{}
 	}
 	for i := range out.DeltaNewFindings {
-		if out.DeltaNewFindings[i].Lenses == nil {
-			out.DeltaNewFindings[i].Lenses = []string{}
+		f := &out.DeltaNewFindings[i]
+		if f.Lenses == nil {
+			f.Lenses = []string{}
 		}
+		f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
 	}
 }
 

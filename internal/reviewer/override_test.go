@@ -148,10 +148,11 @@ func TestBuildLeadPromptsIncludeHighValueAdvisoryQualityBar(t *testing.T) {
 		NetDiff: "diff --git a/a.go b/a.go\n+ok\n",
 	})
 	round2 := BuildLeadRound2Prompt(&protocol.ReplyRoundRequest{
-		SessionID: "sess_1",
-		Round:     2,
-		BaseRef:   "main",
-		DeltaDiff: "diff --git a/a.go b/a.go\n+ok2\n",
+		SessionID:           "sess_1",
+		Round:               2,
+		BaseRef:             "main",
+		DeltaDiff:           "diff --git a/a.go b/a.go\n+ok2\n",
+		EmpiricalTestReport: "<cr_empirical_test_run status=\"passed\">\nPASS\n</cr_empirical_test_run>\n",
 	}, nil, nil)
 
 	wantMarkers := []string{
@@ -159,6 +160,9 @@ func TestBuildLeadPromptsIncludeHighValueAdvisoryQualityBar(t *testing.T) {
 		"MANDATORY DROP LIST",
 		"[HIGH-VALUE VERIFICATION BAR",
 		"ANTI-TRIVIAL RULES",
+		"new_regression_test",
+		"existing_checks",
+		"single-direction anti-oscillation",
 	}
 	for name, prompt := range map[string]string{"round1": round1, "round2": round2} {
 		for _, marker := range wantMarkers {
@@ -166,6 +170,9 @@ func TestBuildLeadPromptsIncludeHighValueAdvisoryQualityBar(t *testing.T) {
 				t.Errorf("%s prompt missing section %q", name, marker)
 			}
 		}
+	}
+	if !strings.Contains(round2, "<cr_empirical_test_run status=\"passed\">") {
+		t.Errorf("round2 prompt missing <cr_empirical_test_run> block:\n%s", round2)
 	}
 }
 

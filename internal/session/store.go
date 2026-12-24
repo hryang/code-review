@@ -137,6 +137,10 @@ func Load(root *statefs.RepoRoot, sessionID string) (*State, error) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, fmt.Errorf("parse session %s: %w", sessionID, err)
 	}
+	for i := range state.Findings {
+		f := &state.Findings[i]
+		f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
+	}
 	return &state, nil
 }
 

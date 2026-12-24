@@ -42,19 +42,20 @@ checksum:
   name_template: checksums.txt
   algorithm: sha256
 
-# Requires HOMEBREW_TAP_GITHUB_TOKEN secret with write access to hryang/homebrew-tap.
-brews:
-  - name: cr
-    repository:
-      owner: hryang
-      name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    directory: Formula
-    homepage: https://github.com/hryang/code-review
-    description: Multi-lens, multi-round local code review CLI for coding agents
-    license: MIT
-    test: |
-      system "#{bin}/cr", "version"
+# Homebrew Tap publishing is temporarily disabled until the hryang/homebrew-tap
+# repository and HOMEBREW_TAP_GITHUB_TOKEN secret exist; re-enable then.
+# brews:
+#   - name: cr
+#     repository:
+#       owner: hryang
+#       name: homebrew-tap
+#       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+#     directory: Formula
+#     homepage: https://github.com/hryang/code-review
+#     description: Multi-lens, multi-round local code review CLI for coding agents
+#     license: MIT
+#     test: |
+#       system "#{bin}/cr", "version"
 
 changelog:
   sort: asc

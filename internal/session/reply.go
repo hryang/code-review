@@ -16,6 +16,7 @@ import (
 	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
+	"github.com/hryang/code-review/internal/verify"
 )
 
 // DraftCandidateFn drafts a Precedent candidate from a Lead Reviewer nomination
@@ -338,6 +339,7 @@ func runEligibleReplyRound(
 	if state.Batch != nil {
 		batchPhase = state.Batch.Phase
 	}
+	findingTestTouched, testVerifyDiff := computeFindingTestTouched(ctx, root, state, findingByID, preflight.eligible, captured)
 	res, err := opts.Orchestrator.ReplyRound(ctx, protocol.ReplyRoundRequest{
 		RepoRoot:             root,
 		SessionID:            state.SessionID,
@@ -353,6 +355,9 @@ func runEligibleReplyRound(
 		Responses:            preflight.eligible,
 		ResumeToken:          state.ResumeToken,
 		IsFinalCheck:         false,
+		NoExecVerify:         state.NoExecVerify,
+		TestVerifyDiff:       testVerifyDiff,
+		FindingTestTouched:   findingTestTouched,
 		BatchPhase:           batchPhase,
 		GlobalChangeOverview: captured.batchOverview,
 		PriorBatchesDigest:   captured.batchDigest,
@@ -519,6 +524,86 @@ func hasNonEmptyEvidenceRef(refs []string) bool {
 	return false
 }
 
+func computeFindingTestTouched(
+	ctx context.Context,
+	repoRoot string,
+	state *State,
+	findingByID map[string]*protocol.Finding,
+	eligible []protocol.FindingResponse,
+	captured *replySnapshot,
+) (touched map[string]bool, verifyDiff string) {
+	baseDelta := captured.deltaDiff.Patch
+	if strings.TrimSpace(captured.spilloverDiff.Patch) != "" {
+		baseDelta += "\n" + captured.spilloverDiff.Patch
+	}
+	verifyDiff = baseDelta
+	touched = make(map[string]bool, len(eligible))
+	touchedByOpenRound := make(map[int]bool)
+	earliestOpenRound := 0
+	earliestCumDiff := ""
+
+	for i := range eligible {
+		resp := &eligible[i]
+		if resp.Action != protocol.ReplyActionFix {
+			continue
+		}
+		f := findingByID[resp.FindingID]
+		if f == nil {
+			continue
+		}
+		lvl, _ := protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
+		if lvl == protocol.VerificationLevelNone {
+			continue
+		}
+		openRound := max(1, f.OpenedRound)
+		// Compute cumulative diff since the finding opened so Round 2 tests survive into Round 3.
+		if t, ok := touchedByOpenRound[openRound]; ok {
+			touched[f.ID] = t
+			continue
+		}
+		cumDiff := resolveFindingCumDiff(ctx, repoRoot, state, openRound, captured.treeSHA, baseDelta)
+		isTouched := verify.DiffTouchesTests(cumDiff)
+		touchedByOpenRound[openRound] = isTouched
+		touched[f.ID] = isTouched
+		if openRound < state.Round-1 && cumDiff != "" && (earliestOpenRound == 0 || openRound < earliestOpenRound) {
+			earliestOpenRound = openRound
+			earliestCumDiff = cumDiff
+		}
+	}
+	if earliestCumDiff != "" {
+		verifyDiff = earliestCumDiff
+	}
+	return touched, verifyDiff
+}
+
+func resolveFindingCumDiff(
+	ctx context.Context,
+	repoRoot string,
+	state *State,
+	openRound int,
+	curTreeSHA, baseDelta string,
+) string {
+	if openRound >= state.Round-1 || openRound-1 >= len(state.RoundTreeSHAs) {
+		return baseDelta
+	}
+	openTree := state.RoundTreeSHAs[openRound-1]
+	if openTree == "" {
+		return baseDelta
+	}
+	if openTree == curTreeSHA {
+		return ""
+	}
+	d, err := snapshot.DiffTrees(ctx, repoRoot, openTree, curTreeSHA)
+	if err != nil {
+		state.Warnings = append(state.Warnings, protocol.Warning{
+			Code:    "cumulative_diff_unavailable",
+			Message: fmt.Sprintf("failed to compute cumulative diff from round %d snapshot %s: %v", openRound, openTree, err),
+		})
+		return baseDelta
+	}
+	return d.Patch
+}
+
 func applyFindingUpdates(
 	stateRoot *statefs.RepoRoot,
 	state *State,
@@ -657,6 +742,7 @@ func applyDeltaNewFindings(
 		if lenses == nil {
 			lenses = []string{}
 		}
+		lvl, reqVerify := protocol.NormalizeVerification(df.VerificationLevel, df.RequiresVerification)
 		state.Findings = append(state.Findings, protocol.Finding{
 			ID:                   FormatFindingID(state.NextFindingSeq),
 			Severity:             severity,
@@ -669,7 +755,9 @@ func applyDeltaNewFindings(
 			Summary:              df.Summary,
 			Evidence:             df.Evidence,
 			RuleOrSpecRef:        df.RuleOrSpecRef,
-			RequiresVerification: df.RequiresVerification,
+			RequiresVerification: reqVerify,
+			VerificationLevel:    lvl,
+			OpenedRound:          max(1, state.Round),
 		})
 		state.NextFindingSeq++
 	}
@@ -724,17 +812,19 @@ func maybeRunHeavyRewriteSweep(
 	}
 
 	finalRes, err := opts.Orchestrator.ReplyRound(ctx, protocol.ReplyRoundRequest{
-		RepoRoot:     filepath.Clean(opts.RepoRoot),
-		SessionID:    state.SessionID,
-		Round:        state.Round,
-		BaseRef:      state.BaseRef,
-		TreeSHA:      state.TreeSHA,
-		NetDiff:      netDiff.Patch,
-		DeltaDiff:    deltaDiff.Patch,
-		Findings:     snapshotFindings(state.Findings),
-		Responses:    []protocol.FindingResponse{},
-		ResumeToken:  state.ResumeToken,
-		IsFinalCheck: true,
+		RepoRoot:       filepath.Clean(opts.RepoRoot),
+		SessionID:      state.SessionID,
+		Round:          state.Round,
+		BaseRef:        state.BaseRef,
+		TreeSHA:        state.TreeSHA,
+		NetDiff:        netDiff.Patch,
+		DeltaDiff:      deltaDiff.Patch,
+		Findings:       snapshotFindings(state.Findings),
+		Responses:      []protocol.FindingResponse{},
+		ResumeToken:    state.ResumeToken,
+		IsFinalCheck:   true,
+		NoExecVerify:   state.NoExecVerify,
+		TestVerifyDiff: netDiff.Patch,
 	})
 	if err != nil {
 		return fmt.Errorf("heavy-rewrite final sweep: %w", err)
