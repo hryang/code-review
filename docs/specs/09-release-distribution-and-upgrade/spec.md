@@ -13,7 +13,7 @@
 
 落地 [ADR-0006](../../adr/0006-go-static-binary-with-decoupled-skill-stub.md) 定义的全渠道纯静态单二进制分发与自升级体系（零新增第三方 Go 依赖、零 CGO）：
 - **构建期 `-ldflags` 版本注入与 `cr version --json`**：将 `cli.Version` 改为可链接变量并新增 `Commit` / `BuildDate`，保持默认文本输出向后兼容并支持 `--json`。
-- **CI 与 GoReleaser 流水线**：新增 `.github/workflows/ci.yml`（强制 `make lint` → `make test`）、`.goreleaser.yaml` 与 `.github/workflows/release.yml`（覆盖 `darwin/linux/windows` × `amd64/arm64` + `checksums.txt` + Homebrew Tap 配置），并提供 `packaging/npm/` 跨平台二进制薄壳包模板。
+- **CI 与 GoReleaser 流水线**：新增 `.github/workflows/ci.yml`（强制 `make lint` → `make test`）、`.goreleaser.yaml` 与 `.github/workflows/release.yml`（覆盖 `darwin/linux/windows` × `amd64/arm64` + `checksums.txt` + Homebrew Tap 发布配置模板，在外部 `hryang/homebrew-tap` 仓库与 `HOMEBREW_TAP_GITHUB_TOKEN` 就绪前于 `.goreleaser.yaml` 中注释暂缓启用），并提供 `packaging/npm/` 跨平台二进制薄壳包模板。
 - **POSIX 一键安装脚本 `scripts/install.sh`**：自动探测 OS/架构、强制校验 `checksums.txt` SHA-256 后原子安装至 `${CR_INSTALL_DIR:-$HOME/.local/bin}/cr`。
 - **内置 `cr upgrade` 自升级子命令**：纯标准库（`net/http`、`crypto/sha256`、`archive/tar`、`compress/gzip`、`archive/zip`）查询 GitHub Releases、强校验 SHA-256 后在目标目录原子替换当前可执行文件。
 - **根目录 `README.md`**：精炼清晰的开源首页文档，串联安装、`/cr` 薄 Stub 接入、被审仓库零写入（`~/.cr/` & `--config`）、核心工作流与开源致谢。
@@ -21,7 +21,7 @@
 ## User Stories
 
 1. 作为仓库维护者，我希望每次 Push 与 PR 都由 GitHub Actions 自动按“先 `make lint`（含 `golangci-lint` + `nilaway`）、后 `make test`（含 `-race`）”门禁校验，防止退化合入 `main`。
-2. 作为仓库维护者，我希望推送 `vX.Y.Z` Git Tag 后由 GoReleaser 自动编译 6 组平台架构的 `CGO_ENABLED=0` 静态二进制归档、注入精确 `Version`/`Commit`/`BuildDate` 元数据、生成 `checksums.txt` 并发布至 GitHub Releases 与 Homebrew Tap。
+2. 作为仓库维护者，我希望推送 `vX.Y.Z` Git Tag 后由 GoReleaser 自动编译 6 组平台架构的 `CGO_ENABLED=0` 静态二进制归档、注入精确 `Version`/`Commit`/`BuildDate` 元数据、生成 `checksums.txt` 并发布至 GitHub Releases（并在外部 Tap 仓库与密钥就绪后启用 Homebrew Tap 发布）。
 3. 作为非 Go 环境开发者，我希望运行 `install.sh` 或安装 npm 薄壳包即可在不安装 Go 工具链的前提下完成校验安装，并立即运行 `cr skill setup` 挂载 `/cr`。
 4. 作为已安装 `cr` 的开发者，我希望先运行 `cr upgrade --check [--json]` 确认是否有新版本（不下载二进制），再运行 `cr upgrade`（支持 `--version vX.Y.Z` 与 `--force`）自动校验 SHA-256 并安全原子升级本地 `cr` 二进制；若校验和不匹配或下载中断，原可执行文件必须完好无损。
 5. 作为首次访问仓库的开发者，我希望在根目录 `README.md` 一眼看懂 `cr` 的多轮隔离架构、零写入仓库承诺（状态全在 `~/.cr/`）、安装方式、核心命令、6 路内置 **Review Lens** 及许可证来源与 `config.yaml` 示例。
@@ -53,7 +53,7 @@
 
 - **CI、GoReleaser 与多渠道安装产物**：
   - `.github/workflows/ci.yml`：触发于 `push` (`main`) 与 `pull_request`，使用 Go `1.27`，安装固定版本 `golangci-lint v2.16.0` 与 `nilaway`，串行执行 `make lint` → `make test`。
-  - `.goreleaser.yaml`（v2 语法）：`CGO_ENABLED=0` 构建 `cmd/cr`，产出 `darwin/linux/windows` × `amd64/arm64` 归档与 `checksums.txt`，声明 Homebrew Tap 发布配置（默认指向 `hryang/homebrew-tap`）。
+  - `.goreleaser.yaml`（v2 语法）：`CGO_ENABLED=0` 构建 `cmd/cr`，产出 `darwin/linux/windows` × `amd64/arm64` 归档与 `checksums.txt`，保留指向 `hryang/homebrew-tap` 的 `brews:` 配置模板并默认注释暂缓启用，待外部 Tap 仓库与 `HOMEBREW_TAP_GITHUB_TOKEN` 配置完成后取消注释启用。
   - `.github/workflows/release.yml`：仅在 `v*` Tag 触发，先跑 `make check` 再运行 `goreleaser release --clean`。
   - `scripts/install.sh`（POSIX `sh`）：支持 `CR_VERSION`、`CR_REPO`、`CR_INSTALL_DIR`（默认 `$HOME/.local/bin`）与 `CR_BASE_URL`（离线测试用），优先使用 `sha256sum`（回退 `shasum -a 256`）强校验后再解包并原子安装 `cr`，末尾打印 `cr skill setup` 下一步指引。
   - `packaging/npm/`：轻量 npm 壳包模板（`package.json`、`bin/cr.js`、`README.md`），运行时转发至对应平台静态二进制。
@@ -84,7 +84,7 @@
 ## Out of Scope
 
 - 代码签名（Apple Developer ID 公证 / Windows Authenticode EV 证书）。
-- 在 CI 中自动创建或推送外部 `hryang/homebrew-tap` 仓库及 npm registry 账号发布令牌（仅提交仓库内完整可运行的配置与发布模板，外部 secret 由维护者在 GitHub Settings 配置）。
+- 在 CI 中自动创建或推送外部 `hryang/homebrew-tap` 仓库及 npm registry 账号发布令牌（`.goreleaser.yaml` 默认将 `brews:` 配置模板注释暂缓启用，待维护者在外部仓库与 GitHub Settings 配齐 secret 后启用）。
 - 自动在 `cr upgrade` 后强制覆盖用户已定制的 `~/.agents/skills/cr/SKILL.md`（遵循 [ADR-0006](../../adr/0006-go-static-binary-with-decoupled-skill-stub.md) 解耦原则，薄 Stub 与二进制版本解耦）。
 
 ## Further Notes

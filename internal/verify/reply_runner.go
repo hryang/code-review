@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -45,14 +46,14 @@ const (
 )
 
 var (
-	rustInlineTestRE = regexp.MustCompile(`^\+\s*(?:#\[(?:tokio::)?test\b|#\[cfg\(test\)\]|mod\s+tests\b)`)
+	rustInlineTestRE = regexp.MustCompile(`^\+\s*(?:#\[(?:tokio::|async_std::)?test\b|#\[cfg\(test\)\]|mod\s+tests\b)`)
 	rustTestAttrRE   = regexp.MustCompile(`^\s*#\[(?:tokio::|async_std::)?test\b`)
 	rustTestFnRE     = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(`)
 	hunkHeaderRE     = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@`)
 	goFailHeaderRE   = regexp.MustCompile(`^---\s+FAIL:\s+(\S+)`)
 	cargoFailLineRE  = regexp.MustCompile(`^test\s+(\S+)\s+\.{3}\s+FAILED$`)
 	cargoBlockHdrRE  = regexp.MustCompile(`^----\s+(\S+)\s+stdout\s+----$`)
-	wantClauseRE     = regexp.MustCompile(`(?i)\b(?:want|expected)\b[^;\n]*`)
+	goLogPrefixRE    = regexp.MustCompile(`^[A-Za-z0-9_./-]+\.go:\d+:`)
 	hardFailMarkers  = []string{
 		"[build failed]",
 		"[setup failed]",
@@ -71,6 +72,12 @@ var (
 	reservedIsolationKeys = map[string]bool{
 		"HOME":                    true,
 		"TMPDIR":                  true,
+		"TEMP":                    true,
+		"TMP":                     true,
+		"USERPROFILE":             true,
+		"LOCALAPPDATA":            true,
+		"APPDATA":                 true,
+		"XDG_CACHE_HOME":          true,
 		"GOCACHE":                 true,
 		"PYTHONDONTWRITEBYTECODE": true,
 		"PYTHONPYCACHEPREFIX":     true,
@@ -215,13 +222,7 @@ func (*Executor) RunReplyVerification(ctx context.Context, req *reviewer.ReplyVe
 
 	if len(missingRunners) > 0 {
 		msg := missingRunnerMessage(missingRunners)
-		results = append(results, reviewer.ReplyTestLayerResult{
-			Layer:          "runner_lookup",
-			Command:        strings.Join(missingRunners, ", "),
-			ExitCode:       -1,
-			EnvUnavailable: true,
-			Output:         msg,
-		})
+		results = append(results, missingRunnerLayer(missingRunners, msg))
 		anyEnvUnavail = true
 		if envReason == "" {
 			envReason = msg
@@ -267,6 +268,16 @@ func missingRunnerMessage(missingRunners []string) string {
 	return "required test runner(s) not found in PATH: " + strings.Join(missingRunners, ", ")
 }
 
+func missingRunnerLayer(missingRunners []string, msg string) reviewer.ReplyTestLayerResult {
+	return reviewer.ReplyTestLayerResult{
+		Layer:          "runner_lookup",
+		Command:        strings.Join(missingRunners, ", "),
+		ExitCode:       -1,
+		EnvUnavailable: true,
+		Output:         msg,
+	}
+}
+
 func missingRunnerOutcome(missingRunners []string, dur time.Duration) reviewer.ReplyVerificationOutcome {
 	msg := missingRunnerMessage(missingRunners)
 	out := reviewer.ReplyVerificationOutcome{
@@ -274,16 +285,23 @@ func missingRunnerOutcome(missingRunners []string, dur time.Duration) reviewer.R
 		EnvUnavailable: true,
 		Reason:         msg,
 		Duration:       dur,
-		Layers: []reviewer.ReplyTestLayerResult{{
-			Layer:          "runner_lookup",
-			Command:        strings.Join(missingRunners, ", "),
-			ExitCode:       -1,
-			EnvUnavailable: true,
-			Output:         msg,
-		}},
+		Layers:         []reviewer.ReplyTestLayerResult{missingRunnerLayer(missingRunners, msg)},
 	}
 	out.Report = FormatReplyVerificationBlock(&out)
 	return out
+}
+
+func contextCancelReason(ctxErr error, layer string) string {
+	if errors.Is(ctxErr, context.Canceled) {
+		if layer == "" {
+			return "verification canceled"
+		}
+		return layer + " canceled"
+	}
+	if layer == "" {
+		return "verification timeout budget exhausted"
+	}
+	return layer + " timed out"
 }
 
 func runReplyLayers(
@@ -298,7 +316,7 @@ func runReplyLayers(
 		if i > 0 && runCtx.Err() != nil {
 			anyEnvUnavail = true
 			if envReason == "" {
-				envReason = "verification timeout budget exhausted"
+				envReason = contextCancelReason(runCtx.Err(), "")
 			}
 			break
 		}
@@ -311,7 +329,7 @@ func runReplyLayers(
 			anyEnvUnavail = true
 			if envReason == "" {
 				if runCtx.Err() != nil {
-					envReason = res.Layer + " timed out"
+					envReason = contextCancelReason(runCtx.Err(), res.Layer)
 				} else {
 					envReason = res.Layer + " hit sandbox/infra constraint"
 				}
@@ -341,17 +359,16 @@ type replyTestSpec struct {
 
 func buildReplyTestLayers(tmpDir string, req *reviewer.ReplyVerificationRequest) (specs []replyTestSpec, missingRunners []string) {
 	if cmd := strings.TrimSpace(req.Config.TestCmd); cmd != "" {
+		if _, err := exec.LookPath("sh"); err != nil {
+			return nil, []string{"sh"}
+		}
 		return []replyTestSpec{{layer: "explicit_test_cmd", label: cmd, bin: "sh", args: []string{"-c", cmd}}}, nil
 	}
 	allChanged := mergeUnique(req.ChangedFiles, req.FindingFiles)
-	if fileExists(filepath.Join(tmpDir, "go.mod")) {
-		useReadonlyMod := !dirExists(filepath.Join(tmpDir, "vendor"))
-		if l1 := buildGoChangedTestsSpec(tmpDir, req.TestDiff, useReadonlyMod); l1 != nil {
-			specs = append(specs, *l1)
-		}
-		if l2 := buildGoImpactedPkgsSpec(tmpDir, allChanged, useReadonlyMod); l2 != nil {
-			specs = append(specs, *l2)
-		}
+	if goSpecs, missing := buildGoReplySpecs(tmpDir, allChanged, req.TestDiff); len(goSpecs) > 0 {
+		specs = append(specs, goSpecs...)
+	} else if missing != "" {
+		missingRunners = append(missingRunners, missing)
 	}
 	if pySpec, missing := buildPythonReplySpec(tmpDir, allChanged); pySpec != nil {
 		specs = append(specs, *pySpec)
@@ -364,6 +381,28 @@ func buildReplyTestLayers(tmpDir string, req *reviewer.ReplyVerificationRequest)
 		missingRunners = append(missingRunners, missing)
 	}
 	return specs, missingRunners
+}
+
+func buildGoReplySpecs(tmpDir string, allChanged []string, testDiff string) (specs []replyTestSpec, missingRunner string) {
+	if !fileExists(filepath.Join(tmpDir, "go.mod")) {
+		return nil, ""
+	}
+	useReadonlyMod := !dirExists(filepath.Join(tmpDir, "vendor"))
+	l1 := buildGoChangedTestsSpec(tmpDir, testDiff, useReadonlyMod)
+	l2 := buildGoImpactedPkgsSpec(tmpDir, allChanged, useReadonlyMod)
+	if l1 == nil && l2 == nil {
+		return nil, ""
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		return nil, "go"
+	}
+	if l1 != nil {
+		specs = append(specs, *l1)
+	}
+	if l2 != nil {
+		specs = append(specs, *l2)
+	}
+	return specs, ""
 }
 
 func buildPythonReplySpec(tmpDir string, allChanged []string) (spec *replyTestSpec, missingRunner string) {
@@ -459,7 +498,7 @@ func buildRustChangedTestsSpecs(tmpDir, testDiff string) []replyTestSpec {
 		fns := unitByCrate[crate]
 		slices.Sort(fns)
 		args := make([]string, 0, 6+len(fns))
-		args = append(args, dirTest, "-p", crate, "--lib", "--")
+		args = append(args, dirTest, "-p", crate, "--tests", "--")
 		args = append(args, fns...)
 		specs = append(specs, replyTestSpec{
 			layer: layerChangedTests,
@@ -545,17 +584,25 @@ func findRustTestFnsInRanges(filePath string, ranges []lineSpan) []string {
 func parseRustTestSpans(lines []string) []rustTestSpan {
 	var spans []rustTestSpan
 	attrStart := -1
+	attrDepth := 0
 	for i := range lines {
-		if rustTestAttrRE.MatchString(lines[i]) {
+		line := lines[i]
+		if attrDepth > 0 {
+			attrDepth += bracketDelta(line)
+			continue
+		}
+		if rustTestAttrRE.MatchString(line) {
 			if attrStart < 0 {
 				attrStart = i + 1
 			}
+			if d := bracketDelta(line); d > 0 {
+				attrDepth = d
+			}
 			continue
 		}
-		m := rustTestFnRE.FindStringSubmatch(lines[i])
+		m := rustTestFnRE.FindStringSubmatch(line)
 		if len(m) != 2 {
-			trimmed := strings.TrimSpace(lines[i])
-			if attrStart >= 0 && trimmed != "" && !strings.HasPrefix(trimmed, "#[") {
+			if attrStart >= 0 && !isRustAttrInterlude(line) {
 				attrStart = -1
 			}
 			continue
@@ -574,6 +621,34 @@ func parseRustTestSpans(lines []string) []rustTestSpan {
 	return spans
 }
 
+func isRustAttrInterlude(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return trimmed == "" ||
+		strings.HasPrefix(trimmed, "#[") ||
+		strings.HasPrefix(trimmed, "//") ||
+		strings.HasPrefix(trimmed, "/*") ||
+		strings.HasPrefix(trimmed, "*")
+}
+
+func bracketDelta(line string) int {
+	delta := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '[':
+			delta++
+		case ']':
+			delta--
+		case '"':
+			i = skipDoubleQuoted(line, i)
+		case '/':
+			if i+1 < len(line) && line[i+1] == '/' {
+				return delta
+			}
+		}
+	}
+	return delta
+}
+
 func overlapsAnyRange(startLine, endLine int, ranges []lineSpan) bool {
 	for _, r := range ranges {
 		if r.start <= endLine && r.end >= startLine {
@@ -583,12 +658,25 @@ func overlapsAnyRange(startLine, endLine int, ranges []lineSpan) bool {
 	return false
 }
 
+type rustLexState struct {
+	blockCommentDepth int
+	rawStringHashes   int
+	inRawString       bool
+	inString          bool
+}
+
 func findBraceBlockEnd(lines []string, startIdx int) int {
 	depth := 0
 	opened := false
+	var st rustLexState
 	for i := startIdx; i < len(lines); i++ {
-		for _, ch := range lines[i] {
-			switch ch {
+		line := lines[i]
+		for j := 0; j < len(line); j++ {
+			if next, handled := st.advance(line, j); handled {
+				j = next
+				continue
+			}
+			switch line[j] {
 			case '{':
 				depth++
 				opened = true
@@ -603,6 +691,118 @@ func findBraceBlockEnd(lines []string, startIdx int) int {
 		}
 	}
 	return startIdx + 1
+}
+
+func (st *rustLexState) advance(line string, j int) (nextIdx int, handled bool) {
+	if next, ok := st.advanceActive(line, j); ok {
+		return next, true
+	}
+	if j+1 < len(line) && line[j] == '/' {
+		if line[j+1] == '/' {
+			return len(line), true
+		}
+		if line[j+1] == '*' {
+			st.blockCommentDepth = 1
+			return j + 1, true
+		}
+	}
+	if line[j] == 'r' {
+		if hashes, endIdx, ok := matchRawStringStart(line, j); ok {
+			st.inRawString = true
+			st.rawStringHashes = hashes
+			return endIdx, true
+		}
+	}
+	if line[j] == '"' {
+		st.inString = true
+		return j, true
+	}
+	if line[j] == '\'' {
+		if endIdx, ok := skipRustCharLiteral(line, j); ok {
+			return endIdx, true
+		}
+	}
+	return j, false
+}
+
+func (st *rustLexState) advanceActive(line string, j int) (nextIdx int, handled bool) {
+	if st.blockCommentDepth > 0 {
+		if j+1 < len(line) && line[j] == '/' && line[j+1] == '*' {
+			st.blockCommentDepth++
+			return j + 1, true
+		}
+		if j+1 < len(line) && line[j] == '*' && line[j+1] == '/' {
+			st.blockCommentDepth--
+			return j + 1, true
+		}
+		return j, true
+	}
+	if st.inRawString {
+		if line[j] == '"' && matchesRawStringEnd(line, j, st.rawStringHashes) {
+			st.inRawString = false
+			return j + st.rawStringHashes, true
+		}
+		return j, true
+	}
+	if st.inString {
+		if line[j] == '\\' && j+1 < len(line) {
+			return j + 1, true
+		}
+		if line[j] == '"' {
+			st.inString = false
+		}
+		return j, true
+	}
+	return j, false
+}
+
+func matchRawStringStart(line string, idx int) (hashes, endIdx int, ok bool) {
+	k := idx + 1
+	for k < len(line) && line[k] == '#' {
+		k++
+	}
+	if k < len(line) && line[k] == '"' {
+		return k - idx - 1, k, true
+	}
+	return 0, idx, false
+}
+
+func matchesRawStringEnd(line string, quoteIdx, hashes int) bool {
+	if quoteIdx+hashes >= len(line) {
+		return false
+	}
+	for k := 1; k <= hashes; k++ {
+		if line[quoteIdx+k] != '#' {
+			return false
+		}
+	}
+	return true
+}
+
+func skipRustCharLiteral(line string, idx int) (endIdx int, ok bool) {
+	if idx+2 >= len(line) {
+		return idx, false
+	}
+	if line[idx+1] == '\\' && idx+3 < len(line) && line[idx+3] == '\'' {
+		return idx + 3, true
+	}
+	if line[idx+2] == '\'' {
+		return idx + 2, true
+	}
+	return idx, false
+}
+
+func skipDoubleQuoted(line string, quoteIdx int) int {
+	for j := quoteIdx + 1; j < len(line); j++ {
+		if line[j] == '\\' && j+1 < len(line) {
+			j++
+			continue
+		}
+		if line[j] == '"' {
+			return j
+		}
+	}
+	return len(line)
 }
 
 func buildGoChangedTestsSpec(tmpDir, testDiff string, useReadonlyMod bool) *replyTestSpec {
@@ -769,11 +969,8 @@ func findGoTestsInRanges(fset *token.FileSet, filePath string, ranges []lineSpan
 		}
 		startLine := fset.Position(fn.Pos()).Line
 		endLine := fset.Position(fn.End()).Line
-		for _, r := range ranges {
-			if r.start <= endLine && r.end >= startLine {
-				out = append(out, name)
-				break
-			}
+		if overlapsAnyRange(startLine, endLine, ranges) {
+			out = append(out, name)
 		}
 	}
 	return out
@@ -869,18 +1066,18 @@ func wrapWithSeatbelt(tmpDir, bin string, args []string) (wrappedBin string, wra
 func buildIsolatedEnv(ctx context.Context, tmpDir string, extra map[string]string, needsGoModCache bool) []string {
 	homeDir := filepath.Join(tmpDir, ".cr-home")
 	workTmp := filepath.Join(tmpDir, ".cr-tmp")
+	xdgCache := filepath.Join(tmpDir, ".cr-xdg-cache")
+	localAppData := filepath.Join(tmpDir, ".cr-localappdata")
+	appData := filepath.Join(tmpDir, ".cr-appdata")
 	goCache := filepath.Join(tmpDir, ".cr-gocache")
 	pyCache := filepath.Join(tmpDir, ".cr-pycache")
 	cargoTarget := filepath.Join(tmpDir, ".cr-cargo-target")
 	npmCache := filepath.Join(tmpDir, ".cr-npm-cache")
-	for _, dir := range []string{homeDir, workTmp, goCache, pyCache, cargoTarget, npmCache} {
+	for _, dir := range []string{homeDir, workTmp, xdgCache, localAppData, appData, goCache, pyCache, cargoTarget, npmCache} {
 		_ = os.MkdirAll(dir, 0o700)
 	}
 
-	skip := make(map[string]bool, len(reservedIsolationKeys)+len(extra))
-	for k := range reservedIsolationKeys {
-		skip[k] = true
-	}
+	skip := maps.Clone(reservedIsolationKeys)
 	for k := range extra {
 		if !reservedIsolationKeys[k] {
 			skip[k] = true
@@ -889,7 +1086,7 @@ func buildIsolatedEnv(ctx context.Context, tmpDir string, extra map[string]strin
 
 	base := os.Environ()
 	hasGoModCache := skip["GOMODCACHE"]
-	out := make([]string, 0, len(base)+len(extra)+12)
+	out := make([]string, 0, len(base)+len(extra)+18)
 	for _, kv := range base {
 		k, _, ok := strings.Cut(kv, "=")
 		if ok && skip[k] {
@@ -903,6 +1100,12 @@ func buildIsolatedEnv(ctx context.Context, tmpDir string, extra map[string]strin
 	out = append(out,
 		"HOME="+homeDir,
 		"TMPDIR="+workTmp,
+		"TEMP="+workTmp,
+		"TMP="+workTmp,
+		"USERPROFILE="+homeDir,
+		"LOCALAPPDATA="+localAppData,
+		"APPDATA="+appData,
+		"XDG_CACHE_HOME="+xdgCache,
 		"GOCACHE="+goCache,
 		"PYTHONDONTWRITEBYTECODE=1",
 		"PYTHONPYCACHEPREFIX="+pyCache,
@@ -949,6 +1152,7 @@ type headTailBuffer struct {
 	truncated            bool
 	partialLine          []byte
 	partialOverflow      bool
+	overflowTail         []byte
 	failDigest           []byte
 	failDigestOverflow   bool
 	inFailSection        bool
@@ -1005,15 +1209,30 @@ func (b *headTailBuffer) streamLines(p []byte) {
 
 func (b *headTailBuffer) appendPartial(chunk []byte) {
 	rem := partialLineMaxBytes - len(b.partialLine)
-	if rem <= 0 {
-		b.partialOverflow = true
+	if rem > 0 {
+		take := min(rem, len(chunk))
+		b.partialLine = append(b.partialLine, chunk[:take]...)
+		chunk = chunk[take:]
+	}
+	if len(chunk) == 0 {
 		return
 	}
-	take := min(rem, len(chunk))
-	b.partialLine = append(b.partialLine, chunk[:take]...)
-	if take < len(chunk) {
+	const tailKeep = 64
+	if !b.partialOverflow {
 		b.partialOverflow = true
+		seedStart := max(0, len(b.partialLine)-tailKeep)
+		b.overflowTail = append(b.overflowTail[:0], b.partialLine[seedStart:]...)
 	}
+	combined := make([]byte, 0, len(b.overflowTail)+len(chunk))
+	combined = append(combined, b.overflowTail...)
+	combined = append(combined, chunk...)
+	if hasHardFailureMarker(string(combined)) {
+		b.sawHardFailMarker = true
+	}
+	if len(combined) > tailKeep {
+		combined = combined[len(combined)-tailKeep:]
+	}
+	b.overflowTail = append(b.overflowTail[:0], combined...)
 }
 
 func (b *headTailBuffer) flushPartial() {
@@ -1023,6 +1242,7 @@ func (b *headTailBuffer) flushPartial() {
 	line := string(b.partialLine)
 	overflow := b.partialOverflow
 	b.partialLine = b.partialLine[:0]
+	b.overflowTail = b.overflowTail[:0]
 	b.partialOverflow = false
 	b.recordLine(line, overflow)
 }
@@ -1033,7 +1253,7 @@ func (b *headTailBuffer) recordLine(raw string, lineOverflow bool) {
 	}
 	trimmed := strings.TrimSpace(raw)
 	leftTrim := strings.TrimLeft(raw, " \t")
-	if b.recordSummaryBoundary(raw, trimmed, leftTrim) {
+	if b.recordSummaryBoundary(raw, trimmed, leftTrim, lineOverflow) {
 		return
 	}
 	if b.inFailSection {
@@ -1058,18 +1278,17 @@ func (b *headTailBuffer) recordLine(raw string, lineOverflow bool) {
 	}
 }
 
-func (b *headTailBuffer) recordSummaryBoundary(raw, trimmed, leftTrim string) bool {
+func (b *headTailBuffer) recordSummaryBoundary(raw, trimmed, leftTrim string, lineOverflow bool) bool {
+	matched := true
 	switch {
 	case goFailHeaderRE.MatchString(leftTrim):
 		b.inFailSection = true
 		b.goSawFailSincePkgEnd = true
 		b.appendFailDigest(raw)
-		return true
 	case strings.HasPrefix(raw, "FAIL\t"):
 		b.inFailSection = false
 		b.goSawFailSincePkgEnd = false
 		b.appendFailDigest(raw)
-		return true
 	case strings.HasPrefix(raw, "ok  \t"), strings.HasPrefix(raw, "?   \t"):
 		wasFail := b.inFailSection || b.goSawFailSincePkgEnd
 		b.inFailSection = false
@@ -1077,28 +1296,26 @@ func (b *headTailBuffer) recordSummaryBoundary(raw, trimmed, leftTrim string) bo
 		if wasFail {
 			b.appendFailDigest(raw)
 		}
-		return true
 	case trimmed == failMarker, trimmed == "FAILED":
 		b.inFailSection = false
 		b.appendFailDigest(raw)
-		return true
 	case strings.HasPrefix(trimmed, "FAILED "), strings.HasPrefix(trimmed, "ERROR "):
 		b.appendFailDigest(raw)
-		return true
 	case cargoFailLineRE.MatchString(trimmed):
 		b.appendFailDigest(raw)
-		return true
 	case cargoBlockHdrRE.MatchString(trimmed):
 		b.inFailSection = true
 		b.appendFailDigest(raw)
-		return true
 	case b.inFailSection && (trimmed == "failures:" || strings.HasPrefix(trimmed, "test result:")):
 		b.inFailSection = false
 		b.appendFailDigest(raw)
-		return true
 	default:
-		return false
+		matched = false
 	}
+	if matched && lineOverflow {
+		b.failDigestOverflow = true
+	}
+	return matched
 }
 
 func (b *headTailBuffer) appendFailDigest(line string) {
@@ -1113,10 +1330,6 @@ func (b *headTailBuffer) appendFailDigest(line string) {
 	b.failDigest = append(b.failDigest, '\n')
 }
 
-func (b *headTailBuffer) flush() {
-	b.flushPartial()
-}
-
 func (b *headTailBuffer) analysisString() string {
 	if !b.truncated {
 		return string(b.head) + string(b.tail)
@@ -1128,7 +1341,7 @@ func classifyBufferInfraFailure(buf *headTailBuffer) bool {
 	if buf == nil {
 		return false
 	}
-	buf.flush()
+	buf.flushPartial()
 	if buf.sawHardFailMarker {
 		return false
 	}
@@ -1459,14 +1672,27 @@ func extractCargoFailBlocks(output string) map[string]string {
 }
 
 func hasAnchoredInfraLine(text string) bool {
+	inExpectedBlock := false
 	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		lowerTrim := strings.ToLower(trimmed)
+		if inExpectedBlock {
+			if !isActualSectionStart(line, lowerTrim) {
+				continue
+			}
+			inExpectedBlock = false
+		}
+		if isStandaloneExpectedHeader(lowerTrim) {
+			inExpectedBlock = true
+			continue
+		}
 		lower := strings.ToLower(line)
 		if strings.Contains(lower, "assert ") ||
 			strings.Contains(lower, "!=") ||
 			strings.Contains(lower, "==") {
 			continue
 		}
-		scrubbed := wantClauseRE.ReplaceAllString(line, "")
+		scrubbed := stripInlineWantClause(line)
 		for _, re := range infraLinePatterns {
 			if re.MatchString(scrubbed) {
 				return true
@@ -1474,6 +1700,116 @@ func hasAnchoredInfraLine(text string) bool {
 		}
 	}
 	return false
+}
+
+func isStandaloneExpectedHeader(lowerTrim string) bool {
+	for _, prefix := range []string{"expected:", "want:"} {
+		rest, ok := strings.CutPrefix(lowerTrim, prefix)
+		if !ok {
+			continue
+		}
+		if !hasUnquotedWord(rest, "actual") && !hasUnquotedWord(rest, "got") {
+			return true
+		}
+	}
+	return false
+}
+
+func isActualSectionStart(raw, lowerTrim string) bool {
+	for _, prefix := range []string{"actual:", "got:", "received:", "but got", "diff:"} {
+		if strings.HasPrefix(lowerTrim, prefix) {
+			return true
+		}
+	}
+	return raw != "" && raw[0] != ' ' && raw[0] != '\t' && goLogPrefixRE.MatchString(raw)
+}
+
+func hasUnquotedWord(s, target string) bool {
+	inDouble, inBacktick := false, false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\\' && inDouble && i+1 < len(s) {
+			i++
+			continue
+		}
+		if ch == '"' && !inBacktick {
+			inDouble = !inDouble
+			continue
+		}
+		if ch == '`' && !inDouble {
+			inBacktick = !inBacktick
+			continue
+		}
+		if !inDouble && !inBacktick && matchesWordAt(s, i, target) {
+			return true
+		}
+	}
+	return false
+}
+
+type quoteState struct {
+	inDouble   bool
+	inBacktick bool
+}
+
+func (q *quoteState) step(line string, i int) (endIdx int, quoted bool) {
+	ch := line[i]
+	if ch == '\\' && q.inDouble && i+1 < len(line) {
+		return i + 1, true
+	}
+	if ch == '"' && !q.inBacktick {
+		q.inDouble = !q.inDouble
+		return i, true
+	}
+	if ch == '`' && !q.inDouble {
+		q.inBacktick = !q.inBacktick
+		return i, true
+	}
+	return i, q.inDouble || q.inBacktick
+}
+
+func stripInlineWantClause(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	lower := strings.ToLower(line)
+	var q quoteState
+	inWant := false
+	for i := 0; i < len(line); i++ {
+		next, quoted := q.step(line, i)
+		if !inWant {
+			if !quoted && (matchesWordAt(lower, i, "want") || matchesWordAt(lower, i, "expected")) {
+				inWant = true
+				continue
+			}
+			b.WriteString(line[i : next+1])
+			i = next
+			continue
+		}
+		if !quoted && line[i] == ';' {
+			inWant = false
+			b.WriteByte(';')
+		}
+		i = next
+	}
+	return b.String()
+}
+
+func matchesWordAt(s string, idx int, word string) bool {
+	end := idx + len(word)
+	if end > len(s) || s[idx:end] != word {
+		return false
+	}
+	if idx > 0 && isIdentChar(s[idx-1]) {
+		return false
+	}
+	if end < len(s) && isIdentChar(s[end]) {
+		return false
+	}
+	return true
+}
+
+func isIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 // FormatReplyVerificationBlock renders a <= 16 KiB UTF-8-safe <cr_empirical_test_run> block.
@@ -1484,8 +1820,20 @@ func FormatReplyVerificationBlock(out *reviewer.ReplyVerificationOutcome) string
 	var b strings.Builder
 	_, _ = fmt.Fprintf(&b, "<cr_empirical_test_run status=%q hard_failure=\"%t\" env_unavailable=\"%t\">\n",
 		out.Status, out.HardFailure, out.EnvUnavailable)
+	var ordered []int
+	ordered = make([]int, 0, len(out.Layers))
 	for i := range out.Layers {
-		l := &out.Layers[i]
+		if out.Layers[i].ExitCode != 0 {
+			ordered = append(ordered, i)
+		}
+	}
+	for i := range out.Layers {
+		if out.Layers[i].ExitCode == 0 {
+			ordered = append(ordered, i)
+		}
+	}
+	for _, idx := range ordered {
+		l := &out.Layers[idx]
 		_, _ = fmt.Fprintf(&b, "[layer=%s exit=%d env_unavailable=%t duration_ms=%d] $ %s\n%s",
 			l.Layer, l.ExitCode, l.EnvUnavailable, l.Duration.Milliseconds(), l.Command, strings.TrimSpace(l.Output))
 		b.WriteByte('\n')

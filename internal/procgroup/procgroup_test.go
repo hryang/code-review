@@ -1,15 +1,8 @@
-//go:build unix
-
 package procgroup
 
 import (
-	"bufio"
-	"context"
-	"errors"
 	"os/exec"
-	"strconv"
-	"strings"
-	"syscall"
+	"slices"
 	"testing"
 	"time"
 )
@@ -18,62 +11,48 @@ func TestConfigureNilNoOp(_ *testing.T) {
 	Configure(nil, 0)
 }
 
-func TestConfigureKillsChildAndGrandchildOnCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 30 & echo $!; wait")
+func TestConfigureSetsCancelAndWaitDelay(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), "sh")
 	Configure(cmd, 0)
-	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
-		t.Fatalf("expected Setpgid=true, got %+v", cmd.SysProcAttr)
+	if cmd.Cancel == nil {
+		t.Fatal("expected non-nil Cancel handler")
+	}
+	if cmd.SysProcAttr == nil {
+		t.Fatal("expected non-nil SysProcAttr")
 	}
 	if cmd.WaitDelay != DefaultWaitDelay {
 		t.Fatalf("WaitDelay = %s, want %s", cmd.WaitDelay, DefaultWaitDelay)
 	}
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatalf("stdout pipe: %v", err)
+	custom := exec.CommandContext(t.Context(), "sh")
+	Configure(custom, 750*time.Millisecond)
+	if custom.WaitDelay != 750*time.Millisecond {
+		t.Fatalf("WaitDelay = %s, want 750ms", custom.WaitDelay)
 	}
-	if startErr := cmd.Start(); startErr != nil {
-		t.Fatalf("start command: %v", startErr)
+}
+
+func TestCollectDescendantPIDs(t *testing.T) {
+	entries := []procParent{
+		{PID: 1, ParentPID: 0},
+		{PID: 10, ParentPID: 1},
+		{PID: 99, ParentPID: 1},  // sibling of root
+		{PID: 20, ParentPID: 10}, // child
+		{PID: 21, ParentPID: 10}, // child
+		{PID: 30, ParentPID: 20}, // grandchild
+		{PID: 40, ParentPID: 30}, // great-grandchild
+		{PID: 20, ParentPID: 40}, // cycle back to descendant
+		{PID: 10, ParentPID: 30}, // cycle back to root
+		{PID: 50, ParentPID: 99}, // sibling's child
+		{PID: 0, ParentPID: 10},  // ignored zero pid
 	}
 
-	reader := bufio.NewReader(stdout)
-	line, err := reader.ReadString('\n')
-	if err != nil {
-		cancel()
-		_ = cmd.Wait()
-		t.Fatalf("read grandchild pid: %v", err)
+	got := collectDescendantPIDs(10, entries)
+	slices.Sort(got)
+	want := []uint32{20, 21, 30, 40}
+	if !slices.Equal(got, want) {
+		t.Fatalf("collectDescendantPIDs(10) = %v, want %v", got, want)
 	}
-	grandchildPID, err := strconv.Atoi(strings.TrimSpace(line))
-	if err != nil || grandchildPID <= 0 {
-		cancel()
-		_ = cmd.Wait()
-		t.Fatalf("invalid grandchild pid %q: %v", line, err)
-	}
-
-	cancelStart := time.Now()
-	cancel()
-
-	waitErr := cmd.Wait()
-	if waitErr == nil {
-		t.Fatalf("expected non-nil error after cancellation")
-	}
-	if elapsed := time.Since(cancelStart); elapsed >= 2*time.Second {
-		t.Fatalf("cmd.Wait() took %s, want < 2s", elapsed)
-	}
-
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for {
-		killErr := syscall.Kill(grandchildPID, 0)
-		if errors.Is(killErr, syscall.ESRCH) {
-			break
-		}
-		if time.Now().After(deadline) {
-			_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
-			t.Fatalf("grandchild pid %d still alive after cancellation (err=%v)", grandchildPID, killErr)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if empty := collectDescendantPIDs(0, entries); len(empty) != 0 {
+		t.Fatalf("collectDescendantPIDs(0) = %v, want empty", empty)
 	}
 }

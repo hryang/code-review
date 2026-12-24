@@ -51,6 +51,8 @@ Environment overrides: `CR_VERSION` (pin tag), `CR_REPO`, `CR_INSTALL_DIR` (defa
 
 ### Homebrew
 
+> Template pending enablement: Homebrew Tap publishing is temporarily commented out in [`.goreleaser.yaml`](./.goreleaser.yaml) until the external `hryang/homebrew-tap` repository and `HOMEBREW_TAP_GITHUB_TOKEN` secret are provisioned. Once enabled:
+
 ```sh
 brew install hryang/tap/cr
 ```

@@ -797,13 +797,16 @@ func TestReplyRunnerHolisticFinalRegressions(t *testing.T) {
 			t.Fatal("early logic bug evicted from tail must not classify as env_unavailable")
 		}
 
-		// Head-spliced header with truncation boundary must NOT merge with tail infra error.
+		// Streamed truncation with early failure and late infra must fail closed (false) (F-033).
 		splice := newHeadTailBuffer(64, 128)
-		splice.head = append(splice.head, []byte("--- FAIL: TestHead (0.00s)\n")...)
-		splice.tail = append(splice.tail, []byte("    dial tcp 127.0.0.1:1: connect: operation not permitted\nFAIL\texample.com/pkg\t0.01s\n")...)
-		splice.truncated = true
+		_, _ = splice.Write([]byte("--- FAIL: TestHead (0.00s)\n    got 1, want 2\n"))
+		_, _ = splice.Write([]byte(strings.Repeat("x", 200) + "\n"))
+		_, _ = splice.Write([]byte("--- FAIL: TestTail (0.00s)\n    dial tcp 127.0.0.1:1: connect: operation not permitted\nFAIL\texample.com/pkg\t0.01s\n"))
+		if !splice.truncated {
+			t.Fatal("expected splice buffer to truncate via Write")
+		}
 		if classifyBufferInfraFailure(splice) {
-			t.Fatal("truncated head FAIL header spliced onto tail infra line must not classify as env_unavailable")
+			t.Fatal("truncated stream with early failure must not classify as env_unavailable")
 		}
 
 		// Evicted early hard-fail marker must return false.
@@ -813,6 +816,24 @@ func TestReplyRunnerHolisticFinalRegressions(t *testing.T) {
 		_, _ = buildFail.Write([]byte("--- FAIL: TestLateLoopback (0.01s)\n    dial tcp 127.0.0.1:1: connect: operation not permitted\nFAIL\texample.com/pkg\t0.02s\n"))
 		if classifyBufferInfraFailure(buildFail) {
 			t.Fatal("evicted [build failed] marker must not classify as env_unavailable")
+		}
+
+		// F-029: >4 KiB line with hard-failure marker past byte 4096 must fail closed (false).
+		longMarker := newHeadTailBuffer(outputHeadBytes, outputTailBytes)
+		_, _ = longMarker.Write([]byte(strings.Repeat("x", 4100) + " FAIL\texample.com/broken [build failed]\n"))
+		_, _ = longMarker.Write([]byte(strings.Repeat("PASS filler line padding!!!\n", 1500)))
+		_, _ = longMarker.Write([]byte("--- FAIL: TestLateLoopback (0.01s)\n    dial tcp 127.0.0.1:1: connect: operation not permitted\nFAIL\texample.com/pkg\t0.02s\n"))
+		if classifyBufferInfraFailure(longMarker) {
+			t.Fatal("hard-fail marker past 4 KiB line limit must not classify as env_unavailable")
+		}
+
+		// F-038: hard-fail marker straddling the 4096-byte boundary must still trip sawHardFailMarker.
+		straddle := newHeadTailBuffer(outputHeadBytes, outputTailBytes)
+		_, _ = straddle.Write([]byte(strings.Repeat("x", partialLineMaxBytes-len("[build")) + "[build failed]\n"))
+		_, _ = straddle.Write([]byte(strings.Repeat("PASS filler line padding!!!\n", 1500)))
+		_, _ = straddle.Write([]byte("--- FAIL: TestLateLoopback (0.01s)\n    dial tcp 127.0.0.1:1: connect: operation not permitted\nFAIL\texample.com/pkg\t0.02s\n"))
+		if classifyBufferInfraFailure(straddle) {
+			t.Fatal("hard-fail marker straddling 4096-byte boundary must not classify as env_unavailable")
 		}
 
 		// Truncated output where every recorded failure is infra stays env_unavailable.
@@ -825,14 +846,13 @@ func TestReplyRunnerHolisticFinalRegressions(t *testing.T) {
 			t.Fatal("truncated output with infra-only failures should remain env_unavailable")
 		}
 
-		// failDigest overflow must fail closed (false).
+		// failDigest overflow driven purely via Write must fail closed (false) (F-033).
 		overflow := newHeadTailBuffer(outputHeadBytes, outputTailBytes)
-		overflow.truncated = true
 		_, _ = overflow.Write([]byte("--- FAIL: TestHuge (0.00s)\n"))
 		_, _ = overflow.Write([]byte(strings.Repeat("    detail line padding 0123456789abcdef\n", 4000)))
 		_, _ = overflow.Write([]byte("    dial tcp 127.0.0.1:1: connect: operation not permitted\nFAIL\texample.com/pkg\t0.01s\n"))
-		if !overflow.failDigestOverflow {
-			t.Fatal("expected failDigestOverflow to be true")
+		if !overflow.truncated || !overflow.failDigestOverflow {
+			t.Fatalf("expected truncated=true failDigestOverflow=true, got %v/%v", overflow.truncated, overflow.failDigestOverflow)
 		}
 		if classifyBufferInfraFailure(overflow) {
 			t.Fatal("failDigestOverflow must not classify as env_unavailable")
@@ -858,6 +878,16 @@ func TestReplyRunnerHolisticFinalRegressions(t *testing.T) {
 			{
 				name:   "expected sandbox error inside want clause must be HardFailure",
 				output: "--- FAIL: TestWantInfra (0.00s)\n    got \"ok\", want \"dial tcp 127.0.0.1:1: connect: operation not permitted\"\nFAIL\texample.com/pkg\t0.01s\n",
+				want:   false,
+			},
+			{
+				name:   "F-026 quoted semicolon inside want clause stays stripped",
+				output: "--- FAIL: TestWantSemi (0.00s)\n    got \"ok\", want \"retry failed; dial tcp 127.0.0.1:1: connect: operation not permitted\"\nFAIL\texample.com/pkg\t0.01s\n",
+				want:   false,
+			},
+			{
+				name:   "F-026 multi-line expected block stays stripped",
+				output: "--- FAIL: TestWantMultiline (0.00s)\n    expected:\n        dial tcp 127.0.0.1:1: connect: operation not permitted\n    actual:\n        nil\nFAIL\texample.com/pkg\t0.01s\n",
 				want:   false,
 			},
 			{
@@ -905,15 +935,25 @@ func TestReplyRunnerHolisticFinalRegressions(t *testing.T) {
 		if envReason != "changed_tests timed out" {
 			t.Fatalf("expected timeout reason, got %q", envReason)
 		}
+
+		// F-032: external cancellation must report canceled, not timed out.
+		cancelCtx, cancelNow := context.WithCancel(t.Context())
+		cancelNow()
+		cResults, cHard, cEnv, cReason := runReplyLayers(cancelCtx, t.TempDir(), os.Environ(), false, layers)
+		if cHard || !cEnv || cReason != "changed_tests canceled" {
+			t.Fatalf("expected canceled reason, got hard=%v env=%v reason=%q results=%+v", cHard, cEnv, cReason, cResults)
+		}
 	})
 
 	t.Run("F-019 rust workspace root does not fall back and emits Layer 1 changed_tests", func(t *testing.T) {
 		tmp := t.TempDir()
 		for rel, content := range map[string]string{
-			"Cargo.toml":       "[workspace]\nmembers = [\"a\"]\n",
+			"Cargo.toml":       "[workspace]\nmembers = [\"a\", \"b\"]\n",
 			"a/Cargo.toml":     "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n",
-			"a/src/lib.rs":     "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn test_add() {\n        assert_eq!(super::add(1, 2), 3);\n    }\n}\n",
+			"a/src/lib.rs":     "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    #[tokio::test(\n        flavor = \"multi_thread\"\n    )]\n    async fn test_add() {\n        let s = \"}\";\n        let _ = s;\n        assert_eq!(super::add(1, 2), 3);\n    }\n}\n",
 			"a/tests/smoke.rs": "#[test]\nfn smoke() {\n    assert!(true);\n}\n",
+			"b/Cargo.toml":     "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n",
+			"b/src/main.rs":    "fn main() {}\n\n#[test]\nfn test_bin() {\n    assert!(true);\n}\n",
 		} {
 			full := filepath.Join(tmp, filepath.FromSlash(rel))
 			if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
@@ -937,8 +977,9 @@ func TestReplyRunnerHolisticFinalRegressions(t *testing.T) {
 		t.Setenv("PATH", fakeBin)
 
 		diff := "diff --git a/a/tests/smoke.rs b/a/tests/smoke.rs\n+++ b/a/tests/smoke.rs\n@@ -1,4 +1,4 @@\n+#[test]\n" +
-			"diff --git a/a/src/lib.rs b/a/src/lib.rs\n+++ b/a/src/lib.rs\n@@ -5,3 +5,3 @@\n+    fn test_add() {\n"
-		specs, missing := buildRustReplySpecs(tmp, []string{"a/src/lib.rs", "a/tests/smoke.rs"}, diff)
+			"diff --git a/a/src/lib.rs b/a/src/lib.rs\n+++ b/a/src/lib.rs\n@@ -10,2 +10,2 @@\n+        assert_eq!(super::add(1, 2), 3);\n" +
+			"diff --git a/b/src/main.rs b/b/src/main.rs\n+++ b/b/src/main.rs\n@@ -3,3 +3,3 @@\n+fn test_bin() {\n"
+		specs, missing := buildRustReplySpecs(tmp, []string{"a/src/lib.rs", "a/tests/smoke.rs", "b/src/main.rs"}, diff)
 		if missing != "" {
 			t.Fatalf("unexpected missing runner: %q", missing)
 		}
@@ -948,24 +989,35 @@ func TestReplyRunnerHolisticFinalRegressions(t *testing.T) {
 		}
 		for _, want := range []string{
 			"changed_tests:cargo test -p crate_a --test smoke",
-			"changed_tests:cargo test -p crate_a --lib -- test_add",
-			"impacted_packages:cargo test -p crate_a --tests",
+			"changed_tests:cargo test -p crate_a --tests -- test_add",
+			"changed_tests:cargo test -p crate_b --tests -- test_bin",
+			"impacted_packages:cargo test -p crate_a -p crate_b --tests",
 		} {
 			if !slices.Contains(labels, want) {
 				t.Fatalf("missing expected rust spec %q in %v", want, labels)
 			}
+		}
+		// F-030: async_std inline test marker must satisfy DiffTouchesTests.
+		if !DiffTouchesTests("diff --git a/a/src/lib.rs b/a/src/lib.rs\n+++ b/a/src/lib.rs\n+#[async_std::test]\n") {
+			t.Fatal("expected #[async_std::test] to satisfy DiffTouchesTests")
 		}
 	})
 
 	t.Run("F-020 verification.env cannot override reserved isolation vars", func(t *testing.T) {
 		tmp := t.TempDir()
 		env := buildIsolatedEnv(t.Context(), tmp, map[string]string{
-			"GOCACHE":     "/evil/gocache",
-			"HOME":        "/evil/home",
-			"TMPDIR":      "/evil/tmp",
-			"GOPROXY":     "https://example.com",
-			"CI":          "0",
-			"CUSTOM_FLAG": "allowed",
+			"GOCACHE":        "/evil/gocache",
+			"HOME":           "/evil/home",
+			"TMPDIR":         "/evil/tmp",
+			"TEMP":           "/evil/temp",
+			"TMP":            "/evil/tmp2",
+			"USERPROFILE":    "/evil/profile",
+			"LOCALAPPDATA":   "/evil/localappdata",
+			"APPDATA":        "/evil/appdata",
+			"XDG_CACHE_HOME": "/evil/xdg",
+			"GOPROXY":        "https://example.com",
+			"CI":             "0",
+			"CUSTOM_FLAG":    "allowed",
 		}, false)
 		envMap := make(map[string]string, len(env))
 		for _, kv := range env {
@@ -979,7 +1031,13 @@ func TestReplyRunnerHolisticFinalRegressions(t *testing.T) {
 		}
 		if envMap["GOCACHE"] != filepath.Join(tmp, ".cr-gocache") ||
 			envMap["HOME"] != filepath.Join(tmp, ".cr-home") ||
+			envMap["USERPROFILE"] != filepath.Join(tmp, ".cr-home") ||
 			envMap["TMPDIR"] != filepath.Join(tmp, ".cr-tmp") ||
+			envMap["TEMP"] != filepath.Join(tmp, ".cr-tmp") ||
+			envMap["TMP"] != filepath.Join(tmp, ".cr-tmp") ||
+			envMap["LOCALAPPDATA"] != filepath.Join(tmp, ".cr-localappdata") ||
+			envMap["APPDATA"] != filepath.Join(tmp, ".cr-appdata") ||
+			envMap["XDG_CACHE_HOME"] != filepath.Join(tmp, ".cr-xdg-cache") ||
 			envMap["GOPROXY"] != "off" ||
 			envMap["CI"] != "1" {
 			t.Fatalf("reserved isolation var was overwritten: %+v", envMap)
@@ -1067,6 +1125,46 @@ func TestReplyRunnerHolisticFinalRegressions(t *testing.T) {
 		if missingOut.Status != reviewer.ReplyVerifyEnvUnavailable || !missingOut.EnvUnavailable ||
 			len(missingOut.Layers) != 1 || !strings.Contains(missingOut.Report, "pytest") {
 			t.Fatalf("unexpected missingRunnerOutcome: %+v", missingOut)
+		}
+
+		// F-037: missing sh (explicit_test_cmd) or go binary must surface in missingRunners (env_unavailable).
+		shSpecs, shMissing := buildReplyTestLayers(tmp, &reviewer.ReplyVerificationRequest{
+			Config: config.VerificationConfig{TestCmd: "echo ok"},
+		})
+		if len(shSpecs) != 0 || !slices.Equal(shMissing, []string{"sh"}) {
+			t.Fatalf("expected missing sh, got specs=%+v missing=%v", shSpecs, shMissing)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, "go.mod"), []byte("module example.com/m\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(tmp, "a_test.go"), []byte("package m\n"), 0o600); err != nil {
+			t.Fatalf("write a_test.go: %v", err)
+		}
+		goSpecs, goMissing := buildReplyTestLayers(tmp, &reviewer.ReplyVerificationRequest{
+			ChangedFiles: []string{"a_test.go"},
+		})
+		if len(goSpecs) != 0 || !slices.Equal(goMissing, []string{"go"}) {
+			t.Fatalf("expected missing go, got specs=%+v missing=%v", goSpecs, goMissing)
+		}
+	})
+
+	t.Run("F-040 FormatReplyVerificationBlock prioritizes failing layers before truncation", func(t *testing.T) {
+		out := reviewer.ReplyVerificationOutcome{
+			Status:      reviewer.ReplyVerifyFailed,
+			HardFailure: true,
+			Layers: []reviewer.ReplyTestLayerResult{
+				{Layer: "changed_tests", Command: "pass-1", ExitCode: 0, Output: strings.Repeat("p1\n", 2000)},
+				{Layer: "changed_tests", Command: "pass-2", ExitCode: 0, Output: strings.Repeat("p2\n", 2000)},
+				{Layer: "changed_tests", Command: "pass-3", ExitCode: 0, Output: strings.Repeat("p3\n", 2000)},
+				{Layer: "impacted_packages", Command: "fail-last", ExitCode: 1, Output: "FAILED_MARKER_XYZ"},
+			},
+		}
+		rendered := FormatReplyVerificationBlock(&out)
+		if len(rendered) > maxReplyReportBytes {
+			t.Fatalf("rendered len = %d > %d", len(rendered), maxReplyReportBytes)
+		}
+		if !strings.Contains(rendered, "fail-last") || !strings.Contains(rendered, "FAILED_MARKER_XYZ") {
+			t.Fatalf("expected trailing failing layer preserved before 16 KiB truncation, got:\n%s", rendered[:min(len(rendered), 400)])
 		}
 	})
 }

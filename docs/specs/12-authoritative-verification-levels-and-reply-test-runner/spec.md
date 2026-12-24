@@ -21,10 +21,10 @@
   - 统一由 `protocol.NormalizeVerification` 强约束派生 `requires_verification = (verification_level != "none")`；兼容旧版 `session.json` 或缺失枚举的载荷（`requires_verification: true` → `"existing_checks"`，`false` → `"none"`）。
 - **`cr reply` 确定性两层窄范围实证测试预跑器（`0` 额外 LLM 往返）**：
   - `Lead Reviewer` Round 2 维持 `repo-read-only`（保留 `ResumeToken` 连续性与严格 JSON 输出）；
-  - 在调 `Lead Reviewer` 前，当未开启 `--no-exec-verify`、配置中 `verification` 透镜启用且本轮存在 `verification_level != "none"` 的符合条件 `action: "fix"` 响应（或 `IsFinalCheck`）时，`internal/verify` 将最新 `TreeSHA` 物化至 `/tmp/cr-verify-*`（隔离 `HOME`/`TMPDIR`、`CI=1`、无外网、`procgroup` 进程组清理、`GOCACHE` 只读自动回退 `<tmpDir>/.gocache`，复用 `verification.timeout` 默认 `300s`，绝不执行未授信的 `ReplyPayload` shell 字符串）：
+  - 在调 `Lead Reviewer` 前，当未开启 `--no-exec-verify`、配置中 `verification` 透镜启用且本轮存在 `verification_level != "none"` 的符合条件 `action: "fix"` 响应（或 `IsFinalCheck`）时，`internal/verify` 将最新 `TreeSHA` 物化至 `/tmp/cr-verify-*`（隔离 `HOME`/`TMPDIR`/`XDG_CACHE_HOME`/`GOCACHE` 至 `<tmpDir>/.cr-*`、`CI=1`、无外网、`procgroup` 进程组清理，复用 `verification.timeout` 默认 `300s`，绝不执行未授信的 `ReplyPayload` shell 字符串）：
     - 若配置了 `verification.test_cmd`，执行该显式命令；
     - 否则执行两层窄范围命令：**Layer 1 (`changed_tests`)**（对 Go 改动 `*_test.go` 用 `go/parser` 做函数行区间相交，精准识别新增 `func TestXxx` 与并入既有表驱动 `func TestYyy` 的新用例；并支持 Python/Rust 改动测试）与 **Layer 2 (`impacted_packages`)**（仅跑受影响包，绝不默认全仓 `go test ./...`）。
-  - 按 `--- FAIL:` 区块识别沙箱/基础设施错误（`operation not permitted`、`network is unreachable`、Docker/DB 离线等）归类为 `env_unavailable`，避免环境限制误杀正确修复或掩盖同包真实逻辑失败。
+  - 按 `--- FAIL:` 区块识别沙箱/基础设施错误（`operation not permitted`、`network is unreachable`、`no route to host`、`can't assign requested address`、Docker daemon 离线、DNS 解析失败及对应 errno `1|49|51|101|113`；刻意排除泛化的 `permission denied`/`read-only file system`/`connection refused`/`os error 61` 以免掩盖真实失败）归类为 `env_unavailable`，避免环境限制误杀正确修复或掩盖同包真实逻辑失败。
   - 将受控 `<= 16 KiB` UTF-8 安全实测输出渲染为 `<cr_empirical_test_run>` 注入 `Lead Reviewer` Round 2 Prompt。
 - **后置确定性钳制 + 多轮 `opened_round` 连续性**：
   - 记录 `Finding.opened_round`；计算 `FindingTestTouched[findingID]` 覆盖 **`RoundTreeSHAs[opened_round-1] .. curTreeSHA` 累计 Diff**（因此第 2 轮补了测试被判 `partial`、第 3 轮仅修生产代码时，依然能识别并执行第 2 轮补的测试）。

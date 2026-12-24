@@ -14,7 +14,7 @@ import (
 const (
 	lockfileFailImmediately = 0x00000001
 	lockfileExclusiveLock   = 0x00000002
-	errorLockViolation      = syscall.Errno(33)
+	errLockViolation        = syscall.Errno(33)
 )
 
 var (
@@ -29,7 +29,6 @@ func lockExclusiveNB(f *os.File) error {
 		return errors.New("lock file handle overflow")
 	}
 	var overlapped syscall.Overlapped
-	//nolint:gosec // LockFileEx requires passing the OVERLAPPED pointer to the Win32 API.
 	r1, _, callErr := procLockFileEx.Call(
 		fd,
 		lockfileExclusiveLock|lockfileFailImmediately,
@@ -41,10 +40,10 @@ func lockExclusiveNB(f *os.File) error {
 	if r1 != 0 {
 		return nil
 	}
-	if errors.Is(callErr, errorLockViolation) {
+	if errors.Is(callErr, errLockViolation) {
 		return ErrLocked
 	}
-	if callErr == syscall.Errno(0) {
+	if errors.Is(callErr, syscall.Errno(0)) {
 		callErr = syscall.EINVAL
 	}
 	return fmt.Errorf("LockFileEx: %w", callErr)
@@ -56,7 +55,6 @@ func unlockFile(f *os.File) error {
 		return nil
 	}
 	var overlapped syscall.Overlapped
-	//nolint:gosec // UnlockFileEx requires passing the OVERLAPPED pointer to the Win32 API.
 	r1, _, callErr := procUnlockFileEx.Call(
 		fd,
 		0,
@@ -67,7 +65,7 @@ func unlockFile(f *os.File) error {
 	if r1 != 0 {
 		return nil
 	}
-	if callErr == syscall.Errno(0) {
+	if errors.Is(callErr, syscall.Errno(0)) {
 		callErr = syscall.EINVAL
 	}
 	return fmt.Errorf("UnlockFileEx: %w", callErr)

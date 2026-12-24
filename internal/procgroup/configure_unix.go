@@ -7,18 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
-	"time"
 )
 
-// Configure places cmd in its own process group, installs a Cancel handler
-// that sends SIGKILL to the entire process group (-pid), and sets WaitDelay.
-func Configure(cmd *exec.Cmd, waitDelay time.Duration) {
-	if cmd == nil {
-		return
-	}
-	if waitDelay <= 0 {
-		waitDelay = DefaultWaitDelay
-	}
+func configurePlatform(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		proc := cmd.Process
@@ -33,5 +24,4 @@ func Configure(cmd *exec.Cmd, waitDelay time.Duration) {
 		}
 		return nil
 	}
-	cmd.WaitDelay = waitDelay
 }
