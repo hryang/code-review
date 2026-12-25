@@ -39,6 +39,8 @@ const (
 	DefaultLeadTimeout = 600 * time.Second
 	// DefaultLensTimeout is the default timeout for Review Lens invocations.
 	DefaultLensTimeout = 300 * time.Second
+	// DefaultArchitectureTimeout is the default timeout for the architecture Review Lens.
+	DefaultArchitectureTimeout = 600 * time.Second
 	// DefaultVerificationTimeout is the default timeout for verification commands.
 	DefaultVerificationTimeout = 300 * time.Second
 	// DefaultRunner is the default external Agent CLI runner.
@@ -47,6 +49,8 @@ const (
 	DefaultLeadModel = "gemini-4-carbon-high"
 	// DefaultLensModel is the default model for skill Review Lenses when using DefaultRunner ("agy").
 	DefaultLensModel = "gemini-helium-high"
+	// DefaultArchitectureModel is the default model for the architecture Review Lens when using DefaultRunner ("agy").
+	DefaultArchitectureModel = "gemini-4-carbon-high"
 	// DefaultTelemetryMaxFileBytes rotates telemetry JSONL files at 20 MiB.
 	DefaultTelemetryMaxFileBytes = 20971520
 )
@@ -236,8 +240,8 @@ func Default() Config {
 				Always:      false,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
-				Model:       DefaultLensModel,
-				Timeout:     Duration(DefaultLensTimeout),
+				Model:       DefaultArchitectureModel,
+				Timeout:     Duration(DefaultArchitectureTimeout),
 			},
 			"correctness": {
 				Enabled:     true,
@@ -499,6 +503,14 @@ type ModelPatchInput struct {
 	HasCommand bool
 }
 
+// DefaultLensModelForID returns the built-in DefaultRunner ("agy") model for lens id.
+func DefaultLensModelForID(id string) string {
+	if id == "architecture" {
+		return DefaultArchitectureModel
+	}
+	return DefaultLensModel
+}
+
 // DefaultModelForRunner returns fallbackModel when runnerName equals DefaultRunner
 // and hasCommand is false, or "" otherwise.
 func DefaultModelForRunner(runnerName, fallbackModel string, hasCommand bool) string {
@@ -563,12 +575,12 @@ func mergeLenses(dst map[string]LensConfig, src map[string]*lensConfigPatch) {
 				Timeout:     Duration(DefaultLensTimeout),
 			}
 		}
-		applyLensPatch(&base, patch)
+		applyLensPatch(id, &base, patch)
 		dst[id] = base
 	}
 }
 
-func applyLensPatch(dst *LensConfig, src *lensConfigPatch) {
+func applyLensPatch(id string, dst *LensConfig, src *lensConfigPatch) {
 	if src.Enabled != nil {
 		dst.Enabled = *src.Enabled
 	}
@@ -587,13 +599,13 @@ func applyLensPatch(dst *LensConfig, src *lensConfigPatch) {
 	if src.SandboxMode != nil {
 		dst.SandboxMode = *src.SandboxMode
 	}
-	applyLensExecutionPatch(dst, src)
+	applyLensExecutionPatch(id, dst, src)
 	if src.Timeout != nil {
 		dst.Timeout = *src.Timeout
 	}
 }
 
-func applyLensExecutionPatch(dst *LensConfig, src *lensConfigPatch) {
+func applyLensExecutionPatch(id string, dst *LensConfig, src *lensConfigPatch) {
 	hadCmd := len(dst.Command) > 0
 	if src.Command != nil {
 		dst.Command = append([]string{}, (*src.Command)...)
@@ -604,7 +616,7 @@ func applyLensExecutionPatch(dst *LensConfig, src *lensConfigPatch) {
 		PrevModel:  dst.Model,
 		NewRunner:  src.Runner,
 		NewModel:   src.Model,
-		DefaultFor: DefaultLensModel,
+		DefaultFor: DefaultLensModelForID(id),
 		HadCommand: hadCmd,
 		HasCommand: hasCmd,
 	})

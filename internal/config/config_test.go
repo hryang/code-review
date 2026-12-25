@@ -55,8 +55,17 @@ func TestDefaultConfig(t *testing.T) {
 			t.Errorf("missing default lens %q", id)
 			continue
 		}
-		if l.Runner != "agy" || l.Model != DefaultLensModel {
-			t.Errorf("default lens %q runner/model = %q/%q, want agy/%q", id, l.Runner, l.Model, DefaultLensModel)
+		wantModel := DefaultLensModelForID(id)
+		wantTimeout := 300 * time.Second
+		if id == "architecture" {
+			wantModel = "gemini-4-carbon-high"
+			wantTimeout = 600 * time.Second
+		}
+		if l.Runner != "agy" || l.Model != wantModel {
+			t.Errorf("default lens %q runner/model = %q/%q, want agy/%q", id, l.Runner, l.Model, wantModel)
+		}
+		if l.Timeout.Std() != wantTimeout {
+			t.Errorf("default lens %q timeout = %s, want %s", id, l.Timeout.Std(), wantTimeout)
 		}
 		if l.Skill != "" {
 			t.Errorf("default lens %q Skill = %q, want empty (vendored default)", id, l.Skill)
@@ -353,6 +362,17 @@ func TestRunnerAwareModelDefaultsAndOverrides(t *testing.T) {
 				spec := cfg.Lenses["spec"]
 				if spec.Runner != "codex" || spec.Model != "" {
 					t.Fatalf("spec = %+v, want codex with empty model", spec)
+				}
+			},
+		},
+		{
+			name: "architecture lens switched to codex without model clears carbon default",
+			yaml: "lenses:\n  architecture:\n    runner: codex\n",
+			checkFunc: func(t *testing.T, cfg Config) {
+				t.Helper()
+				arch := cfg.Lenses["architecture"]
+				if arch.Runner != "codex" || arch.Model != "" {
+					t.Fatalf("architecture = %+v, want codex with empty model", arch)
 				}
 			},
 		},

@@ -41,7 +41,7 @@ flowchart LR
 
 ## Key Capabilities
 
-- **Heterogeneous Built-In Model Routing**: Under the default `agy` Runner, all 7 parallel **Review Lenses** run on fast `gemini-helium-high` (`concurrency: 7`, `300s` timeout), while the stateful **Lead Reviewer** (and `cr learn` distiller) runs on deep-reasoning `gemini-4-carbon-high` (`600s` timeout) for Round 1 synthesis and solo Round 2..N patch, test, and **Rebuttal** verification. Switching `runner` away from `agy` (e.g., `codex`) or configuring a native `command` without `model` automatically clears inherited `agy` model slugs; setting `model: ""` explicitly (in `config.yaml` or `~/.cr/lenses/<id>.md` frontmatter) falls back to the Runner CLI's own default model.
+- **Heterogeneous Built-In Model Routing**: Under the default `agy` Runner, the 6 routine **Review Lenses** and custom `agy` skill lenses run on fast `gemini-helium-high` (`concurrency: 7`, `300s` timeout), while the signal-activated **`architecture`** lens (4-plane falsification) and the stateful **Lead Reviewer** (plus `cr learn` distiller) run on deep-reasoning `gemini-4-carbon-high` (`600s` timeout). Switching `runner` away from `agy` (e.g., `codex`) or configuring a native `command` without `model` automatically clears inherited `agy` model slugs; setting `model: ""` explicitly (in `config.yaml` or `~/.cr/lenses/<id>.md` frontmatter) falls back to the Runner CLI's own default model.
 - **Tracked Batch Review for Large Diffs**: Diffs exceeding `batch_max_files` (`20`) or `batch_max_lines` (`1200`) automatically partition in topological package-DAG order (`package_batch` `1..N`), followed by a cross-package `holistic_final` pass (`spec`, `architecture`, `verification`) with crash-safe checkpoints (`batch_coverage.json`).
 - **Authoritative Verification Levels & Ephemeral Sandbox Runner**: The **Lead Reviewer** assigns `verification_level` (`new_regression_test`, `existing_checks`, or `none`) on every **Finding**, and `cr reply` executes narrow changed tests and impacted packages inside an isolated, networkless `/tmp/cr-verify-*` worktree (`<cr_empirical_test_run>`) before accepting fixes.
 - **Automatic Ephemeral `agy` Conversation Cleanup**: With `session.keep_runner_sessions: false` (default), `cr` automatically deletes one-shot headless conversations (Review Lenses, `cr learn`, `cr doctor --probe-runners`, schema-retry orphans) and retired **Lead Reviewer** conversations upon batch transition or terminal session completion (`APPROVED` / `cr resolve`), leaving interactive user conversations untouched.
@@ -163,7 +163,7 @@ lenses:
     axis_focus: spec
     sandbox_mode: repo-read-only
     runner: agy
-    model: gemini-helium-high         # built-in default for all 7 and custom agy skill lenses; auto-cleared on non-agy runner/command unless set; "" uses CLI default
+    model: gemini-helium-high         # built-in default for the 6 routine and custom agy skill lenses; auto-cleared on non-agy runner/command unless set; "" uses CLI default
     timeout: 300s
     # Optional: opt in to an external skill or custom command (orthogonal)
     # skill: code-review
@@ -173,6 +173,9 @@ lenses:
     always: false
     paths: []
     sandbox_mode: repo-read-only
+    runner: agy
+    model: gemini-4-carbon-high       # built-in default for architecture falsification on agy
+    timeout: 600s
   security:
     enabled: true
     always: false

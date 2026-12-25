@@ -529,12 +529,17 @@ func TestGlobalMarkdownRunnerAwareModelDefaults(t *testing.T) {
 	writeTestFile(t, filepath.Join(crHome, "lenses", "opt_out.md"), "---\nmodel: \"\"\n---\n# Standalone Opt Out\n")
 	writeTestFile(t, filepath.Join(crHome, "lenses", "standards.md"), "---\nmodel: \"\"\n---\n# Standards Opt Out\n")
 	writeTestFile(t, filepath.Join(crHome, "lenses", "correctness.md"), "---\nrunner: agy\nmodel: \"\"\n---\n# Correctness Agy Opt Out\n")
+	writeTestFile(t, filepath.Join(crHome, "lenses", "architecture.md"), "---\nrunner: agy\n---\n# Architecture Agy Default\n")
 
 	cfg := config.Default()
 	corr := cfg.Lenses["correctness"]
 	corr.Runner = "codex"
 	corr.Model = "o3"
 	cfg.Lenses["correctness"] = corr
+	arch := cfg.Lenses["architecture"]
+	arch.Runner = "codex"
+	arch.Model = "o3"
+	cfg.Lenses["architecture"] = arch
 
 	lenses, err := ResolveAll(repoRoot, homeDir, crHome, &cfg)
 	if err != nil {
@@ -559,6 +564,9 @@ func TestGlobalMarkdownRunnerAwareModelDefaults(t *testing.T) {
 	}
 	if got := byID["correctness"]; got.Runner != config.DefaultRunner || got.Model != "" {
 		t.Errorf("correctness codex->agy opt-out runner/model = %q/%q, want %q/\"\"", got.Runner, got.Model, config.DefaultRunner)
+	}
+	if got := byID["architecture"]; got.Runner != config.DefaultRunner || got.Model != config.DefaultArchitectureModel {
+		t.Errorf("architecture codex->agy default runner/model = %q/%q, want %q/%q", got.Runner, got.Model, config.DefaultRunner, config.DefaultArchitectureModel)
 	}
 
 	// Switching runner to agy on a native command lens with omitted model must keep Model empty.

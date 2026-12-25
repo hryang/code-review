@@ -81,7 +81,7 @@ lenses:
     axis_focus: spec                  # spec | standards（多子轴 Skill 专用）
     sandbox_mode: repo-read-only
     runner: agy
-    model: gemini-helium-high         # 所有内置与自定义 agy 技能 Lens 均默认 gemini-helium-high；切换非 agy runner 或配置 command 且未显式配 model 时自动清空；显式设 ""（含 ~/.cr/lenses/<id>.md frontmatter）则沿用 Runner CLI 默认模型
+    model: gemini-helium-high         # 其余 6 路内置与自定义 agy 技能 Lens 默认 gemini-helium-high；切换非 agy runner 或配置 command 且未显式配 model 时自动清空；显式设 ""（含 ~/.cr/lenses/<id>.md frontmatter）则沿用 Runner CLI 默认模型
     timeout: 300s
     # 默认使用内置静态去壳 vendored 基线（若存在 ~/.cr/lenses/<id>.md 则优先加载）。
     # skill 与 command 两个维度完全正交，可独立或组合配置：
@@ -92,7 +92,9 @@ lenses:
     always: false                     # false 时基于 4 类确定性结构信号自动激活
     paths: []
     sandbox_mode: repo-read-only
-    timeout: 300s
+    runner: agy
+    model: gemini-4-carbon-high       # architecture 透镜在 agy 下内置默认（四平面深层证伪）
+    timeout: 600s
   security:
     enabled: true
     always: false                     # false 时仅在命中 paths 敏感 Glob 时激活

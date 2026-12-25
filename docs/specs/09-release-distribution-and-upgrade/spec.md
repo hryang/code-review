@@ -30,7 +30,7 @@
 
 - **构建期版本元数据与 `cr version [--json]`**：
   - 在 `internal/cli` 将 `Version` 改为包级变量：
-    - `Version = "0.2.0-dev"`
+    - `Version = "0.2.1-dev"`
     - `Commit = "unknown"`
     - `BuildDate = "unknown"`
   - GoReleaser 通过 `-ldflags "-s -w -X github.com/hryang/code-review/internal/cli.Version={{.Version}} -X github.com/hryang/code-review/internal/cli.Commit={{.ShortCommit}} -X github.com/hryang/code-review/internal/cli.BuildDate={{.Date}}"` 注入；

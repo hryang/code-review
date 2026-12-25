@@ -1,6 +1,6 @@
 {
   "name": "@hryang/cr",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Thin npm launcher for the cr static binary (multi-lens, multi-round local code review CLI)",
   "license": "MIT",
   "repository": {
