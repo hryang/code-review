@@ -24,13 +24,13 @@
 2. 作为仓库维护者，我希望推送 `vX.Y.Z` Git Tag 后由 GoReleaser 自动编译 6 组平台架构的 `CGO_ENABLED=0` 静态二进制归档、注入精确 `Version`/`Commit`/`BuildDate` 元数据、生成 `checksums.txt` 并发布至 GitHub Releases（并在外部 Tap 仓库与密钥就绪后启用 Homebrew Tap 发布）。
 3. 作为非 Go 环境开发者，我希望运行 `install.sh` 或安装 npm 薄壳包即可在不安装 Go 工具链的前提下完成校验安装，并立即运行 `cr skill setup` 挂载 `/cr`。
 4. 作为已安装 `cr` 的开发者，我希望先运行 `cr upgrade --check [--json]` 确认是否有新版本（不下载二进制），再运行 `cr upgrade`（支持 `--version vX.Y.Z` 与 `--force`）自动校验 SHA-256 并安全原子升级本地 `cr` 二进制；若校验和不匹配或下载中断，原可执行文件必须完好无损。
-5. 作为首次访问仓库的开发者，我希望在根目录 `README.md` 一眼看懂 `cr` 的多轮隔离架构、零写入仓库承诺（状态全在 `~/.cr/`）、安装方式、核心命令、6 路内置 **Review Lens** 及许可证来源与 `config.yaml` 示例。
+5. 作为首次访问仓库的开发者，我希望在根目录 `README.md` 一眼看懂 `cr` 的多轮隔离架构、零写入仓库承诺（状态全在 `~/.cr/`）、安装方式、核心命令、7 路内置 **Review Lens** 及许可证来源与 `config.yaml` 示例。
 
 ## Implementation Decisions
 
 - **构建期版本元数据与 `cr version [--json]`**：
   - 在 `internal/cli` 将 `Version` 改为包级变量：
-    - `Version = "0.1.0-dev"`
+    - `Version = "0.2.0-dev"`
     - `Commit = "unknown"`
     - `BuildDate = "unknown"`
   - GoReleaser 通过 `-ldflags "-s -w -X github.com/hryang/code-review/internal/cli.Version={{.Version}} -X github.com/hryang/code-review/internal/cli.Commit={{.ShortCommit}} -X github.com/hryang/code-review/internal/cli.BuildDate={{.Date}}"` 注入；
@@ -57,7 +57,7 @@
   - `.github/workflows/release.yml`：仅在 `v*` Tag 触发，先跑 `make check` 再运行 `goreleaser release --clean`。
   - `scripts/install.sh`（POSIX `sh`）：支持 `CR_VERSION`、`CR_REPO`、`CR_INSTALL_DIR`（默认 `$HOME/.local/bin`）与 `CR_BASE_URL`（离线测试用），优先使用 `sha256sum`（回退 `shasum -a 256`）强校验后再解包并原子安装 `cr`，末尾打印 `cr skill setup` 下一步指引。
   - `packaging/npm/`：轻量 npm 壳包模板（`package.json`、`bin/cr.js`、`README.md`），运行时转发至对应平台静态二进制。
-  - `README.md`：包含项目定位、Mermaid 核心工作流图、零写仓 `~/.cr/` 目录说明与 `--config <path>`、多渠道安装、`cr skill setup` 与 `/cr` 接入、`cr start/reply/status/resolve/learn/lens/stats/doctor/eval/upgrade` 命令速查表、6 路内置 SOTA **Review Lens** 及上游许可证署名、最小 `config.yaml` 示例及 `make check` 开发贡献指引。
+  - `README.md`：包含项目定位、Mermaid 核心工作流图、零写仓 `~/.cr/` 目录说明与 `--config <path>`、多渠道安装、`cr skill setup` 与 `/cr` 接入、`cr start/reply/status/resolve/learn/lens/stats/doctor/eval/upgrade` 命令速查表、7 路内置 SOTA **Review Lens** 及上游许可证署名、最小 `config.yaml` 示例及 `make check` 开发贡献指引。
 
 - **语义退出码**：
   - `0`：检查完成（含已是最新版本）或升级成功；
