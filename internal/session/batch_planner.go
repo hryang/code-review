@@ -1,19 +1,13 @@
 package session
 
 import (
-	"encoding/json"
 	"fmt"
-	"go/parser"
-	"go/token"
-	"os"
 	"path"
-	"path/filepath"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/depgraph"
 )
 
 const (
@@ -22,9 +16,6 @@ const (
 )
 
 var (
-	jsImportPattern   = regexp.MustCompile(`(?m)(?:(?:import|export)\s+(?:[^'"]*from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)|import\(\s*['"]([^'"]+)['"]\s*\))`)
-	pyRelImpPattern   = regexp.MustCompile(`(?m)^from\s+(\.+[a-zA-Z0-9_.]*)\s+import\b`)
-	rustCratePattern  = regexp.MustCompile(`(?m)\buse\s+crate::([a-zA-Z0-9_]+)`)
 	tier0DocBasenames = map[string]bool{
 		"glossary.md":         true,
 		"coding_standards.md": true,
@@ -238,464 +229,14 @@ func classifyPathTier(relPath string) int {
 	return 1
 }
 
-// buildSourcePackageOrder executes Tarjan SCC condensation + Kahn bottom-up peel
-// across ALL source packages without any truncation cap.
+// buildSourcePackageOrder delegates to depgraph.BuildGraph for Tarjan SCC
+// condensation + Kahn bottom-up peel across ALL source packages without truncation.
 func buildSourcePackageOrder(repoRoot string, srcDirSet map[string]bool, plan *BatchPlan) []string {
-	if len(srcDirSet) == 0 {
-		return nil
-	}
-	dirs := make([]string, 0, len(srcDirSet))
-	for d := range srcDirSet {
-		dirs = append(dirs, d)
-	}
-	slices.Sort(dirs)
-
-	modPath := readGoModName(repoRoot)
-	tsAliases := readTSPathAliases(repoRoot)
-	deps := make(map[string][]string, len(dirs))
-	revDeps := make(map[string][]string, len(dirs))
-	inDegree := make(map[string]int, len(dirs))
-	outDegree := make(map[string]int, len(dirs))
-
-	for _, dir := range dirs {
-		rawDeps := scanDirIntraRepoDeps(repoRoot, dir, modPath, tsAliases, srcDirSet)
-		deps[dir] = rawDeps
-		outDegree[dir] = len(rawDeps)
-		for _, dep := range rawDeps {
-			revDeps[dep] = append(revDeps[dep], dir)
-			inDegree[dep]++
-		}
-	}
-	for dep := range revDeps {
-		slices.Sort(revDeps[dep])
-	}
-	plan.PkgDeps = deps
-	plan.PkgRevDep = revDeps
-
-	for _, dir := range dirs {
-		if inDegree[dir] > 0 && outDegree[dir] == 0 {
-			plan.IsLeafPkg[dir] = true
-		}
-	}
-
-	sccs := tarjanSCC(dirs, deps)
-	return kahnBottomUpOrder(sccs, deps, inDegree)
-}
-
-func kahnBottomUpOrder(sccs [][]string, deps map[string][]string, inDegree map[string]int) []string {
-	sccOf := make(map[string]int)
-	for id, comp := range sccs {
-		for _, d := range comp {
-			sccOf[d] = id
-		}
-	}
-
-	// Build condensed DAG: remOut[sccA] = count of distinct SCCs that sccA depends on (not yet emitted).
-	sccDeps := make([]map[int]bool, len(sccs))
-	sccRev := make([][]int, len(sccs))
-	sccIn := make([]int, len(sccs))
-	sccName := make([]string, len(sccs))
-	for id, comp := range sccs {
-		slices.Sort(comp)
-		sccName[id] = comp[0]
-		sccDeps[id] = make(map[int]bool)
-		for _, d := range comp {
-			sccIn[id] += inDegree[d]
-		}
-	}
-	remOut, ready := buildCondensedDAG(sccs, deps, sccOf, sccDeps, sccRev)
-	ordered := make([]string, 0, len(sccOf))
-	for len(ready) > 0 {
-		// Tie-breaker strictly among ready SCCs (remaining_out_degree == 0): (in_degree DESC, dir ASC).
-		slices.SortFunc(ready, func(a, b int) int {
-			if sccIn[a] != sccIn[b] {
-				return sccIn[b] - sccIn[a]
-			}
-			return strings.Compare(sccName[a], sccName[b])
-		})
-		cur := ready[0]
-		ready = ready[1:]
-		ordered = append(ordered, sccs[cur]...)
-		for _, parent := range sccRev[cur] {
-			remOut[parent]--
-			if remOut[parent] == 0 {
-				ready = append(ready, parent)
-			}
-		}
-	}
-	return ordered
-}
-
-func buildCondensedDAG(sccs [][]string, deps map[string][]string, sccOf map[string]int, sccDeps []map[int]bool, sccRev [][]int) (remOut, ready []int) {
-	for id, comp := range sccs {
-		for _, d := range comp {
-			for _, target := range deps[d] {
-				tid := sccOf[target]
-				if tid != id && !sccDeps[id][tid] {
-					sccDeps[id][tid] = true
-					sccRev[tid] = append(sccRev[tid], id)
-				}
-			}
-		}
-	}
-	remOut = make([]int, len(sccs))
-	ready = make([]int, 0, len(sccs))
-	for id := range sccs {
-		remOut[id] = len(sccDeps[id])
-		if remOut[id] == 0 {
-			ready = append(ready, id)
-		}
-	}
-	return remOut, ready
-}
-
-func tarjanSCC(nodes []string, adj map[string][]string) [][]string {
-	index := 0
-	indices := make(map[string]int, len(nodes))
-	lowlink := make(map[string]int, len(nodes))
-	onStack := make(map[string]bool, len(nodes))
-	var stack []string
-	sccs := make([][]string, 0)
-
-	var strongConnect func(v string)
-	strongConnect = func(v string) {
-		indices[v] = index
-		lowlink[v] = index
-		index++
-		stack = append(stack, v)
-		onStack[v] = true
-
-		for _, w := range adj[v] {
-			if _, visited := indices[w]; !visited {
-				strongConnect(w)
-				if lowlink[w] < lowlink[v] {
-					lowlink[v] = lowlink[w]
-				}
-			} else if onStack[w] && indices[w] < lowlink[v] {
-				lowlink[v] = indices[w]
-			}
-		}
-
-		if lowlink[v] == indices[v] {
-			var comp []string
-			for {
-				w := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				onStack[w] = false
-				comp = append(comp, w)
-				if w == v {
-					break
-				}
-			}
-			sccs = append(sccs, comp)
-		}
-	}
-
-	for _, n := range nodes {
-		if _, visited := indices[n]; !visited {
-			strongConnect(n)
-		}
-	}
-	return sccs
-}
-
-func scanDirIntraRepoDeps(repoRoot, relDir, modPath string, tsAliases map[string]string, known map[string]bool) []string {
-	if strings.TrimSpace(repoRoot) == "" {
-		return nil
-	}
-	fullDir := filepath.Join(filepath.Clean(repoRoot), filepath.FromSlash(relDir))
-	entries, err := os.ReadDir(fullDir)
-	if err != nil {
-		return nil
-	}
-
-	fset := token.NewFileSet()
-	seen := make(map[string]bool)
-	add := func(target string) {
-		norm := strings.TrimPrefix(path.Clean(target), "./")
-		if norm != relDir && known[norm] && !seen[norm] {
-			seen[norm] = true
-		}
-	}
-
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		lower := strings.ToLower(name)
-		filePath := filepath.Join(fullDir, name)
-		switch {
-		case strings.HasSuffix(lower, ".go") && !strings.HasSuffix(lower, "_test.go"):
-			scanGoImports(fset, filePath, modPath, add)
-		case strings.HasSuffix(lower, ".ts") || strings.HasSuffix(lower, ".tsx") || strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".jsx"):
-			scanJSImports(filePath, relDir, tsAliases, known, add)
-		case strings.HasSuffix(lower, ".py"):
-			scanPyImports(filePath, relDir, add)
-		case strings.HasSuffix(lower, ".rs"):
-			scanRustImports(filePath, known, add)
-		}
-	}
-
-	deps := make([]string, 0, len(seen))
-	for d := range seen {
-		deps = append(deps, d)
-	}
-	slices.Sort(deps)
-	return deps
-}
-
-func scanGoImports(fset *token.FileSet, filePath, modPath string, add func(string)) {
-	if modPath == "" {
-		return
-	}
-	parsed, err := parser.ParseFile(fset, filePath, nil, parser.ImportsOnly)
-	if err != nil {
-		return
-	}
-	for _, imp := range parsed.Imports {
-		val, unqErr := strconv.Unquote(imp.Path.Value)
-		if unqErr != nil {
-			continue
-		}
-		if after, ok := strings.CutPrefix(val, modPath+"/"); ok {
-			add(after)
-		}
-	}
-}
-
-func scanJSImports(filePath, relDir string, tsAliases map[string]string, known map[string]bool, add func(string)) {
-	data, err := os.ReadFile(filepath.Clean(filePath))
-	if err != nil {
-		return
-	}
-	addCand := func(cand string) {
-		norm := strings.TrimPrefix(path.Clean(cand), "./")
-		if known[norm] {
-			add(norm)
-		} else {
-			add(path.Dir(norm))
-		}
-	}
-	for _, m := range jsImportPattern.FindAllStringSubmatch(string(data), -1) {
-		spec := m[1]
-		if spec == "" {
-			spec = m[2]
-		}
-		if spec == "" && len(m) > 3 {
-			spec = m[3]
-		}
-		if spec == "" {
-			continue
-		}
-		if strings.HasPrefix(spec, ".") {
-			addCand(path.Join(relDir, spec))
-			continue
-		}
-		if target, ok := resolveTSAlias(spec, tsAliases); ok {
-			addCand(target)
-		}
-	}
-}
-
-func resolveTSAlias(spec string, aliases map[string]string) (string, bool) {
-	bestPrefix := ""
-	bestTarget := ""
-	for prefix, target := range aliases {
-		if strings.HasPrefix(spec, prefix) && (len(prefix) > len(bestPrefix) || (len(prefix) == len(bestPrefix) && prefix < bestPrefix)) {
-			bestPrefix = prefix
-			bestTarget = target
-		}
-	}
-	if bestPrefix != "" {
-		return path.Join(bestTarget, strings.TrimPrefix(spec, bestPrefix)), true
-	}
-	if after, ok := strings.CutPrefix(spec, "@/"); ok {
-		return path.Join("src", after), true
-	}
-	if after, ok := strings.CutPrefix(spec, "~/"); ok {
-		return path.Join("src", after), true
-	}
-	return "", false
-}
-
-func readTSPathAliases(repoRoot string) map[string]string {
-	if strings.TrimSpace(repoRoot) == "" {
-		return nil
-	}
-	data, err := os.ReadFile(filepath.Clean(filepath.Join(repoRoot, "tsconfig.json")))
-	if err != nil {
-		return nil
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(stripJSONC(data), &raw); err != nil {
-		return nil
-	}
-	co, ok := raw["compilerOptions"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	pathsMap, ok := co["paths"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	out := make(map[string]string, len(pathsMap))
-	for k, v := range pathsMap {
-		arr, ok := v.([]any)
-		if !ok || len(arr) == 0 {
-			continue
-		}
-		first, ok := arr[0].(string)
-		if !ok {
-			continue
-		}
-		prefix := strings.TrimSuffix(k, "*")
-		target := strings.TrimPrefix(strings.TrimSuffix(first, "*"), "./")
-		if prefix != "" && target != "" {
-			out[prefix] = target
-		}
-	}
-	return out
-}
-
-func stripJSONC(src []byte) []byte {
-	var out []byte
-	inStr := false
-	for i := 0; i < len(src); i++ {
-		if inStr {
-			out, i, inStr = consumeJSONStringByte(out, src, i)
-			continue
-		}
-		if src[i] == '"' {
-			inStr = true
-			out = append(out, src[i])
-			continue
-		}
-		if next, skipped := skipJSONComment(src, i); skipped {
-			if src[i+1] == '/' && next < len(src) {
-				out = append(out, '\n')
-			}
-			i = next
-			continue
-		}
-		out = append(out, src[i])
-	}
-	return stripTrailingCommas(out)
-}
-
-func consumeJSONStringByte(out, src []byte, i int) (res []byte, nextIdx int, stillInStr bool) {
-	c := src[i]
-	out = append(out, c)
-	if c == '\\' && i+1 < len(src) {
-		return append(out, src[i+1]), i + 1, true
-	}
-	return out, i, c != '"'
-}
-
-func skipJSONComment(src []byte, i int) (nextIdx int, skipped bool) {
-	if src[i] != '/' || i+1 >= len(src) {
-		return i, false
-	}
-	if src[i+1] == '/' {
-		for i < len(src) && src[i] != '\n' {
-			i++
-		}
-		return i, true
-	}
-	if src[i+1] == '*' {
-		i += 2
-		for i+1 < len(src) && (src[i] != '*' || src[i+1] != '/') {
-			i++
-		}
-		return i + 1, true
-	}
-	return i, false
-}
-
-func stripTrailingCommas(src []byte) []byte {
-	out := make([]byte, 0, len(src))
-	inStr := false
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if inStr {
-			out = append(out, c)
-			if c == '\\' && i+1 < len(src) {
-				i++
-				out = append(out, src[i])
-			} else if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			out = append(out, c)
-			continue
-		}
-		if c == ',' {
-			j := i + 1
-			for j < len(src) && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
-				j++
-			}
-			if j < len(src) && (src[j] == '}' || src[j] == ']') {
-				continue
-			}
-		}
-		out = append(out, c)
-	}
-	return out
-}
-
-func scanPyImports(filePath, relDir string, add func(string)) {
-	data, err := os.ReadFile(filepath.Clean(filePath))
-	if err != nil {
-		return
-	}
-	for _, m := range pyRelImpPattern.FindAllStringSubmatch(string(data), -1) {
-		dots := 0
-		for dots < len(m[1]) && m[1][dots] == '.' {
-			dots++
-		}
-		base := relDir
-		for range dots - 1 {
-			base = path.Dir(base)
-		}
-		rest := strings.ReplaceAll(strings.TrimPrefix(m[1], strings.Repeat(".", dots)), ".", "/")
-		if rest != "" {
-			add(path.Join(base, rest))
-		} else {
-			add(base)
-		}
-	}
-}
-
-func scanRustImports(filePath string, known map[string]bool, add func(string)) {
-	data, err := os.ReadFile(filepath.Clean(filePath))
-	if err != nil {
-		return
-	}
-	for _, m := range rustCratePattern.FindAllStringSubmatch(string(data), -1) {
-		mod := m[1]
-		for k := range known {
-			if path.Base(k) == mod {
-				add(k)
-			}
-		}
-	}
-}
-
-func readGoModName(repoRoot string) string {
-	data, err := os.ReadFile(filepath.Clean(filepath.Join(repoRoot, "go.mod")))
-	if err != nil {
-		return ""
-	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if after, ok := strings.CutPrefix(trimmed, "module "); ok {
-			return strings.TrimSpace(after)
-		}
-	}
-	return ""
+	g := depgraph.BuildGraph(repoRoot, srcDirSet)
+	plan.PkgDeps = g.Deps
+	plan.PkgRevDep = g.RevDeps
+	plan.IsLeafPkg = g.IsLeaf
+	return g.Ordered
 }
 
 // FormatGlobalChangeOverview renders a <= 4,096-byte package-level bird's-eye view.
@@ -796,22 +337,7 @@ func BuildFullPackageGraph(repoRoot string, cleanPaths map[string]bool, pendingB
 }
 
 func foldGlobalOverview(plan *BatchPlan, stats map[string]overviewPkgStat, dirs []string) string {
-	keep := make(map[string]bool)
-	for _, d := range dirs {
-		if stats[d].status != batchStatusCurrent {
-			continue
-		}
-		keep[d] = true
-		if plan == nil {
-			continue
-		}
-		for _, dep := range plan.PkgDeps[d] {
-			keep[dep] = true
-		}
-		for _, rev := range plan.PkgRevDep[d] {
-			keep[rev] = true
-		}
-	}
+	keep := selectOverviewKeepDirs(plan, stats, dirs)
 
 	const closeTag = "</cr_global_change_overview>\n"
 	type foldBucket struct {
@@ -876,4 +402,35 @@ func foldGlobalOverview(plan *BatchPlan, stats map[string]overviewPkgStat, dirs 
 	}
 	b.WriteString(closeTag)
 	return b.String()
+}
+
+func selectOverviewKeepDirs(plan *BatchPlan, stats map[string]overviewPkgStat, dirs []string) map[string]bool {
+	keep := make(map[string]bool)
+	hasCurrent := false
+	for _, d := range dirs {
+		if stats[d].status != batchStatusCurrent {
+			continue
+		}
+		hasCurrent = true
+		keep[d] = true
+		if plan == nil {
+			continue
+		}
+		for _, dep := range plan.PkgDeps[d] {
+			keep[dep] = true
+		}
+		for _, rev := range plan.PkgRevDep[d] {
+			keep[rev] = true
+		}
+	}
+	// In holistic_final (no current_batch), preserve directories participating in
+	// multi-package dependency edges so topology survives >4 KiB overview folding.
+	if !hasCurrent && plan != nil {
+		for _, d := range dirs {
+			if len(plan.PkgDeps[d]) > 0 || len(plan.PkgRevDep[d]) > 0 {
+				keep[d] = true
+			}
+		}
+	}
+	return keep
 }

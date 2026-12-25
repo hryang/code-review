@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
@@ -162,6 +163,17 @@ func resolveDigestPlacement(existing map[string]digestPlacement, plan *BatchPlan
 	return out
 }
 
+func isFileEligibleForDigest(cov *BatchCoverage, state *State, file string, baseBlobs map[string]string) bool {
+	if entry, ok := cov.Files[file]; ok {
+		return entry.BaseBlob == baseBlobs[file]
+	}
+	if state.Batch != nil {
+		counts := ComputeCounts(state.Findings)
+		return (counts.BlockingOpen > 0 || counts.BlockingEscalated > 0) && slices.Contains(state.Batch.BatchFiles, file)
+	}
+	return len(cov.Files) == 0
+}
+
 func recordDigestFromFindings(cov *BatchCoverage, state *State, plan *BatchPlan, baseBlobs map[string]string) {
 	if cov == nil || state == nil {
 		return
@@ -186,6 +198,9 @@ func recordDigestFromFindings(cov *BatchCoverage, state *State, plan *BatchPlan,
 			f.Status == protocol.FindingStatusOverruled ||
 			f.Status == protocol.FindingStatusExempted
 		if !isAdvisory && !isRuling {
+			continue
+		}
+		if !isFileEligibleForDigest(cov, state, f.File, baseBlobs) {
 			continue
 		}
 		place := resolveDigestPlacement(existing, plan, state.SessionID+"::"+f.ID, f.File)
@@ -217,13 +232,89 @@ func rulingRationale(f *protocol.Finding) string {
 	return ""
 }
 
-func advanceFilesToCurBlobs(cov *BatchCoverage, paths []string, baseBlobs, curBlobs map[string]string) {
-	for _, p := range paths {
-		cov.Files[p] = FileCoverageEntry{
-			BaseBlob:     baseBlobs[p],
-			ApprovedBlob: curBlobs[p],
+func hasSuccessfulArchRun(runs []protocol.LensRunSummary) bool {
+	for i := range runs {
+		if runs[i].Lens == "architecture" && runs[i].Status == "ok" {
+			return true
 		}
 	}
+	return false
+}
+
+func collectBranchChangedPaths(clean map[string]bool, pending map[string]PendingFile) []string {
+	out := make([]string, 0, len(clean)+len(pending))
+	for p := range clean {
+		out = append(out, p)
+	}
+	for p := range pending {
+		if !clean[p] {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func collectArchCoveredFiles(cov *BatchCoverage, baseBlobs, curBlobs map[string]string, changedFiles []string) []string {
+	if cov == nil || len(cov.Files) == 0 || len(changedFiles) == 0 {
+		return nil
+	}
+	var covered []string
+	for _, p := range changedFiles {
+		entry, ok := cov.Files[p]
+		if !ok || entry.BaseBlob != baseBlobs[p] || entry.ArchReviewedBlob == "" || entry.ArchReviewedBlob != curBlobs[p] {
+			continue
+		}
+		covered = append(covered, p)
+	}
+	slices.Sort(covered)
+	return covered
+}
+
+func snapshotBlobsForPaths(curBlobs map[string]string, paths []string) map[string]string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(paths))
+	for _, p := range paths {
+		out[p] = curBlobs[p]
+	}
+	return out
+}
+
+func advanceFilesToCurBlobs(cov *BatchCoverage, paths []string, baseBlobs, curBlobs, archBlobs map[string]string) {
+	var changedWithoutArch []string
+	for _, p := range paths {
+		if curBlobs != nil && curBlobs[p] == baseBlobs[p] {
+			pruneRevertedCursor(cov, p, baseBlobs[p])
+			continue
+		}
+		prev, hadPrev := cov.Files[p]
+		archBlob := resolveAdvancedArchBlob(prev, hadPrev, baseBlobs[p], curBlobs[p], archBlobs, p)
+		if archBlobs == nil && hadPrev && prev.ApprovedBlob != curBlobs[p] {
+			changedWithoutArch = append(changedWithoutArch, p)
+		}
+		cov.Files[p] = FileCoverageEntry{
+			BaseBlob:         baseBlobs[p],
+			ApprovedBlob:     curBlobs[p],
+			ArchReviewedBlob: archBlob,
+		}
+	}
+	if len(changedWithoutArch) > 0 {
+		pruneSupersededArchItemsForFiles(cov, changedWithoutArch, "")
+	}
+}
+
+func resolveAdvancedArchBlob(prev FileCoverageEntry, hadPrev bool, baseBlob, curBlob string, archBlobs map[string]string, p string) string {
+	if archBlobs != nil {
+		if reviewedBlob, reviewed := archBlobs[p]; reviewed && reviewedBlob == curBlob {
+			return reviewedBlob
+		}
+	}
+	if hadPrev && prev.BaseBlob == baseBlob && prev.ArchReviewedBlob == curBlob {
+		return prev.ArchReviewedBlob
+	}
+	return ""
 }
 
 func writeHeartbeat(stderr io.Writer, msg string) {
@@ -285,7 +376,10 @@ func runBatchAdvanceLoop(ctx context.Context, params *batchLoopParams) error {
 		curTreeDiff = nextDiff
 
 		if len(recCov.Pending) == 0 {
-			return finishPendingEmpty(ctx, params, &snap, &recCov, baseBlobs, curBlobs)
+			return finishPendingEmpty(ctx, params, &snap, &recCov, baseBlobs, curBlobs, curTreeDiff)
+		}
+		if policyErr := ensureDeferArchPolicy(ctx, params.repoRoot, params.state.BaseTreeSHA, snap.TreeSHA, curTreeDiff, params.cov); policyErr != nil {
+			return policyErr
 		}
 
 		plan := PlanBatches(params.repoRoot, recCov.Pending, *params.cfg)
@@ -337,19 +431,77 @@ func reconcileLoopStep(
 	return recCov, curTreeDiff, nil
 }
 
+func ensureDeferArchPolicy(
+	ctx context.Context,
+	repoRoot, baseTreeSHA, curTreeSHA string,
+	fullDiff *snapshot.DiffResult,
+	cov *BatchCoverage,
+) error {
+	if cov == nil || (cov.DeferArchToHolistic != nil && !*cov.DeferArchToHolistic) {
+		return nil
+	}
+	var patch string
+	if fullDiff != nil {
+		patch = fullDiff.Patch
+	} else {
+		td, err := snapshot.DiffTrees(ctx, repoRoot, baseTreeSHA, curTreeSHA)
+		if err != nil {
+			return err
+		}
+		patch = td.Patch
+	}
+	t0t1 := diffpack.TotalT0T1Bytes(diffpack.SplitUnifiedDiff(patch, nil))
+	deferArch := t0t1 <= diffpack.BatchDeferArchMaxBytes
+	cov.DeferArchToHolistic = &deferArch
+	return nil
+}
+
+func recordArchDigestFromFindings(cov *BatchCoverage, state *State, baseBlobs map[string]string) {
+	if cov == nil || state == nil {
+		return
+	}
+	for i := range state.Findings {
+		f := &state.Findings[i]
+		if !slices.Contains(f.Lenses, "architecture") {
+			continue
+		}
+		entry, ok := cov.Files[f.File]
+		if !ok || entry.BaseBlob != baseBlobs[f.File] || (!isArchRulingStatus(f.Status) && entry.ArchReviewedBlob == "") {
+			continue
+		}
+		summary := rulingRationale(f)
+		if summary == "" {
+			summary = f.Summary
+		}
+		UpsertPriorArchItem(cov, &PriorArchItem{
+			SessionID: state.SessionID,
+			FindingID: f.ID,
+			BaseBlob:  baseBlobs[f.File],
+			Status:    f.Status,
+			File:      f.File,
+			Title:     f.Title,
+			Summary:   summary,
+		})
+	}
+}
+
 func finishPendingEmpty(
 	ctx context.Context,
 	params *batchLoopParams,
 	snap *snapshot.Snapshot,
 	recCov *ReconciledCoverage,
 	baseBlobs, curBlobs map[string]string,
+	fullDiff *snapshot.DiffResult,
 ) error {
 	ranHolistic := !params.cov.HolisticFinalDone
 	done := !ranHolistic
 	var retired []string
 	if ranHolistic {
+		if err := ensureDeferArchPolicy(ctx, params.repoRoot, params.state.BaseTreeSHA, snap.TreeSHA, fullDiff, params.cov); err != nil {
+			return err
+		}
 		var finalErr error
-		done, retired, finalErr = runHolisticFinalPass(ctx, params, snap, recCov, baseBlobs, curBlobs)
+		done, retired, finalErr = runHolisticFinalPass(ctx, params, snap, recCov, baseBlobs, curBlobs, fullDiff)
 		if finalErr != nil {
 			return finalErr
 		}
@@ -392,19 +544,22 @@ func persistAndCleanBatchComplete(
 }
 
 type batchRound1Spec struct {
-	phase        protocol.BatchPhase
-	label        string
-	batchIndex   int
-	totalEst     int
-	batchFiles   []string
-	changedFiles []string
-	patch        string
-	patchPath    string
-	overview     string
-	digest       string
-	approved     int
-	remaining    int
-	totalChanged int
+	phase            protocol.BatchPhase
+	label            string
+	batchIndex       int
+	totalEst         int
+	batchFiles       []string
+	changedFiles     []string
+	patch            string
+	patchPath        string
+	overview         string
+	digest           string
+	archDigest       string
+	archCoveredFiles []string
+	branchFiles      []string
+	approved         int
+	remaining        int
+	totalChanged     int
 }
 
 func runBatchRound1(
@@ -454,6 +609,10 @@ func runBatchRound1(
 		BatchPhase:           spec.phase,
 		GlobalChangeOverview: spec.overview,
 		PriorBatchesDigest:   spec.digest,
+		DeferArchToHolistic:  params.cov.DeferArchToHolistic != nil && *params.cov.DeferArchToHolistic,
+		PriorArchDigest:      spec.archDigest,
+		ArchCoveredFiles:     spec.archCoveredFiles,
+		BranchChangedFiles:   spec.branchFiles,
 	}
 	if spec.phase == protocol.BatchPhasePackageBatch {
 		req.BatchIndex = spec.batchIndex
@@ -470,6 +629,15 @@ func runBatchRound1(
 	retiredBefore = params.state.RetireResumeToken(params.cfg.KeepRunnerSessions)
 	if res.ResumeToken != "" && len(retiredBefore) > 0 && retiredBefore[0] == strings.TrimSpace(res.ResumeToken) {
 		retiredBefore = nil
+	}
+
+	if hasSuccessfulArchRun(res.LensRuns) {
+		params.state.BatchArchBlobs = snapshotBlobsForPaths(curBlobs, req.ChangedFiles)
+	} else {
+		params.state.BatchArchBlobs = nil
+	}
+	if spec.phase == protocol.BatchPhasePackageBatch {
+		pruneSupersededArchItemsForFiles(params.cov, spec.batchFiles, params.state.SessionID)
 	}
 
 	newFindings, nextSeq := assignRound1Findings(res.Output.NewFindings, max(1, params.state.NextFindingSeq), nextRound)
@@ -545,6 +713,7 @@ func runOnePackageBatch(
 		patchPath:    patchPath,
 		overview:     FormatGlobalChangeOverview(overviewPlan, batchFileSet, cleanPaths, pendingByPath),
 		digest:       FormatPriorBatchesDigest(params.cov.PriorDigestItems, batchDirList),
+		branchFiles:  collectBranchChangedPaths(cleanPaths, pendingByPath),
 		approved:     len(recCov.Clean),
 		remaining:    len(recCov.Pending),
 		totalChanged: recCov.TotalChangedFiles,
@@ -561,8 +730,9 @@ func runOnePackageBatch(
 	}
 
 	// Zero blocking in this batch -> advance cursors, persist intermediate ACTIVE checkpoint, heartbeat.
-	advanceFilesToCurBlobs(params.cov, batchFiles, baseBlobs, curBlobs)
+	advanceFilesToCurBlobs(params.cov, batchFiles, baseBlobs, curBlobs, params.state.BatchArchBlobs)
 	recordDigestFromFindings(params.cov, params.state, plan, baseBlobs)
+	recordArchDigestFromFindings(params.cov, params.state, baseBlobs)
 	retired := slices.Concat(retiredBefore, params.state.RetireResumeToken(params.cfg.KeepRunnerSessions))
 	params.state.Batch.ApprovedFiles = len(recCov.Clean) + len(batchFiles)
 	params.state.Batch.RemainingFiles = max(0, len(recCov.Pending)-len(batchFiles))
@@ -585,10 +755,16 @@ func runHolisticFinalPass(
 	snap *snapshot.Snapshot,
 	recCov *ReconciledCoverage,
 	baseBlobs, curBlobs map[string]string,
+	precomputedDiff *snapshot.DiffResult,
 ) (approved bool, retired []string, err error) {
-	fullDiff, err := snapshot.DiffTrees(ctx, params.repoRoot, params.state.BaseTreeSHA, snap.TreeSHA)
-	if err != nil {
-		return false, nil, err
+	var fullDiff snapshot.DiffResult
+	if precomputedDiff != nil {
+		fullDiff = *precomputedDiff
+	} else {
+		fullDiff, err = snapshot.DiffTrees(ctx, params.repoRoot, params.state.BaseTreeSHA, snap.TreeSHA)
+		if err != nil {
+			return false, nil, err
+		}
 	}
 	nextRound := max(1, params.state.Round+1)
 	netPath, _, err := WritePatch(params.stateRoot, params.state.SessionID, nextRound, fullDiff.Patch, "")
@@ -597,24 +773,35 @@ func runHolisticFinalPass(
 	}
 
 	cleanPaths, pendingByPath := buildBatchSnapshotMaps(recCov)
+	fullGraph := BuildFullPackageGraph(params.repoRoot, cleanPaths, pendingByPath)
 	return runBatchRound1(ctx, params, snap, baseBlobs, curBlobs, &batchRound1Spec{
-		phase:        protocol.BatchPhaseHolisticFinal,
-		label:        "holistic_final",
-		batchIndex:   max(1, batchIndexOf(params.state.Batch)),
-		totalEst:     max(1, totalBatchesOf(params.state.Batch)),
-		batchFiles:   []string{},
-		changedFiles: fullDiff.ChangedPaths(),
-		patch:        fullDiff.Patch,
-		patchPath:    netPath,
-		overview:     FormatGlobalChangeOverview(nil, map[string]bool{}, cleanPaths, pendingByPath),
-		digest:       FormatPriorBatchesDigest(params.cov.PriorDigestItems, nil),
-		approved:     recCov.TotalChangedFiles,
-		remaining:    0,
-		totalChanged: recCov.TotalChangedFiles,
+		phase:            protocol.BatchPhaseHolisticFinal,
+		label:            "holistic_final",
+		batchIndex:       max(1, batchIndexOf(params.state.Batch)),
+		totalEst:         max(1, totalBatchesOf(params.state.Batch)),
+		batchFiles:       []string{},
+		changedFiles:     fullDiff.ChangedPaths(),
+		patch:            fullDiff.Patch,
+		patchPath:        netPath,
+		overview:         FormatGlobalChangeOverview(&fullGraph, map[string]bool{}, cleanPaths, pendingByPath),
+		digest:           FormatPriorBatchesDigest(params.cov.PriorDigestItems, nil),
+		archDigest:       FormatPriorArchDigest(params.cov.PriorArchItems),
+		archCoveredFiles: collectArchCoveredFiles(params.cov, baseBlobs, curBlobs, fullDiff.ChangedPaths()),
+		approved:         recCov.TotalChangedFiles,
+		remaining:        0,
+		totalChanged:     recCov.TotalChangedFiles,
 	})
 }
 
 func markBatchComplete(state *State, cov *BatchCoverage, totalFiles int, now time.Time) {
+	if len(state.BatchArchBlobs) > 0 {
+		for p, entry := range cov.Files {
+			if reviewedBlob, ok := state.BatchArchBlobs[p]; ok && reviewedBlob == entry.ApprovedBlob {
+				entry.ArchReviewedBlob = reviewedBlob
+				cov.Files[p] = entry
+			}
+		}
+	}
 	cov.HolisticFinalDone = true
 	cov.LastSessionID = state.SessionID
 	state.Batch = &protocol.BatchState{

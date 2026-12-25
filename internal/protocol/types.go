@@ -657,6 +657,10 @@ type Round1Request struct {
 	BatchFiles           []string
 	GlobalChangeOverview string
 	PriorBatchesDigest   string
+	DeferArchToHolistic  bool
+	PriorArchDigest      string
+	ArchCoveredFiles     []string
+	BranchChangedFiles   []string
 }
 
 // Round1Result carries normalized Round 1 arbitration results.

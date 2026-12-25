@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -475,7 +476,7 @@ func TestSessionRunnerConversationLifecycle(t *testing.T) {
 			orch:      orch,
 			stderr:    &stderr,
 			nowFn:     time.Now,
-		}, &baseSnap, &ReconciledCoverage{TotalChangedFiles: 1}, nil, nil); fErr != nil {
+		}, &baseSnap, &ReconciledCoverage{TotalChangedFiles: 1}, nil, nil, nil); fErr != nil {
 			t.Fatalf("finishPendingEmpty: %v", fErr)
 		}
 		if len(orch.cleaned) != 1 || !slices.Equal(orch.cleaned[0], []string{oldTok, finalTok}) {
@@ -485,4 +486,131 @@ func TestSessionRunnerConversationLifecycle(t *testing.T) {
 			t.Fatalf("expected completion heartbeat on stderr, got %q", stderr.String())
 		}
 	})
+}
+
+func TestArchReviewedBlobMatchesRound1SnapshotOnly(t *testing.T) {
+	cov := EmptyBatchCoverage(time.Now())
+	baseBlobs := map[string]string{"a.go": "baseA", "b.go": "baseB", "spill.go": "baseS"}
+	curBlobs := map[string]string{"a.go": "r2BlobA", "b.go": "r1BlobB", "spill.go": "spillBlob"}
+	// Architecture only reviewed Round 1 snapshots: a.go at r1BlobA (later edited to r2BlobA), b.go at r1BlobB.
+	archBlobs := map[string]string{"a.go": "r1BlobA", "b.go": "r1BlobB"}
+
+	advanceFilesToCurBlobs(&cov, []string{"a.go", "b.go"}, baseBlobs, curBlobs, archBlobs)
+	advanceFilesToCurBlobs(&cov, []string{"spill.go"}, baseBlobs, curBlobs, nil)
+
+	if cov.Files["a.go"].ArchReviewedBlob != "" {
+		t.Fatalf("edited Round 2+ blob must NOT be stamped ArchReviewedBlob, got %+v", cov.Files["a.go"])
+	}
+	if cov.Files["b.go"].ArchReviewedBlob != "r1BlobB" {
+		t.Fatalf("untouched Round 1 blob must be stamped ArchReviewedBlob, got %+v", cov.Files["b.go"])
+	}
+	if cov.Files["spill.go"].ArchReviewedBlob != "" {
+		t.Fatalf("spillover file must NOT be stamped ArchReviewedBlob, got %+v", cov.Files["spill.go"])
+	}
+
+	// markBatchComplete must NOT overwrite unreviewed post-edit or spillover entries.
+	st := &State{
+		SessionID:      "sess_mark",
+		BatchArchBlobs: archBlobs,
+		LensRuns:       []protocol.LensRunSummary{{Lens: "architecture", Status: "ok"}},
+	}
+	markBatchComplete(st, &cov, 3, time.Now())
+	if cov.Files["a.go"].ArchReviewedBlob != "" || cov.Files["spill.go"].ArchReviewedBlob != "" {
+		t.Fatalf("markBatchComplete stamped unreviewed blobs: a=%+v spill=%+v", cov.Files["a.go"], cov.Files["spill.go"])
+	}
+	if cov.Files["b.go"].ArchReviewedBlob != "r1BlobB" {
+		t.Fatalf("markBatchComplete lost reviewed blob: b=%+v", cov.Files["b.go"])
+	}
+}
+
+func TestDigestPruningOnRevertBaseDriftAndReEdit(t *testing.T) {
+	cov := EmptyBatchCoverage(time.Now())
+	cov.Files["mod.go"] = FileCoverageEntry{BaseBlob: "base1", ApprovedBlob: "cur1"}
+	UpsertPriorDigestItem(&cov, &PriorDigestItem{SessionID: "s1", FindingID: "F-1", BaseBlob: "base1", Status: protocol.FindingStatusOpen, File: "mod.go", Title: "open"})
+	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s1", FindingID: "F-1", BaseBlob: "base1", Status: protocol.FindingStatusOpen, File: "mod.go", Title: "arch open"})
+
+	// Same-base revert must prune both digest slices.
+	if !pruneRevertedCursor(&cov, "mod.go", "base1") {
+		t.Fatal("expected pruneRevertedCursor true")
+	}
+	if len(cov.PriorDigestItems) != 0 || len(cov.PriorArchItems) != 0 {
+		t.Fatalf("same-base revert leaked digest items: digest=%+v arch=%+v", cov.PriorDigestItems, cov.PriorArchItems)
+	}
+
+	// Empty BaseBlob (formerly added file) must be pruned once base_ref includes the file.
+	UpsertPriorDigestItem(&cov, &PriorDigestItem{SessionID: "s1", FindingID: "F-2", BaseBlob: "", Status: protocol.FindingStatusOpen, File: "added.go", Title: "added"})
+	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s1", FindingID: "F-2", BaseBlob: "", Status: protocol.FindingStatusOpen, File: "added.go", Title: "arch added"})
+	pruneAllStaleBaseDigestItems(&cov, map[string]string{"added.go": "newBaseBlob"})
+	if len(cov.PriorDigestItems) != 0 || len(cov.PriorArchItems) != 0 {
+		t.Fatalf("empty BaseBlob items survived base drift: digest=%+v arch=%+v", cov.PriorDigestItems, cov.PriorArchItems)
+	}
+
+	// Re-editing a file in a later session drops prior-session non-ruling ArchItems while keeping rulings.
+	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s1", FindingID: "F-3", BaseBlob: "b", Status: protocol.FindingStatusOpen, File: "x.go", Title: "stale"})
+	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s1", FindingID: "F-4", BaseBlob: "b", Status: protocol.FindingStatusRebuttalAccepted, File: "x.go", Title: "kept ruling"})
+	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s2", FindingID: "F-5", BaseBlob: "b", Status: protocol.FindingStatusOpen, File: "x.go", Title: "fresh"})
+	if len(cov.PriorArchItems) != 2 || cov.PriorArchItems[0].FindingID != "F-4" || cov.PriorArchItems[1].FindingID != "F-5" {
+		t.Fatalf("unexpected PriorArchItems after re-edit upsert: %+v", cov.PriorArchItems)
+	}
+
+	// prunePendingNonRulingArchItems clears stale non-ruling items for pending files while keeping rulings.
+	prunePendingNonRulingArchItems(&cov, []PendingFile{{Path: "x.go"}})
+	if len(cov.PriorArchItems) != 1 || cov.PriorArchItems[0].FindingID != "F-4" {
+		t.Fatalf("expected only ruling F-4 retained after pending prune, got %+v", cov.PriorArchItems)
+	}
+
+	// Cumulative replay in recordDigestFromFindings/recordArchDigestFromFindings must not resurrect reverted or unreviewed findings.
+	st := &State{SessionID: "s2", Findings: []protocol.Finding{
+		{ID: "F-6", Lenses: []string{"architecture"}, Severity: protocol.SeverityAdvisory, Status: protocol.FindingStatusOpen, File: "rev.go", Title: "reverted"},
+		{ID: "F-7", Lenses: []string{"architecture"}, Severity: protocol.SeverityAdvisory, Status: protocol.FindingStatusOpen, File: "sp.go", Title: "spillover"},
+	}}
+	cov.Files = map[string]FileCoverageEntry{"sp.go": {BaseBlob: "b", ApprovedBlob: "s2"}}
+	cov.PriorDigestItems, cov.PriorArchItems = nil, nil
+	recordDigestFromFindings(&cov, st, nil, map[string]string{"rev.go": "b", "sp.go": "b"})
+	recordArchDigestFromFindings(&cov, st, map[string]string{"rev.go": "b", "sp.go": "b"})
+	if len(cov.PriorArchItems) != 0 || len(cov.PriorDigestItems) != 1 || cov.PriorDigestItems[0].File != "sp.go" {
+		t.Fatalf("resurrected stale items: digest=%+v arch=%+v", cov.PriorDigestItems, cov.PriorArchItems)
+	}
+
+	// Active batch replay after reverting a file to base must prune and not resurrect it even if cov.Files becomes empty.
+	st.Batch = &protocol.BatchState{Active: true, Phase: protocol.BatchPhasePackageBatch, BatchFiles: []string{"rev.go"}}
+	cov.Files = map[string]FileCoverageEntry{"rev.go": {BaseBlob: "b", ApprovedBlob: "s2"}}
+	cov.PriorDigestItems, cov.PriorArchItems = nil, nil
+	baseMap := map[string]string{"rev.go": "b"}
+	advanceFilesToCurBlobs(&cov, []string{"rev.go"}, baseMap, baseMap, nil)
+	recordDigestFromFindings(&cov, st, nil, baseMap)
+	recordArchDigestFromFindings(&cov, st, baseMap)
+	if len(cov.Files) != 0 || len(cov.PriorDigestItems) != 0 || len(cov.PriorArchItems) != 0 {
+		t.Fatalf("reverted batch file resurrected: files=%+v digest=%+v arch=%+v", cov.Files, cov.PriorDigestItems, cov.PriorArchItems)
+	}
+}
+
+func TestFormatPriorArchDigestExact1000BoundaryAndEmptySessionID(t *testing.T) {
+	items := make([]PriorArchItem, 0, 1050)
+	for i := range 1050 {
+		items = append(items, PriorArchItem{
+			SessionID: "sess_1",
+			FindingID: fmt.Sprintf("F-%04d", i),
+			Status:    protocol.FindingStatusOpen,
+			File:      "internal/pkg/service.go",
+			Title:     "architecture check item padding text",
+		})
+	}
+	out := FormatPriorArchDigest(items)
+	if len(out) > priorArchDigestMaxBytes {
+		t.Fatalf("FormatPriorArchDigest exceeded %d bytes: len=%d\n%s", priorArchDigestMaxBytes, len(out), out)
+	}
+	if !strings.Contains(out, "older architecture entries omitted") {
+		t.Fatalf("expected omission marker in large digest")
+	}
+
+	// Empty SessionID mixed with one named SessionID must NOT trigger multi-session prefix.
+	mixed := []PriorArchItem{
+		{SessionID: "", FindingID: "F-1", Status: protocol.FindingStatusOpen, File: "a.go", Title: "one"},
+		{SessionID: "sess_1", FindingID: "F-2", Status: protocol.FindingStatusOpen, File: "b.go", Title: "two"},
+	}
+	mixedOut := FormatPriorArchDigest(mixed)
+	if strings.Contains(mixedOut, "sess_1:F-2") {
+		t.Fatalf("empty SessionID must not trigger multi-session prefix:\n%s", mixedOut)
+	}
 }

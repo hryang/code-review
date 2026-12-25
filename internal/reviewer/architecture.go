@@ -1,16 +1,14 @@
 package reviewer
 
 import (
-	"fmt"
-	"go/parser"
-	"go/token"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
+	"github.com/hryang/code-review/internal/depgraph"
+	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/memory"
 )
 
@@ -19,8 +17,6 @@ const (
 	archSubstantialRewriteMin  = 80
 	archDocLargeDeltaMin       = 25
 	archTopologyMinPackages    = 3
-	archMaxImportPackageDirs   = 20
-	archGoModReadLimit         = 4 * 1024
 	signalDesignDocChange      = "design_doc_change"
 	signalTopologyOrManifest   = "topology_or_manifest_change"
 	signalContractOrBoundary   = "contract_or_boundary_change"
@@ -64,13 +60,6 @@ var extraTopologyManifests = map[string]bool{
 	"go.work":             true,
 }
 
-var contractExts = map[string]bool{
-	".proto":   true,
-	".sql":     true,
-	".graphql": true,
-	".gql":     true,
-}
-
 // All tokens MUST remain lowercase because scanArchitectureDiff matches against strings.ToLower(body).
 var contractBoundaryTokens = []string{
 	"interface ",
@@ -101,10 +90,23 @@ var contractBoundaryTokens = []string{
 	"flock",
 }
 
-var boundaryStdlibImports = map[string]bool{
-	"os/exec": true,
-	"unsafe":  true,
-	"syscall": true,
+// ExtractPackageImportSummary scans changed non-doc, non-test source directories
+// across Go, TypeScript/JavaScript, Python, and Rust using the shared depgraph
+// package, highlighting SCC cycles first within an 8 KiB UTF-8-safe budget and
+// without any fixed package-count cap.
+func ExtractPackageImportSummary(repoRoot string, files []DiffFileEntry) []string {
+	if strings.TrimSpace(repoRoot) == "" || len(files) == 0 {
+		return nil
+	}
+	var dirs []string
+	for i := range files {
+		norm := normalizeRepoPath(files[i].Path)
+		if norm == "" || diffpack.ClassifyPath(norm, nil) != diffpack.TierT1Production || diffpack.IsNonDesignDocPath(norm) {
+			continue
+		}
+		dirs = append(dirs, path.Dir(norm))
+	}
+	return depgraph.SummarizeArchitectureImports(repoRoot, dirs, depgraph.MaxArchImportSummaryBytes)
 }
 
 // ArchitectureAnalysis holds deterministic, layout-agnostic activation signals
@@ -116,6 +118,7 @@ type ArchitectureAnalysis struct {
 	UnchangedADRs          []string
 	UnchangedCanonicalDocs []string
 	PackageImports         []string
+	ContractFiles          []string
 }
 
 // ShouldActivateArchitecture reports whether the built-in architecture Review Lens
@@ -137,6 +140,7 @@ func AnalyzeArchitecture(
 	manifest *DiffManifest,
 	resolvedSpecPaths []string,
 	docs *memory.CanonicalDocs,
+	extraChangedFiles ...string,
 ) ArchitectureAnalysis {
 	var res ArchitectureAnalysis
 	if manifest == nil {
@@ -153,7 +157,8 @@ func AnalyzeArchitecture(
 
 	// Identify non-excluded small doc files that need diff hunk inspection for design markers.
 	docTargets := collectMarkerDocCandidates(manifest.Files, specSet, adrSet, blueprintPath)
-	hasContract, docDiffs := scanArchitectureDiff(netDiff, docTargets)
+	contractFiles, docDiffs := scanArchitectureDiff(netDiff, docTargets)
+	res.ContractFiles = contractFiles
 
 	modifiedDesignDocs := detectModifiedDesignDocs(repoRoot, manifest.Files, specSet, adrSet, blueprintPath, docDiffs)
 	res.ModifiedDesignDocs = modifiedDesignDocs
@@ -162,6 +167,11 @@ func AnalyzeArchitecture(
 		excludedSet := normalizePathSet(modifiedDesignDocs)
 		for i := range manifest.Files {
 			if norm := normalizeRepoPath(manifest.Files[i].Path); norm != "" {
+				excludedSet[norm] = true
+			}
+		}
+		for _, p := range extraChangedFiles {
+			if norm := normalizeRepoPath(p); norm != "" {
 				excludedSet[norm] = true
 			}
 		}
@@ -175,7 +185,7 @@ func AnalyzeArchitecture(
 	if hasTopologyOrManifestChange(repoRoot, manifest.Files) {
 		res.Signals = append(res.Signals, signalTopologyOrManifest)
 	}
-	if hasContract {
+	if len(contractFiles) > 0 {
 		res.Signals = append(res.Signals, signalContractOrBoundary)
 	}
 	if hasSubstantialCodeRewrite(manifest.Files) {
@@ -304,9 +314,9 @@ func isContractLineMatch(raw string, activeContractExt bool) bool {
 	return activeContractExt || containsAny(strings.ToLower(body), contractBoundaryTokens...)
 }
 
-func scanArchitectureDiff(netDiff string, docTargets map[string]bool) (hasContract bool, docDiffs map[string]string) {
+func scanArchitectureDiff(netDiff string, docTargets map[string]bool) (contractFiles []string, docDiffs map[string]string) {
 	if strings.TrimSpace(netDiff) == "" {
-		return false, nil
+		return nil, nil
 	}
 
 	activeFile := ""
@@ -314,14 +324,15 @@ func scanArchitectureDiff(netDiff string, docTargets map[string]bool) (hasContra
 	activeIsDocOrTest := false
 	activeCollectDoc := false
 	inHunk := false
+	contractSet := make(map[string]bool)
 	var builders map[string]*strings.Builder
 
 	for line := range strings.SplitSeq(netDiff, "\n") {
 		if strings.HasPrefix(line, "diff --git ") {
-			_, newP := parseGitDiffPaths(line)
+			_, newP := diffpack.ParseGitDiffPaths(line)
 			activeFile = newP
 			activeContractExt = isContractFile(newP)
-			activeIsDocOrTest = isDocFile(newP) || isTestFile(newP)
+			activeIsDocOrTest = isDocFile(newP) || isTestFile(newP) || diffpack.IsLockfilePath(newP) || diffpack.IsNonDesignDocPath(newP)
 			activeCollectDoc = docTargets[newP]
 			inHunk = false
 			continue
@@ -340,18 +351,35 @@ func scanArchitectureDiff(netDiff string, docTargets map[string]bool) (hasContra
 		if activeCollectDoc {
 			builders = appendDocDiffLine(builders, activeFile, raw)
 		}
-		if !hasContract && !activeIsDocOrTest && isContractLineMatch(raw, activeContractExt) {
-			hasContract = true
+		if !contractSet[activeFile] && !activeIsDocOrTest && isContractLineMatch(raw, activeContractExt) {
+			contractSet[activeFile] = true
 		}
 	}
 
-	if len(builders) > 0 {
-		docDiffs = make(map[string]string, len(builders))
-		for k, sb := range builders {
-			docDiffs[k] = sb.String()
-		}
+	return finalizeContractFiles(contractSet), finalizeDocDiffs(builders)
+}
+
+func finalizeContractFiles(set map[string]bool) []string {
+	if len(set) == 0 {
+		return nil
 	}
-	return hasContract, docDiffs
+	out := make([]string, 0, len(set))
+	for p := range set {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func finalizeDocDiffs(builders map[string]*strings.Builder) map[string]string {
+	if len(builders) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(builders))
+	for k, sb := range builders {
+		out[k] = sb.String()
+	}
+	return out
 }
 
 func recordDirChange(f *DiffFileEntry, norm, dir string, addedByDir map[string]map[string]bool, deletedDirs map[string]bool) bool {
@@ -387,7 +415,7 @@ func hasTopologyOrManifestChange(repoRoot string, files []DiffFileEntry) bool {
 		if IsDependencyManifest(norm) || extraTopologyManifests[strings.ToLower(path.Base(norm))] {
 			return true
 		}
-		if isDocFile(norm) || isTestFile(norm) {
+		if isDocFile(norm) || isTestFile(norm) || diffpack.IsNonDesignDocPath(norm) || diffpack.IsLockfilePath(norm) {
 			continue
 		}
 		dir := path.Dir(norm)
@@ -466,7 +494,7 @@ func hasSubstantialCodeRewrite(files []DiffFileEntry) bool {
 	for i := range files {
 		f := &files[i]
 		norm := normalizeRepoPath(f.Path)
-		if norm == "" || isDocFile(norm) || isTestFile(norm) {
+		if norm == "" || isDocFile(norm) || isTestFile(norm) || diffpack.IsNonDesignDocPath(norm) || diffpack.IsLockfilePath(norm) {
 			continue
 		}
 		total += f.AddedLines + f.DeletedLines
@@ -475,107 +503,6 @@ func hasSubstantialCodeRewrite(files []DiffFileEntry) bool {
 		}
 	}
 	return false
-}
-
-// ExtractPackageImportSummary parses imports for changed Go packages (non-test files)
-// and returns deterministic "<pkgDir> -> [imp1, imp2, ...]" summaries prioritizing
-// intra-module edges and key boundary stdlib imports, with an explicit omission
-// notice when more than archMaxImportPackageDirs packages changed.
-func ExtractPackageImportSummary(repoRoot string, files []DiffFileEntry) []string {
-	if strings.TrimSpace(repoRoot) == "" || len(files) == 0 {
-		return nil
-	}
-	cleanRoot := filepath.Clean(repoRoot)
-	modulePath := readGoModulePath(cleanRoot)
-
-	pkgSet := make(map[string]bool)
-	for i := range files {
-		norm := normalizeRepoPath(files[i].Path)
-		if !strings.HasSuffix(strings.ToLower(norm), ".go") || isTestFile(norm) {
-			continue
-		}
-		pkgSet[path.Dir(norm)] = true
-	}
-	if len(pkgSet) == 0 {
-		return nil
-	}
-
-	pkgDirs := make([]string, 0, len(pkgSet))
-	for dir := range pkgSet {
-		pkgDirs = append(pkgDirs, dir)
-	}
-	slices.Sort(pkgDirs)
-
-	omitted := 0
-	if len(pkgDirs) > archMaxImportPackageDirs {
-		omitted = len(pkgDirs) - archMaxImportPackageDirs
-		pkgDirs = pkgDirs[:archMaxImportPackageDirs]
-	}
-
-	fset := token.NewFileSet()
-	out := make([]string, 0, len(pkgDirs)+1)
-	for _, relDir := range pkgDirs {
-		fullDir := filepath.Join(cleanRoot, filepath.FromSlash(relDir))
-		imports := scanGoPackageImports(fset, fullDir, modulePath)
-		if len(imports) == 0 {
-			continue
-		}
-		out = append(out, relDir+" -> ["+strings.Join(imports, ", ")+"]")
-	}
-	if omitted > 0 {
-		out = append(out, fmt.Sprintf("... (%d more changed Go package(s) omitted; cap=%d)", omitted, archMaxImportPackageDirs))
-	}
-	return out
-}
-
-func scanGoPackageImports(fset *token.FileSet, fullDir, modulePath string) []string {
-	entries, err := os.ReadDir(fullDir)
-	if err != nil {
-		return nil
-	}
-	seen := make(map[string]bool)
-	var imports []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		filePath := filepath.Join(fullDir, name)
-		parsed, parseErr := parser.ParseFile(fset, filePath, nil, parser.ImportsOnly)
-		if parseErr != nil {
-			continue
-		}
-		for _, imp := range parsed.Imports {
-			impPath, unqErr := strconv.Unquote(imp.Path.Value)
-			if unqErr != nil || impPath == "" {
-				continue
-			}
-			isIntra := modulePath != "" && (impPath == modulePath || strings.HasPrefix(impPath, modulePath+"/"))
-			if !isIntra && !boundaryStdlibImports[impPath] {
-				continue
-			}
-			if !seen[impPath] {
-				seen[impPath] = true
-				imports = append(imports, impPath)
-			}
-		}
-	}
-	slices.Sort(imports)
-	return imports
-}
-
-func readGoModulePath(repoRoot string) string {
-	content := readBoundedFile(filepath.Join(repoRoot, "go.mod"), archGoModReadLimit)
-	for line := range strings.SplitSeq(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if after, ok := strings.CutPrefix(trimmed, "module "); ok {
-			return strings.TrimSpace(after)
-		}
-	}
-	return ""
 }
 
 func normalizePathSet(paths []string) map[string]bool {
@@ -616,18 +543,13 @@ func isADRPath(norm string) bool {
 }
 
 func isDocFile(relPath string) bool {
-	return isDocDomainPath(strings.ToLower(normalizeRepoPath(relPath)))
+	return diffpack.IsDocPath(relPath)
 }
 
 func isTestFile(relPath string) bool {
-	return isTestDomainPath(strings.ToLower(normalizeRepoPath(relPath)))
+	return diffpack.IsTestCodePath(relPath)
 }
 
 func isContractFile(relPath string) bool {
-	lower := strings.ToLower(normalizeRepoPath(relPath))
-	if contractExts[path.Ext(lower)] {
-		return true
-	}
-	base := path.Base(lower)
-	return strings.Contains(base, "openapi") || strings.Contains(base, "swagger")
+	return diffpack.IsContractPath(relPath)
 }

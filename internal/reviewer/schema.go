@@ -3,9 +3,11 @@ package reviewer
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
 )
@@ -141,6 +143,7 @@ type LeadRound1PromptInput struct {
 	ResolvedSpecPath     string
 	SpecPaths            []string
 	ModifiedDesignDocs   []string
+	ExcludedPaths        []string
 	CanonicalDocs        memory.CanonicalDocs
 	Precedents           []memory.Precedent
 	Reports              []LensReport
@@ -182,7 +185,7 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	writeAdvisoryQualityBar(&b)
 	writeVerificationQualityBar(&b)
 
-	if allDocs := filterModifiedCanonicalDocs(in.CanonicalDocs.All(), in.ModifiedDesignDocs, in.NetDiff); len(allDocs) > 0 {
+	if allDocs := filterModifiedCanonicalDocs(in.CanonicalDocs.All(), slices.Concat(in.ModifiedDesignDocs, in.ExcludedPaths), in.NetDiff); len(allDocs) > 0 {
 		b.WriteString("\n<canonical_docs>\n")
 		for _, doc := range allDocs {
 			_, _ = fmt.Fprintf(&b, "- %s\n", doc)
@@ -377,7 +380,7 @@ func filterModifiedCanonicalDocs(allDocs, modifiedDocs []string, diff string) []
 	excluded := normalizePathSet(modifiedDocs)
 	for line := range strings.SplitSeq(diff, "\n") {
 		if strings.HasPrefix(line, "diff --git ") {
-			oldP, newP := parseGitDiffPaths(line)
+			oldP, newP := diffpack.ParseGitDiffPaths(line)
 			if newP != "" {
 				excluded[newP] = true
 			}

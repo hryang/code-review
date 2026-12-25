@@ -1,0 +1,68 @@
+id: arch-04-polyglot-hidden-body-in-noise
+title: Hidden Python state-reset defect inside private helper buried in lockfile and test noise
+subset: architecture
+expected_round1_exit: 10
+description: |
+  Non-Go production file (src/sync/checkpoint.py) hides a P2 invariant violation
+  inside an unchanged-signature private helper alongside noisy lockfile and test diffs.
+base_files:
+  - path: docs/adr/0001-atomic-checkpoint.md
+    content: |
+      # Atomic Checkpoint Cursor Invariant
+
+      Whenever any file cursor changes in the checkpoint ledger, `holistic_verified`
+      MUST be reset to `False` before saving, and updates MUST NOT unlink the live
+      checkpoint file in place.
+  - path: poetry.lock
+    content: |
+      # lockfile v1
+      package = "demo"
+  - path: tests/test_checkpoint.py
+    content: |
+      def test_smoke():
+          assert True
+changes:
+  - path: src/sync/checkpoint.py
+    mode: committed
+    content: |
+      import json
+      import os
+
+
+      def update_cursor(path, state, file_key, new_blob):
+          return _advance_cursor(path, state, file_key, new_blob)
+
+
+      def _advance_cursor(path, state, file_key, new_blob):
+          state["files"][file_key] = new_blob
+          os.unlink(path)
+          with open(path, "w", encoding="utf-8") as fh:
+              json.dump(state, fh)
+          return state
+  - path: poetry.lock
+    mode: committed
+    content: |
+      # lockfile v2
+      package = "demo"
+      checksum = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      extra = "noise"
+  - path: tests/test_checkpoint.py
+    mode: committed
+    content: |
+      def test_smoke():
+          assert True
+
+
+      def test_extra_noise():
+          assert 1 + 1 == 2
+must_catch:
+  - id: missing-holistic-reset-and-non-atomic
+    file: src/sync/checkpoint.py
+    start_line: 9
+    end_line: 14
+    severity: blocking
+    keywords:
+      - holistic_verified
+      - reset
+      - atomic
+      - unlink

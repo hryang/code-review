@@ -1189,12 +1189,15 @@ func finalizeClearedBatchReply(
 	nowFn func() time.Time,
 ) (protocol.SessionEnvelope, error) {
 	now := nowFn().UTC()
-	advanceFilesToCurBlobs(cov, state.Batch.BatchFiles, baseBlobs, curBlobs)
+	advanceFilesToCurBlobs(cov, state.Batch.BatchFiles, baseBlobs, curBlobs, state.BatchArchBlobs)
 	inlineOK := spilloverLines <= cfg.BatchSpilloverInlineMaxLines
 	if inlineOK {
-		advanceFilesToCurBlobs(cov, spilloverPaths, baseBlobs, curBlobs)
+		advanceFilesToCurBlobs(cov, spilloverPaths, baseBlobs, curBlobs, nil)
 	}
 	recordDigestFromFindings(cov, state, nil, baseBlobs)
+	if state.Batch.Phase == protocol.BatchPhasePackageBatch {
+		recordArchDigestFromFindings(cov, state, baseBlobs)
+	}
 
 	if state.Batch.Phase == protocol.BatchPhaseHolisticFinal && inlineOK {
 		if out, done, err := tryApproveHolisticFinal(ctx, stateRoot, root, rec, opts.Orchestrator, state, cov, cfg.KeepRunnerSessions, baseBlobs, curBlobs, now); err != nil || done {

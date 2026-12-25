@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/procgroup"
 	"github.com/hryang/code-review/internal/protocol"
 )
@@ -517,13 +518,7 @@ func gitCommandOutput(ctx context.Context, repoRoot string, args ...string) ([]b
 }
 
 func normalizeRepoPath(p string) string {
-	norm := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
-	norm = strings.TrimPrefix(norm, "./")
-	norm = strings.TrimPrefix(norm, "/")
-	if norm == "" {
-		return ""
-	}
-	return path.Clean(norm)
+	return diffpack.NormalizeRepoPath(p)
 }
 
 func dedupeStrings(in []string) []string {

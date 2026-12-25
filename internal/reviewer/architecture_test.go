@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/diffpack"
+	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/telemetry"
@@ -226,18 +228,44 @@ func TestShouldActivateArchitectureSignalMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("emits explicit omission marker when package imports exceed cap", func(t *testing.T) {
+	t.Run("summarizes >20 polyglot packages without cap=20 and highlights SCC cycles", func(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
 		f.WriteFile("go.mod", []byte("module example.com/demo\n\ngo 1.24\n"))
-		files := make([]DiffFileEntry, 0, 22)
+		files := make([]DiffFileEntry, 0, 26)
 		for i := range 22 {
 			rel := fmt.Sprintf("internal/p%02d/p.go", i)
-			f.WriteFile(rel, []byte("package p\n\nimport \"os/exec\"\n\nvar _ = exec.Command\n"))
+			switch i {
+			case 0:
+				f.WriteFile(rel, []byte("package p\n\nimport \"example.com/demo/internal/p01\"\n"))
+			case 1:
+				f.WriteFile(rel, []byte("package p\n\nimport \"example.com/demo/internal/p00\"\n"))
+			default:
+				f.WriteFile(rel, []byte("package p\n\nimport \"os/exec\"\n\nvar _ = exec.Command\n"))
+			}
 			files = append(files, DiffFileEntry{Path: rel})
 		}
+		f.WriteFile("web/app/main.ts", []byte("import { h } from '../lib/helper'\nexport const v = h\n"))
+		f.WriteFile("web/lib/helper.ts", []byte("export const h = 1\n"))
+		f.WriteFile("py/api/view.py", []byte("from ..core import util\n"))
+		f.WriteFile("py/core/util.py", []byte("def ok(): pass\n"))
+		files = append(files,
+			DiffFileEntry{Path: "web/app/main.ts"},
+			DiffFileEntry{Path: "web/lib/helper.ts"},
+			DiffFileEntry{Path: "py/api/view.py"},
+			DiffFileEntry{Path: "py/core/util.py"},
+		)
 		summary := ExtractPackageImportSummary(f.RepoDir, files)
-		if len(summary) != 21 || !strings.Contains(summary[20], "2 more changed Go package(s) omitted; cap=20") {
-			t.Fatalf("expected 20 entries + omission marker, got len=%d last=%v", len(summary), summary)
+		joined := strings.Join(summary, "\n")
+		if len(summary) < 23 || !strings.HasPrefix(summary[0], "[cycle] internal/p00 <-> internal/p01") {
+			t.Fatalf("expected cycle + all >20 entries without cap=20, got len=%d:\n%s", len(summary), joined)
+		}
+		for _, want := range []string{"internal/p21 -> [os/exec]", "web/app -> [web/lib]", "py/api -> [py/core]"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("summary missing %q:\n%s", want, joined)
+			}
+		}
+		if strings.Contains(joined, "cap=20") {
+			t.Fatalf("unexpected cap=20 truncation:\n%s", joined)
 		}
 	})
 }
@@ -368,4 +396,113 @@ func TestOrchestratorArchitectureActivationModes(t *testing.T) {
 			t.Fatalf("expected architecture called once via paths match, got %d", sr.CallCount("architecture"))
 		}
 	})
+}
+
+func TestBuildAuthorityDocsBlockGreedyContinuationAndTurnBudget(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("GLOSSARY.md", []byte("# Glossary\n"+strings.Repeat("g", 1800)+"\n"))
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\n"+strings.Repeat("s", 9000)+"\n"))
+	f.WriteFile("docs/architecture-blueprint.md", []byte("# Blueprint\n"+strings.Repeat("b", 26000)+"\n"))
+	f.WriteFile("docs/adr/0001-base.md", []byte("# ADR 1\nSENTINEL_ADR_0001\n"+strings.Repeat("a", 1500)+"\n"))
+	f.WriteFile("docs/adr/0002-next.md", []byte("# ADR 2\nSENTINEL_ADR_0002\n"+strings.Repeat("c", 1500)+"\n"))
+	f.CommitAll("seed")
+
+	docs := memory.CanonicalDocs{
+		Glossary:              "GLOSSARY.md",
+		CodingStandards:       "CODING_STANDARDS.md",
+		ArchitectureBlueprint: "docs/architecture-blueprint.md",
+		ADRs:                  []string{"docs/adr/0001-base.md", "docs/adr/0002-next.md"},
+	}
+	block, omitted := BuildAuthorityDocsBlock(f.RepoDir, &docs, docs.All(), docs.ADRs, diffpack.MaxArchAuthorityDocsBytes)
+	if !strings.Contains(block, "GLOSSARY.md") || !strings.Contains(block, "CODING_STANDARDS.md") {
+		t.Fatalf("expected GLOSSARY and CODING_STANDARDS inlined")
+	}
+	if !strings.Contains(block, "SENTINEL_ADR_0001") || !strings.Contains(block, "SENTINEL_ADR_0002") {
+		t.Fatalf("expected both fitting ADRs greedily inlined past oversized blueprint")
+	}
+	if !slices.Equal(omitted, []string{"docs/architecture-blueprint.md"}) {
+		t.Fatalf("expected only architecture-blueprint omitted, got %v", omitted)
+	}
+
+	// BuildLensPrompt must surface omitted_authority_docs and avoid falsely claiming 100% authority inlined.
+	prompt := BuildLensPrompt(&LensPromptInput{
+		Lens: &lens.ResolvedLens{ID: "architecture"},
+		Context: &RepoContextSummary{
+			RepoRoot:      f.RepoDir,
+			CanonicalDocs: docs,
+			NetDiff:       "diff --git a/pkg/a/a.go b/pkg/a/a.go\n@@ -1 +1 @@\n+x := 1\n",
+			Architecture: ArchitectureAnalysis{
+				UnchangedCanonicalDocs: docs.All(),
+				UnchangedADRs:          docs.ADRs,
+			},
+		},
+	})
+	if !strings.Contains(prompt, "omitted_authority_docs:\n  - docs/architecture-blueprint.md") {
+		t.Fatalf("expected omitted_authority_docs in prompt")
+	}
+	if strings.Contains(prompt, "core authority docs are 100% inlined") {
+		t.Fatalf("must not claim authority docs are 100%% inlined when blueprint was omitted")
+	}
+}
+
+func TestArchitectureUnifiedClassifiersAdocMultiLangTestsAndRootLockfiles(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("go.mod", []byte("module example.com/root\n\ngo 1.24\n"))
+	f.WriteFile("main.go", []byte("package main\n\nimport \"os/exec\"\n\nvar _ = exec.Command\n"))
+	f.WriteFile("docs/specs/16-adoc/spec.adoc", []byte("= Spec 16\n\nInvariant: monotonic state.\n"))
+	f.CommitAll("seed")
+
+	// .adoc design doc triggers design_doc_change.
+	adocDiff := "diff --git a/docs/specs/16-adoc/spec.adoc b/docs/specs/16-adoc/spec.adoc\n@@ -1,3 +1,3 @@\n-Invariant: monotonic state.\n+Invariant: strictly monotonic state.\n"
+	adocManifest := BuildDiffManifest(adocDiff, []string{"docs/specs/16-adoc/spec.adoc"})
+	adocRes := AnalyzeArchitecture(f.RepoDir, adocDiff, &adocManifest, nil, nil)
+	if !adocRes.Active || !slices.Contains(adocRes.Signals, signalDesignDocChange) {
+		t.Fatalf("expected .adoc spec to trigger design_doc_change, got %+v", adocRes)
+	}
+
+	// 100-line edits in root tests/, multi-language tests, openapi tests, and root go.sum must
+	// not trigger substantial_code_rewrite and must not pass "." to depgraph.
+	noiseFiles := []string{"tests/test_helper.py", "crates/a/foo_test.rs", "web/openapi.spec.ts", "go.sum"}
+	var diffBuf strings.Builder
+	for _, nf := range noiseFiles {
+		fmt.Fprintf(&diffBuf, "diff --git a/%s b/%s\n@@ -1,1 +1,100 @@\n", nf, nf)
+		diffBuf.WriteString(strings.Repeat("+line = 1\n", 100))
+	}
+	noiseManifest := BuildDiffManifest(diffBuf.String(), noiseFiles)
+	noiseRes := AnalyzeArchitecture(f.RepoDir, diffBuf.String(), &noiseManifest, nil, nil)
+	if slices.Contains(noiseRes.Signals, signalSubstantialRewrite) {
+		t.Fatalf("expected test/lockfile edits excluded from substantial_code_rewrite, got %v", noiseRes.Signals)
+	}
+	if len(noiseRes.PackageImports) != 0 {
+		t.Fatalf("expected zero package_imports for test/lockfile edits (must not scan root main.go), got %v", noiseRes.PackageImports)
+	}
+}
+
+func TestBranchModifiedADRAndHolisticSignalGate(t *testing.T) {
+	docs := memory.CanonicalDocs{ADRs: []string{"docs/adr/0001-mod.md", "docs/adr/0002-keep.md"}}
+	m := BuildDiffManifest("diff --git a/pkg/a/a.go b/pkg/a/a.go\n@@ -1 +1 @@\n+x := 1\n", []string{"pkg/a/a.go"})
+	res := AnalyzeArchitecture(t.TempDir(), "", &m, nil, &docs, "docs/adr/0001-mod.md")
+	lead := BuildLeadRound1Prompt(&LeadRound1PromptInput{CanonicalDocs: docs, ExcludedPaths: []string{"docs/adr/0001-mod.md"}})
+	if slices.Contains(res.UnchangedADRs, "docs/adr/0001-mod.md") || !slices.Contains(res.UnchangedADRs, "docs/adr/0002-keep.md") || strings.Contains(lead, "0001-mod.md") || !strings.Contains(lead, "0002-keep.md") {
+		t.Fatalf("branch ADR leaked: adrs=%v lead=%s", res.UnchangedADRs, lead)
+	}
+	o, req, arch := &Orchestrator{}, &protocol.Round1Request{BatchPhase: protocol.BatchPhaseHolisticFinal, ChangedFiles: []string{"pkg/a/a.go"}}, &lens.ResolvedLens{ID: lensIDArchitecture, Enabled: true}
+	if got := o.skipReasonForLens(arch, req, false, false, nil); got != "no_architectural_signals" {
+		t.Fatalf("got %q, want no_architectural_signals", got)
+	}
+	arch.Paths = []string{"other/**"}
+	if got := o.skipReasonForLens(arch, req, false, true, []string{signalContractOrBoundary}); got != skipReasonPathFilter {
+		t.Fatalf("got %q, want path_filter", got)
+	}
+	// >160 KiB: uncovered T1 inlined, covered T1 + uncovered CHANGELOG.md omitted.
+	largeDiff := "diff --git a/pkg/a/a.go b/pkg/a/a.go\n@@ -1 +1 @@\n+" + strings.Repeat("a", 100*1024) + "\n" +
+		"diff --git a/pkg/b/b.go b/pkg/b/b.go\n@@ -1 +1 @@\n+" + strings.Repeat("b", 100*1024) + "\n" +
+		"diff --git a/CHANGELOG.md b/CHANGELOG.md\n@@ -1 +1 @@\n+" + strings.Repeat("c", 70*1024) + "\n"
+	packed := diffpack.PackArchitectureDiff(largeDiff, &diffpack.PackOptions{ArchCoveredPaths: map[string]bool{"pkg/b/b.go": true}})
+	if packed.Complete || !strings.Contains(packed.InlineBody, "pkg/a/a.go") || len(packed.Omitted) != 2 {
+		t.Fatalf("unexpected large pack: complete=%v omitted=%+v", packed.Complete, packed.Omitted)
+	}
+	if !allOmittedArchCovered(&packed, []string{"pkg/b/b.go"}) || allOmittedArchCovered(&packed, nil) {
+		t.Fatalf("allOmittedArchCovered mismatch for boilerplate + covered T1: %+v", packed.Omitted)
+	}
 }

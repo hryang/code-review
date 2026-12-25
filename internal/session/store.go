@@ -53,6 +53,7 @@ type State struct {
 	NextActionHint        string                        `json:"next_action_hint"`
 	Batch                 *protocol.BatchState          `json:"batch,omitempty"`
 	BatchStartBlobs       map[string]string             `json:"batch_start_blob,omitempty"`
+	BatchArchBlobs        map[string]string             `json:"batch_arch_blobs,omitempty"`
 	CreatedAt             time.Time                     `json:"created_at"`
 	UpdatedAt             time.Time                     `json:"updated_at"`
 }

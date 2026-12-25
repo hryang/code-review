@@ -29,24 +29,40 @@ const (
 	priorDigestP1ItemMax    = 320
 	priorDigestP1RatMax     = 180
 	priorDigestP2ItemMax    = 160
+	priorArchDigestMaxBytes = 4096
 )
 
 // BatchCoverage persists monotonic per-file approved blob cursors and compact
 // cross-session ruling/advisory digests under CR_HOME worktree state.
 type BatchCoverage struct {
-	SchemaVersion     int                          `json:"schema_version"`
-	UpdatedAt         string                       `json:"updated_at"`
-	LastSessionID     string                       `json:"last_session_id,omitempty"`
-	HolisticFinalDone bool                         `json:"holistic_final_done"`
-	Files             map[string]FileCoverageEntry `json:"files"`
-	PriorDigestItems  []PriorDigestItem            `json:"prior_digest_items,omitempty"`
+	SchemaVersion       int                          `json:"schema_version"`
+	UpdatedAt           string                       `json:"updated_at"`
+	LastSessionID       string                       `json:"last_session_id,omitempty"`
+	HolisticFinalDone   bool                         `json:"holistic_final_done"`
+	DeferArchToHolistic *bool                        `json:"defer_arch_to_holistic,omitempty"`
+	Files               map[string]FileCoverageEntry `json:"files"`
+	PriorDigestItems    []PriorDigestItem            `json:"prior_digest_items,omitempty"`
+	PriorArchItems      []PriorArchItem              `json:"prior_arch_items,omitempty"`
+}
+
+// PriorArchItem captures a compact architecture-lens Finding or ruling summary
+// rolled forward from package_batch passes into holistic_final.
+type PriorArchItem struct {
+	SessionID string                 `json:"session_id"`
+	FindingID string                 `json:"finding_id"`
+	BaseBlob  string                 `json:"base_blob,omitempty"`
+	Status    protocol.FindingStatus `json:"status"`
+	File      string                 `json:"file"`
+	Title     string                 `json:"title"`
+	Summary   string                 `json:"summary,omitempty"`
 }
 
 // FileCoverageEntry tracks base and last approved blob SHAs for one file path.
 // Empty string denotes an absent or deleted file.
 type FileCoverageEntry struct {
-	BaseBlob     string `json:"base_blob"`
-	ApprovedBlob string `json:"approved_blob"`
+	BaseBlob         string `json:"base_blob"`
+	ApprovedBlob     string `json:"approved_blob"`
+	ArchReviewedBlob string `json:"arch_reviewed_blob,omitempty"`
 }
 
 // PriorDigestItem stores a compact ruling or open advisory signature used to
@@ -90,6 +106,7 @@ func EmptyBatchCoverage(now time.Time) BatchCoverage {
 		UpdatedAt:        now.UTC().Format(time.RFC3339),
 		Files:            make(map[string]FileCoverageEntry),
 		PriorDigestItems: []PriorDigestItem{},
+		PriorArchItems:   []PriorArchItem{},
 	}
 }
 
@@ -216,7 +233,7 @@ func ReconcileCoverageWithTreeDiff(
 			missingPaths = append(missingPaths, p)
 		}
 		if approvedBlob == curBlob {
-			res.Clean[p] = FileCoverageEntry{BaseBlob: baseBlob, ApprovedBlob: approvedBlob}
+			res.Clean[p] = cleanCoverageEntry(cov, p, baseBlob, approvedBlob)
 			continue
 		}
 		pendingPairs = append(pendingPairs, snapshot.BlobPair{Path: p, OldBlob: approvedBlob, NewBlob: curBlob})
@@ -233,16 +250,47 @@ func ReconcileCoverageWithTreeDiff(
 	}
 	pruneAllStaleBaseDigestItems(cov, baseBlobs)
 
+	warnings = finalizeReconcileFlags(cov, &res, missingPaths)
+	return res, warnings, nil
+}
+
+func cleanCoverageEntry(cov *BatchCoverage, relPath, baseBlob, approvedBlob string) FileCoverageEntry {
+	entry := FileCoverageEntry{BaseBlob: baseBlob, ApprovedBlob: approvedBlob}
+	if prev, ok := cov.Files[relPath]; ok && prev.BaseBlob == baseBlob && prev.ArchReviewedBlob == approvedBlob {
+		entry.ArchReviewedBlob = prev.ArchReviewedBlob
+	}
+	return entry
+}
+
+func finalizeReconcileFlags(cov *BatchCoverage, res *ReconciledCoverage, missingPaths []string) []protocol.Warning {
+	var warnings []protocol.Warning
 	if len(missingPaths) > 0 {
 		warnings = append(warnings, protocol.Warning{
 			Code:    protocol.WarningMissingApprovedBlob,
 			Message: fmt.Sprintf("Reset %d file cursor(s) whose approved_blob was pruned by git gc: %s", len(missingPaths), strings.Join(missingPaths, ", ")),
 		})
 	}
+	if !res.HasMatchingPriorRecord || (cov.HolisticFinalDone && (len(res.Pending) > 0 || res.ResetOccurred)) {
+		cov.DeferArchToHolistic = nil
+	}
+	prunePendingNonRulingArchItems(cov, res.Pending)
 	if len(res.Pending) > 0 || res.ResetOccurred {
 		cov.HolisticFinalDone = false
 	}
-	return res, warnings, nil
+	return warnings
+}
+
+func prunePendingNonRulingArchItems(cov *BatchCoverage, pending []PendingFile) {
+	if cov == nil || len(pending) == 0 || len(cov.PriorArchItems) == 0 {
+		return
+	}
+	pendSet := make(map[string]bool, len(pending))
+	for i := range pending {
+		pendSet[pending[i].Path] = true
+	}
+	cov.PriorArchItems = slices.DeleteFunc(cov.PriorArchItems, func(it PriorArchItem) bool {
+		return pendSet[it.File] && !isArchRulingStatus(it.Status)
+	})
 }
 
 func populatePendingDiffs(ctx context.Context, repoRoot string, pairs []snapshot.BlobPair, meta []PendingFile, baseTreeDiff *snapshot.DiffResult, res *ReconciledCoverage) error {
@@ -391,38 +439,64 @@ func pruneRevertedCursor(cov *BatchCoverage, relPath, baseBlob string) bool {
 	if entry.BaseBlob != baseBlob {
 		pruneDigestForBaseDrift(cov, relPath, baseBlob)
 	}
+	pruneAllDigestsForFile(cov, relPath)
 	delete(cov.Files, relPath)
 	return true
 }
 
-func pruneAllStaleBaseDigestItems(cov *BatchCoverage, baseBlobs map[string]string) {
-	if cov == nil || len(cov.PriorDigestItems) == 0 {
+func pruneAllDigestsForFile(cov *BatchCoverage, relPath string) {
+	if cov == nil {
 		return
 	}
-	kept := cov.PriorDigestItems[:0]
-	for i := range cov.PriorDigestItems {
-		it := cov.PriorDigestItems[i]
-		if it.BaseBlob != "" && it.BaseBlob != baseBlobs[it.File] {
-			continue
-		}
-		kept = append(kept, it)
+	cov.PriorDigestItems = slices.DeleteFunc(cov.PriorDigestItems, func(it PriorDigestItem) bool {
+		return it.File == relPath
+	})
+	cov.PriorArchItems = slices.DeleteFunc(cov.PriorArchItems, func(it PriorArchItem) bool {
+		return it.File == relPath
+	})
+}
+
+func pruneAllStaleBaseDigestItems(cov *BatchCoverage, baseBlobs map[string]string) {
+	if cov == nil {
+		return
 	}
-	cov.PriorDigestItems = kept
+	cov.PriorDigestItems = slices.DeleteFunc(cov.PriorDigestItems, func(it PriorDigestItem) bool {
+		return it.BaseBlob != baseBlobs[it.File]
+	})
+	cov.PriorArchItems = slices.DeleteFunc(cov.PriorArchItems, func(it PriorArchItem) bool {
+		return it.BaseBlob != baseBlobs[it.File]
+	})
 }
 
 func pruneDigestForBaseDrift(cov *BatchCoverage, relPath, newBaseBlob string) {
-	if cov == nil || len(cov.PriorDigestItems) == 0 {
+	if cov == nil {
 		return
 	}
-	kept := cov.PriorDigestItems[:0]
-	for i := range cov.PriorDigestItems {
-		it := cov.PriorDigestItems[i]
-		if it.File == relPath && (it.BaseBlob == "" || it.BaseBlob != newBaseBlob) {
-			continue
-		}
-		kept = append(kept, it)
+	cov.PriorDigestItems = slices.DeleteFunc(cov.PriorDigestItems, func(it PriorDigestItem) bool {
+		return it.File == relPath && it.BaseBlob != newBaseBlob
+	})
+	cov.PriorArchItems = slices.DeleteFunc(cov.PriorArchItems, func(it PriorArchItem) bool {
+		return it.File == relPath && it.BaseBlob != newBaseBlob
+	})
+}
+
+func isArchRulingStatus(status protocol.FindingStatus) bool {
+	return status == protocol.FindingStatusRebuttalAccepted ||
+		status == protocol.FindingStatusOverruled ||
+		status == protocol.FindingStatusExempted
+}
+
+func pruneSupersededArchItemsForFiles(cov *BatchCoverage, files []string, currentSessionID string) {
+	if cov == nil || len(files) == 0 || len(cov.PriorArchItems) == 0 {
+		return
 	}
-	cov.PriorDigestItems = kept
+	fileSet := make(map[string]bool, len(files))
+	for _, f := range files {
+		fileSet[f] = true
+	}
+	cov.PriorArchItems = slices.DeleteFunc(cov.PriorArchItems, func(it PriorArchItem) bool {
+		return fileSet[it.File] && it.SessionID != currentSessionID && !isArchRulingStatus(it.Status)
+	})
 }
 
 // UpsertPriorDigestItem inserts, replaces, or (for FindingStatusFixed) removes a digest
@@ -629,16 +703,21 @@ func packPriority2Advisories(advisories []PriorDigestItem, curTopDirs map[string
 }
 
 func hasMultipleSessions(items []PriorDigestItem) bool {
+	return hasMultipleDistinctSessions(items, func(it *PriorDigestItem) string { return it.SessionID })
+}
+
+func hasMultipleDistinctSessions[T any](items []T, getSession func(*T) string) bool {
 	first := ""
 	for i := range items {
-		if items[i].SessionID == "" {
+		sess := getSession(&items[i])
+		if sess == "" {
 			continue
 		}
 		if first == "" {
-			first = items[i].SessionID
+			first = sess
 			continue
 		}
-		if items[i].SessionID != first {
+		if sess != first {
 			return true
 		}
 	}
@@ -713,4 +792,70 @@ func truncateDigestAtLineBoundary(s string, maxBytes int) string {
 		return truncateUTF8Bytes(s, limit) + "\n" + closing
 	}
 	return s[:cut+1] + closing
+}
+
+// UpsertPriorArchItem inserts or replaces one architecture-attributed finding
+// summary keyed by (SessionID, FindingID), pruning superseded prior-session
+// non-ruling entries for the same file when a non-ruling item is recorded.
+func UpsertPriorArchItem(cov *BatchCoverage, item *PriorArchItem) {
+	if cov == nil || item == nil || item.FindingID == "" {
+		return
+	}
+	copied := *item
+	copied.Title = sanitizeDigestText(copied.Title, 120)
+	copied.Summary = sanitizeDigestText(copied.Summary, 160)
+	if !isArchRulingStatus(copied.Status) && copied.File != "" {
+		cov.PriorArchItems = slices.DeleteFunc(cov.PriorArchItems, func(cur PriorArchItem) bool {
+			return cur.File == copied.File && cur.SessionID != copied.SessionID && !isArchRulingStatus(cur.Status)
+		})
+	}
+	for i := range cov.PriorArchItems {
+		cur := &cov.PriorArchItems[i]
+		if cur.SessionID == copied.SessionID && cur.FindingID == copied.FindingID {
+			*cur = copied
+			return
+		}
+	}
+	cov.PriorArchItems = append(cov.PriorArchItems, copied)
+}
+
+// FormatPriorArchDigest renders a deterministic <= 4,096-byte UTF-8-safe summary
+// of architecture findings and rulings accumulated across package_batch passes.
+func FormatPriorArchDigest(items []PriorArchItem) string {
+	if len(items) == 0 {
+		return ""
+	}
+	const openTag = "<cr_prior_arch_digest>\n"
+	const closeTag = "</cr_prior_arch_digest>\n"
+
+	multiSession := hasMultipleDistinctSessions(items, func(it *PriorArchItem) string { return it.SessionID })
+
+	var b strings.Builder
+	b.WriteString(openTag)
+	used := len(openTag) + len(closeTag)
+	omitted := 0
+	for i := len(items) - 1; i >= 0; i-- {
+		it := &items[i]
+		id := formatDigestID(it.SessionID, it.FindingID, multiSession)
+		raw := fmt.Sprintf("- [%s] %s (%s) %s", it.Status, id, sanitizeDigestText(it.File, 120), sanitizeDigestText(it.Title, 120))
+		if it.Summary != "" {
+			raw += " | " + sanitizeDigestText(it.Summary, 160)
+		}
+		line := truncateUTF8Bytes(raw, priorDigestP1ItemMax) + "\n"
+		omitReserve := 0
+		if i > 0 {
+			omitReserve = len(fmt.Sprintf("... (%d older architecture entries omitted)\n", i))
+		}
+		if used+len(line)+omitReserve > priorArchDigestMaxBytes {
+			omitted = i + 1
+			break
+		}
+		b.WriteString(line)
+		used += len(line)
+	}
+	if omitted > 0 {
+		_, _ = fmt.Fprintf(&b, "... (%d older architecture entries omitted)\n", omitted)
+	}
+	b.WriteString(closeTag)
+	return b.String()
 }

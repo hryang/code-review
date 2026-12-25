@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
@@ -124,11 +125,17 @@ type RepoContextSummary struct {
 	Architecture         ArchitectureAnalysis
 	PatchPath            string
 	BaseRef              string
+	RepoRoot             string
+	NetDiff              string
 	BatchPhase           protocol.BatchPhase
 	BatchIndex           int
 	TotalBatches         int
 	BatchFiles           []string
 	GlobalChangeOverview string
+	PriorBatchesDigest   string
+	PriorArchDigest      string
+	ArchCoveredFiles     []string
+	ArchPackedDiff       *diffpack.PackedDiff
 }
 
 // LensPromptInput carries the data required to render a tailored <cr_context> lens prompt.
@@ -182,9 +189,7 @@ func HasCodeOrBuildChanges(changedFiles []string) bool {
 			continue
 		}
 		lower := strings.ToLower(norm)
-		if strings.HasSuffix(lower, ".md") ||
-			strings.HasSuffix(lower, ".rst") ||
-			strings.HasSuffix(lower, ".txt") && !IsDependencyManifest(norm) {
+		if isDocFile(lower) && !IsDependencyManifest(norm) {
 			continue
 		}
 		if strings.HasPrefix(lower, "license") || strings.HasPrefix(path.Base(lower), "license") {
@@ -354,13 +359,36 @@ func BuildLensPrompt(in *LensPromptInput) string {
 	}
 	WriteStringList(&b, "asset_dirs", in.AssetDirs)
 
+	var archPacked diffpack.PackedDiff
+	var authBlock string
+	var omittedAuthDocs []string
+	isArch := in.Lens.ID == lensIDArchitecture
+	if isArch && ctx != nil {
+		if ctx.ArchPackedDiff != nil {
+			archPacked = *ctx.ArchPackedDiff
+		} else {
+			archPacked = BuildArchitectureDiffPack(ctx)
+		}
+		authBlock, omittedAuthDocs = BuildAuthorityDocsBlock(
+			ctx.RepoRoot,
+			&ctx.CanonicalDocs,
+			ctx.Architecture.UnchangedCanonicalDocs,
+			ctx.Architecture.UnchangedADRs,
+			diffpack.MaxArchAuthorityDocsBytes,
+		)
+	}
+	authComplete := len(omittedAuthDocs) == 0
+
 	b.WriteString("\n[NON-INTERACTIVE HEADLESS CONSTRAINTS]\n")
 	b.WriteString("- Automated headless review: do NOT ask the user questions or wait for confirmation.\n")
 	b.WriteString("- Read-only workspace: do NOT edit, create, delete, or stage any files in the real repository.\n")
 	b.WriteString("- Single-process execution: do NOT spawn nested subagents or multi-model broadcasts.\n")
 	b.WriteString("- Use the provided snapshot patch (includes untracked files) and <cr_diff_manifest>; do NOT call private wrapper scripts or run raw git diff.\n")
-	b.WriteString("- Large-diff efficiency: when <cr_diff_manifest> lists >15 files or the snapshot patch exceeds ~1,500 lines, do NOT read the entire .patch file linearly chunk-by-chunk. Prioritize high-risk production source files from <cr_diff_manifest> and inspect them directly in parallel batches.\n")
-	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete all file/patch inspection in at most 5 tool-call turns by batching 8-12 parallel read_file or search calls per turn. When <cr_diff_manifest> lists >20 files, triage and audit the highest-risk production source files first and briefly note skipped low-risk test/doc files rather than reading 100+ files one by one. By turn 6 at the latest, call NO tools and output your complete Markdown review immediately.\n")
+	if isArch {
+		writeArchTurnBudget(&b, archPacked.Complete, authComplete)
+	} else {
+		writeDefaultLensTurnBudget(&b, true)
+	}
 	b.WriteString("- Output free-form Markdown findings with exact file paths, line numbers, and concrete source evidence. Do NOT wrap output in JSON.\n")
 	if in.Lens.AxisFocus != "" {
 		_, _ = fmt.Fprintf(&b, "- AXIS FOCUS LOCK: review ONLY the %q axis. Ignore findings belonging to other axes.\n", in.Lens.AxisFocus)
@@ -369,11 +397,7 @@ func BuildLensPrompt(in *LensPromptInput) string {
 		b.WriteString("- SIMPLIFICATION MODE LOCK: pragmatic 'full' review mode. Do NOT question whether already-specified business requirements should exist, and do NOT suggest removing trust-boundary validation, error handling, security checks, or accessibility safeguards ('Lazy, Not Sloppy').\n")
 	}
 
-	if ctx != nil {
-		WriteBatchScopeContext(&b, ctx.BatchPhase, ctx.BatchIndex, ctx.TotalBatches, ctx.BatchFiles, ctx.GlobalChangeOverview)
-		writeDiffManifest(&b, &ctx.DiffManifest)
-		writeTailoredKnowledgePack(&b, in.Lens, ctx)
-	}
+	writeLensContextBody(&b, in.Lens, ctx, isArch, &archPacked, authBlock, omittedAuthDocs)
 	b.WriteString("</cr_context>\n")
 
 	if strings.TrimSpace(in.Lens.SkillContent) != "" {
@@ -389,7 +413,11 @@ func BuildLensPrompt(in *LensPromptInput) string {
 	b.WriteString("- Do NOT spawn nested subagents or workflows (invoke_subagent, define_subagent, run_workflow).\n")
 	b.WriteString("- Do NOT call exit_plan_mode or enter_plan_mode; deliver your complete Markdown review directly in this turn.\n")
 	b.WriteString("- Do NOT edit, create, delete, or stage any files in the reviewed repository.\n")
-	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete all file/patch inspection in at most 5 tool-call turns by batching 8-12 parallel read_file or search calls per turn. When <cr_diff_manifest> lists >20 files, triage and audit the highest-risk production source files first and briefly note skipped low-risk test/doc files rather than reading 100+ files one by one. By turn 6 at the latest, call NO tools and output your complete Markdown review immediately.\n")
+	if isArch {
+		writeArchTurnBudget(&b, archPacked.Complete, authComplete)
+	} else {
+		writeDefaultLensTurnBudget(&b, false)
+	}
 	b.WriteString("- Output your review directly as free-form Markdown in your final message.\n")
 	b.WriteString("</cr_execution_override>\n")
 
@@ -682,7 +710,7 @@ func (s *manifestParserState) consumeLine(line string) {
 	switch {
 	case strings.HasPrefix(line, "diff --git "):
 		s.finalizeHunk()
-		oldPath, newPath := parseGitDiffPaths(line)
+		oldPath, newPath := diffpack.ParseGitDiffPaths(line)
 		s.current = nil
 		s.pendingRenameFrom = ""
 		target := newPath
@@ -746,6 +774,11 @@ func (s *manifestParserState) handleRenameTo(raw string) {
 
 func (s *manifestParserState) handlePlusHeader(raw string) {
 	p := strings.TrimSpace(raw)
+	if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
+		if unq, err := strconv.Unquote(p); err == nil {
+			p = unq
+		}
+	}
 	if p == "/dev/null" {
 		return
 	}
@@ -828,15 +861,6 @@ func coalesceIntervals(in []lineInterval) []lineInterval {
 	return merged
 }
 
-func parseGitDiffPaths(line string) (oldPath, newPath string) {
-	rest := strings.TrimPrefix(line, "diff --git ")
-	oldPart, newPart, ok := strings.Cut(rest, " b/")
-	if !ok {
-		return "", ""
-	}
-	return normalizeRepoPath(strings.TrimPrefix(oldPart, "a/")), normalizeRepoPath(newPart)
-}
-
 func parseUnifiedHunkStart(line string) (int, bool) {
 	_, rest, ok := strings.Cut(line, " +")
 	if !ok {
@@ -887,16 +911,11 @@ func classifyFileDomains(relPath string) []string {
 }
 
 func isDocDomainPath(lower string) bool {
-	return strings.HasSuffix(lower, ".md") ||
-		strings.HasSuffix(lower, ".rst") ||
-		(strings.HasSuffix(lower, ".txt") && !IsDependencyManifest(lower))
+	return diffpack.IsDocPath(lower)
 }
 
 func isTestDomainPath(lower string) bool {
-	base := path.Base(lower)
-	return strings.HasSuffix(lower, "_test.go") ||
-		containsAny(lower, ".test.", ".spec.", "/test/", "/tests/", "__tests__/") ||
-		strings.HasPrefix(base, "test_")
+	return diffpack.IsTestCodePath(lower)
 }
 
 func isFrontendDomainPath(lower string) bool {
@@ -927,7 +946,7 @@ func extractDependencyHighlights(netDiff string, depFiles []string) string {
 	lines := 0
 	for line := range strings.SplitSeq(netDiff, "\n") {
 		if strings.HasPrefix(line, "diff --git ") {
-			_, newP := parseGitDiffPaths(line)
+			_, newP := diffpack.ParseGitDiffPaths(line)
 			if depSet[newP] {
 				activeFile = newP
 				_, _ = fmt.Fprintf(&b, "  [%s]\n", newP)
@@ -1007,4 +1026,232 @@ func hasAnySuffix(s string, suffixes ...string) bool {
 		}
 	}
 	return false
+}
+
+// BuildArchitectureDiffPack packs ctx.NetDiff losslessly by whole-file tier
+// (T0 design/spec/manifest, T1 all-language production code) within 160 KiB.
+func BuildArchitectureDiffPack(ctx *RepoContextSummary) diffpack.PackedDiff {
+	if ctx == nil || strings.TrimSpace(ctx.NetDiff) == "" {
+		return diffpack.PackedDiff{Complete: true}
+	}
+	explicitT0 := make(map[string]bool)
+	addAll := func(paths []string) {
+		for _, p := range paths {
+			if norm := normalizeRepoPath(p); norm != "" {
+				explicitT0[norm] = true
+			}
+		}
+	}
+	addAll(ctx.Architecture.ModifiedDesignDocs)
+	addAll(ctx.SpecPaths)
+	addAll(ctx.Architecture.UnchangedADRs)
+	addAll(ctx.Architecture.UnchangedCanonicalDocs)
+
+	return diffpack.PackArchitectureDiff(ctx.NetDiff, &diffpack.PackOptions{
+		MaxBytes:         diffpack.MaxArchInlineDiffBytes,
+		ExplicitT0:       explicitT0,
+		PriorityDirs:     extractPriorityDirsFromImports(ctx.Architecture.PackageImports),
+		PriorityFiles:    normalizePathSet(ctx.Architecture.ContractFiles),
+		ArchCoveredPaths: normalizePathSet(ctx.ArchCoveredFiles),
+	})
+}
+
+func extractPriorityDirsFromImports(lines []string) map[string]bool {
+	if len(lines) == 0 {
+		return nil
+	}
+	dirs := make(map[string]bool)
+	for _, line := range lines {
+		if rest, ok := strings.CutPrefix(line, "[cycle] "); ok {
+			for part := range strings.SplitSeq(rest, " <-> ") {
+				if p := strings.TrimSpace(part); p != "" {
+					dirs[p] = true
+				}
+			}
+			continue
+		}
+		if lhs, _, ok := strings.Cut(line, " -> "); ok {
+			if p := strings.TrimSpace(lhs); p != "" {
+				dirs[p] = true
+			}
+		}
+	}
+	return dirs
+}
+
+// BuildAuthorityDocsBlock reads and greedily packs unchanged canonical docs and ADRs
+// within maxBytes (default 32 KiB), returning the XML block and any skipped/truncated paths.
+func BuildAuthorityDocsBlock(repoRoot string, docs *memory.CanonicalDocs, unchangedCanonical, unchangedADRs []string, maxBytes int) (inlinedBlock string, omittedDocs []string) {
+	if strings.TrimSpace(repoRoot) == "" || docs == nil {
+		return "", nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = diffpack.MaxArchAuthorityDocsBytes
+	}
+	allowed := normalizePathSet(unchangedCanonical)
+	for _, adr := range unchangedADRs {
+		if norm := normalizeRepoPath(adr); norm != "" {
+			allowed[norm] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return "", nil
+	}
+	ordered := collectAuthorityDocOrder(docs, unchangedADRs, allowed)
+	if len(ordered) == 0 {
+		return "", nil
+	}
+
+	const openTag = "<cr_authority_docs>\n"
+	const closeTag = "</cr_authority_docs>\n"
+	cleanRoot := filepath.Clean(repoRoot)
+	var b strings.Builder
+	b.WriteString(openTag)
+	used := len(openTag) + len(closeTag)
+	wroteAny := false
+	firstNonEmptyRel := ""
+	firstNonEmptyData := ""
+
+	for _, rel := range ordered {
+		data := readBoundedFile(filepath.Join(cleanRoot, filepath.FromSlash(rel)), maxBytes+1)
+		if strings.TrimSpace(data) == "" {
+			continue
+		}
+		if firstNonEmptyRel == "" {
+			firstNonEmptyRel = rel
+			firstNonEmptyData = data
+		}
+		var fits bool
+		used, wroteAny, fits = appendAuthorityDocFull(&b, rel, data, maxBytes, used, wroteAny)
+		if !fits {
+			omittedDocs = append(omittedDocs, rel)
+			continue
+		}
+	}
+
+	if !wroteAny && firstNonEmptyRel != "" {
+		used, wroteAny = appendAuthorityDocTruncated(&b, firstNonEmptyRel, firstNonEmptyData, maxBytes, used)
+		_ = used
+	}
+	if !wroteAny {
+		return "", omittedDocs
+	}
+	b.WriteString(closeTag)
+	return b.String(), omittedDocs
+}
+
+func appendAuthorityDocFull(b *strings.Builder, rel, data string, maxBytes, used int, wroteAny bool) (nextUsed int, nextWrote, fits bool) {
+	header := fmt.Sprintf("<authority_doc path=%q>\n", rel)
+	footer := "\n</authority_doc>\n"
+	trimmed := strings.TrimRight(data, "\n")
+	entryLen := len(header) + len(trimmed) + len(footer)
+	if used+entryLen <= maxBytes {
+		b.WriteString(header)
+		b.WriteString(trimmed)
+		b.WriteString(footer)
+		return used + entryLen, true, true
+	}
+	return used, wroteAny, false
+}
+
+func appendAuthorityDocTruncated(b *strings.Builder, rel, data string, maxBytes, used int) (nextUsed int, wrote bool) {
+	header := fmt.Sprintf("<authority_doc path=%q truncated=\"true\">\n", rel)
+	footer := "\n</authority_doc>\n"
+	trimmed := strings.TrimRight(data, "\n")
+	avail := maxBytes - used - len(header) - len(footer)
+	if cut := diffpack.TruncateUTF8LineSafe(trimmed, avail); avail > 0 && cut != "" {
+		b.WriteString(header)
+		b.WriteString(cut)
+		b.WriteString(footer)
+		return used + len(header) + len(cut) + len(footer), true
+	}
+	return used, false
+}
+
+func writeDefaultLensTurnBudget(b *strings.Builder, includeLargeDiff bool) {
+	if includeLargeDiff {
+		b.WriteString("- Large-diff efficiency: when <cr_diff_manifest> lists >15 files or the snapshot patch exceeds ~1,500 lines, do NOT read the entire .patch file linearly chunk-by-chunk. Prioritize high-risk production source files from <cr_diff_manifest> and inspect them directly in parallel batches.\n")
+	}
+	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete all file/patch inspection in at most 5 tool-call turns by batching 8-12 parallel read_file or search calls per turn. When <cr_diff_manifest> lists >20 files, triage and audit the highest-risk production source files first and briefly note skipped low-risk test/doc files rather than reading 100+ files one by one. By turn 6 at the latest, call NO tools and output your complete Markdown review immediately.\n")
+}
+
+func writeLensContextBody(b *strings.Builder, l *lens.ResolvedLens, ctx *RepoContextSummary, isArch bool, archPacked *diffpack.PackedDiff, authBlock string, omittedAuthDocs []string) {
+	if ctx == nil {
+		return
+	}
+	WriteBatchScopeContext(b, ctx.BatchPhase, ctx.BatchIndex, ctx.TotalBatches, ctx.BatchFiles, ctx.GlobalChangeOverview)
+	if ctx.BatchPhase == protocol.BatchPhaseHolisticFinal && (isArch || l.ID == lensIDSpec) {
+		WriteOptionalBlock(b, ctx.PriorBatchesDigest)
+	}
+	if ctx.BatchPhase == protocol.BatchPhaseHolisticFinal && isArch {
+		WriteOptionalBlock(b, ctx.PriorArchDigest)
+	}
+	writeDiffManifest(b, &ctx.DiffManifest)
+	writeTailoredKnowledgePack(b, l, ctx)
+	if isArch {
+		writeArchContextSections(b, archPacked, authBlock, omittedAuthDocs)
+	}
+}
+
+func collectAuthorityDocOrder(docs *memory.CanonicalDocs, unchangedADRs []string, allowed map[string]bool) []string {
+	seen := make(map[string]bool, len(allowed))
+	var ordered []string
+	add := func(rel string) {
+		norm := normalizeRepoPath(rel)
+		if norm == "" || !allowed[norm] || seen[norm] {
+			return
+		}
+		seen[norm] = true
+		ordered = append(ordered, norm)
+	}
+	add(docs.Glossary)
+	add(docs.CodingStandards)
+	add(docs.ArchitectureBlueprint)
+	for _, adr := range unchangedADRs {
+		add(adr)
+	}
+	return ordered
+}
+
+func writeArchTurnBudget(b *strings.Builder, diffComplete, authComplete bool) {
+	if diffComplete && authComplete {
+		b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): All non-test, non-lockfile changes and core authority docs are 100% inlined in <cr_inline_production_diff complete=\"true\"> and <cr_authority_docs>. Do NOT call tools to read snapshot_patch_path or re-read already-inlined files. Use at most 2 parallel read-only tool turns ONLY to inspect unchanged cross-package callers/definitions if needed; by turn 3 at the latest (or turn 1 if inline context suffices), call NO tools and output your complete Markdown review immediately.\n")
+		return
+	}
+	if diffComplete {
+		b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): All non-test, non-lockfile changes are 100% inlined in <cr_inline_production_diff complete=\"true\">. Do NOT call tools to read snapshot_patch_path or re-read already-inlined diff files. Some authority docs exceeded the 32 KiB budget and are listed in omitted_authority_docs; use at most 2 parallel read-only tool turns to inspect relevant omitted_authority_docs and unchanged cross-package callers if needed; by turn 3 at the latest, call NO tools and output your complete Markdown review immediately.\n")
+		return
+	}
+	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Some production/design files exceeded the 160 KiB inline budget and are listed with exact line ranges in <cr_omitted_production_files>. Do NOT read snapshot_patch_path linearly chunk-by-chunk. Use at most 2 parallel ranged read turns targeting those patch_lines ranges, any omitted_authority_docs, and critical unchanged callers; by turn 3 at the latest, call NO tools and output your complete Markdown review immediately.\n")
+}
+
+func writeArchContextSections(b *strings.Builder, packed *diffpack.PackedDiff, authBlock string, omittedAuthDocs []string) {
+	if authBlock != "" {
+		b.WriteByte('\n')
+		b.WriteString(authBlock)
+	}
+	if len(omittedAuthDocs) > 0 {
+		writeStringList(b, "omitted_authority_docs", omittedAuthDocs)
+	}
+	if packed == nil || (packed.InlineBody == "" && packed.ExcludedLockfiles == 0 && packed.ExcludedTests == 0 && len(packed.Omitted) == 0) {
+		return
+	}
+	_, _ = fmt.Fprintf(b, "\n<cr_inline_production_diff complete=\"%t\" excluded_lockfiles=\"%d\" excluded_test_files=\"%d\">\n",
+		packed.Complete, packed.ExcludedLockfiles, packed.ExcludedTests)
+	if packed.InlineBody != "" {
+		b.WriteString(packed.InlineBody)
+		if !strings.HasSuffix(packed.InlineBody, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("</cr_inline_production_diff>\n")
+	if !packed.Complete && len(packed.Omitted) > 0 {
+		b.WriteString("\n<cr_omitted_production_files>\n")
+		for i := range packed.Omitted {
+			om := &packed.Omitted[i]
+			_, _ = fmt.Fprintf(b, "- [%s] %s (+%d/-%d) patch_lines=%d-%d\n",
+				om.Status, om.Path, om.AddedLines, om.DeletedLines, om.StartLine, om.EndLine)
+		}
+		b.WriteString("</cr_omitted_production_files>\n")
+	}
 }

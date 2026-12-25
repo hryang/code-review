@@ -162,16 +162,20 @@ func persistResolveBatchCoverage(ctx context.Context, stateRoot *statefs.RepoRoo
 	if err != nil {
 		return nil, err
 	}
-	recordDigestFromFindings(&cov, state, nil, baseBlobs)
 	counts := ComputeCounts(state.Findings)
+	cleared := counts.BlockingEscalated == 0 && counts.BlockingOpen == 0
+	if cleared && state.Batch.Phase == protocol.BatchPhasePackageBatch {
+		treeBlobs, tbErr := snapshot.TreeBlobs(ctx, root, state.TreeSHA)
+		if tbErr != nil {
+			return nil, tbErr
+		}
+		advanceFilesToCurBlobs(&cov, state.Batch.BatchFiles, baseBlobs, treeBlobs, state.BatchArchBlobs)
+	}
+	recordDigestFromFindings(&cov, state, nil, baseBlobs)
 	var retired []string
-	if counts.BlockingEscalated == 0 && counts.BlockingOpen == 0 {
+	if cleared {
 		if state.Batch.Phase == protocol.BatchPhasePackageBatch {
-			treeBlobs, tbErr := snapshot.TreeBlobs(ctx, root, state.TreeSHA)
-			if tbErr != nil {
-				return nil, tbErr
-			}
-			advanceFilesToCurBlobs(&cov, state.Batch.BatchFiles, baseBlobs, treeBlobs)
+			recordArchDigestFromFindings(&cov, state, baseBlobs)
 		}
 		retired = state.RetireResumeToken(keepRunnerSessions)
 		state.Batch.PendingAdvance = true

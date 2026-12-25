@@ -48,8 +48,8 @@
   - `stats/events.jsonl`（及轮转备份 `.1`）、`stats/outcomes.jsonl`（及轮转备份 `.1`）
 - **Worktree 会话目录（`<CR_HOME>/repos/<repo-slug>-<hash8>/worktrees/<wt-hash8>/`）**：
   - `workspace.lock`：会话写操作非阻塞排他文件锁
-  - `batch_coverage.json`：可选大 Diff 受控分批评审的文件级已审 Blob 游标与跨会话共识账本（`schema_version`, `updated_at`, `last_session_id`, `holistic_final_done`, `files`, `prior_digest_items`）
-  - `sessions/<session-id>/session.json`：会话与 **Finding** 账本（同目录临时文件 + `os.Rename` 原子替换；分批模式下额外持久化 `batch` 与 `batch_start_blob`；内部字段 `runner_conversations` 用于追踪待回收的 `Lead Reviewer` 会话 ID）
+  - `batch_coverage.json`：可选大 Diff 受控分批评审的文件级已审 Blob 游标与跨会话共识账本（`schema_version`, `updated_at`, `last_session_id`, `holistic_final_done`, `defer_arch_to_holistic`, `files[*].{base_blob, approved_blob, arch_reviewed_blob}`, `prior_digest_items`, `prior_arch_items`）
+  - `sessions/<session-id>/session.json`：会话与 **Finding** 账本（同目录临时文件 + `os.Rename` 原子替换；分批模式下额外持久化 `batch`、`batch_start_blob` 与 `batch_arch_blobs`；内部字段 `runner_conversations` 用于追踪待回收的 `Lead Reviewer` 会话 ID）
   - `sessions/<session-id>/round-<k>.patch`：`Net Diff`；`round-<k>.delta.patch`：`Round Delta Diff`（`k >= 2`）；`round-<k>.batch.patch` / `round-<k>.spillover.patch`：分批与跨批溢出补丁
   - `sessions/<session-id>/tmp.index`：当轮临时 `GIT_INDEX_FILE`（`defer` 清理）
 
@@ -196,7 +196,7 @@ telemetry:
 
 标准 `warnings[].code` 枚举：`"spec_source_not_found"`、`"lens_timeout"`、`"lens_failed"`、`"verification_env_unavailable"`、`"orphan_precedent_scope"`、`"unpromoted_precedents"`、`"skipped_untracked_files"`、`"corrupt_telemetry_lines"`、`"corrupt_batch_coverage"`、`"missing_approved_blob"`。
 `SessionEnvelope.batch` 仅在启用受控分批评审（Spec 10）时输出（未启用时 `omitempty` 省略），`phase` 枚举为 `"package_batch"` | `"holistic_final"` | `"complete"`。
-`architecture` 透镜激活时，触发的确定性结构信号列表（`design_doc_change` | `topology_or_manifest_change` | `contract_or_boundary_change` | `substantial_code_rewrite` | `explicit_config`）同时记录于 `<cr_knowledge_pack>` 与本地遥测事件 `stats/events.jsonl`（`runner_invocation.architecture_signals`）；跳过时记录 `lens_runs[].skip_reason: "no_architectural_signals"`。受控分批评审（Spec 10）阶段专用 `lens_runs[].skip_reason` 值：`"deferred_to_holistic_final"`（`package_batch` 延迟 `spec` 至 `holistic_final`）与 `"handled_in_package_batch"`（`holistic_final` 跳过已在各批次审毕的常规透镜）。
+`architecture` 透镜激活时，触发的确定性结构信号列表（`design_doc_change` | `topology_or_manifest_change` | `contract_or_boundary_change` | `substantial_code_rewrite` | `explicit_config`）同时记录于 `<cr_knowledge_pack>` 与本地遥测事件 `stats/events.jsonl`（`runner_invocation.architecture_signals`）；跳过时记录 `lens_runs[].skip_reason: "no_architectural_signals"`。受控分批评审（Spec 10）阶段专用 `lens_runs[].skip_reason` 值：`"deferred_to_holistic_final"`（`package_batch` 延迟 `spec` 至 `holistic_final`；在全分支无损 `T0 + T1` Diff `<= 128 KiB` 时，纯代码 `package_batch` 亦自适应延迟 `architecture` 至 `holistic_final`，见 Spec 15）与 `"handled_in_package_batch"`（`holistic_final` 跳过已在各批次审毕的常规透镜）。`holistic_final` 中 `architecture` 触发零工具单轮超时兜底重试时，遥测 `stats/events.jsonl` 的 `runner_invocation.skip_or_error_code` 记录 `"zero_tool_retry_ok"` 或 `"zero_tool_retry_failed"`。
 
 ### 4.2 `cr reply <session-id> --input <file|->` 请求载荷
 

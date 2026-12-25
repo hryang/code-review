@@ -14,6 +14,8 @@ import (
 var gatedPackages = []string{
 	"internal/cli",
 	"internal/config",
+	"internal/depgraph",
+	"internal/diffpack",
 	"internal/doctor",
 	"internal/eval",
 	"internal/learn",

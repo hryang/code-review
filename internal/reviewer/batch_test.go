@@ -119,7 +119,7 @@ func TestBatchPhaseLensGatingFailClosedAndRoundTelemetry(t *testing.T) {
 			SessionID:    "sess_holistic_fail",
 			Round:        4,
 			BaseRef:      "HEAD~1",
-			NetDiff:      "diff --git a/pkg/a/a.go b/pkg/a/a.go\n+ok\n",
+			NetDiff:      "diff --git a/pkg/a/a.go b/pkg/a/a.go\n@@ -1 +1 @@\n+type A interface { Run() int }\n",
 			SpecPath:     "docs/specs/s.md",
 			ChangedFiles: []string{"pkg/a/a.go"},
 			BatchPhase:   protocol.BatchPhaseHolisticFinal,
