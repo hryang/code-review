@@ -454,28 +454,39 @@ func loadLearnConfig(deps *Dependencies) (config.Config, error) {
 }
 
 func resolveLearnRunner(deps *Dependencies, cfg *config.Config, runnerOverride, modelOverride string) (r protocol.Runner, model string, err error) {
-	model = strings.TrimSpace(modelOverride)
-	if model == "" && cfg != nil {
-		model = cfg.LeadReviewer.Model
-	}
-
-	if deps != nil && deps.Runner != nil {
-		return deps.Runner, model, nil
+	var baseRunner, baseModel string
+	if cfg != nil {
+		baseRunner = strings.TrimSpace(cfg.LeadReviewer.Runner)
+		baseModel = cfg.LeadReviewer.Model
 	}
 
 	name := strings.TrimSpace(runnerOverride)
-	if name == "" && cfg != nil {
-		name = cfg.LeadReviewer.Runner
+	if name == "" {
+		name = baseRunner
 	}
 	if name == "" {
 		name = config.DefaultRunner
 	}
 
+	var modelPtr *string
+	if trimmedModel := strings.TrimSpace(modelOverride); trimmedModel != "" {
+		modelPtr = &trimmedModel
+	}
+	model = config.ReconcileRunnerModel(config.ModelPatchInput{
+		PrevRunner: baseRunner,
+		PrevModel:  baseModel,
+		NewRunner:  &name,
+		NewModel:   modelPtr,
+		DefaultFor: config.DefaultLeadModel,
+	})
+
+	if deps != nil && deps.Runner != nil {
+		return deps.Runner, model, nil
+	}
 	if deps != nil && deps.RunnerFactory != nil {
 		r, err = deps.RunnerFactory(name)
 		return r, model, err
 	}
-
 	r, err = runner.NewByName(name)
 	return r, model, err
 }

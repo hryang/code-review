@@ -57,7 +57,8 @@
   - 在将透镜内容送入 `Runner` 标准输入时，统一前置装配结构化 `<cr_context>` 执行信封，明确覆写四项运行时约束：① 直接给定已解析的基准引用、会话内只读快照补丁路径、`<cr_diff_manifest>` 变更域与文件清单、专属知识包及四级全仓广谱嗅探定位的 `Spec` 路径（无规格源时跳过 `spec` 透镜，并在会话 `warnings` 中记录 `spec_source_not_found` 及 `--spec` / `/to-spec` 补齐引导，严禁从待审 Diff 逆向编造假规格）；② 声明当前为自动化无头评审透镜，禁止向用户发起任何反问或等待确认；③ 严禁修改、创建或暂存真实业务工作区文件，鼓励使用只读文件读取与搜索工具探查上下游调用链与 `--add-dir` 挂载的参考文档树；④ 要求在当前隔离进程内直接完成分析并输出完整 Markdown 报告（必要时按 `axis_focus` 聚焦单一子轴），禁止套娃调用宿主子智能体派生工具。
   - 透镜执行层**不启用** `--json-schema` / `--output-schema` 强制约束，直接采集其最终 Markdown 报告原文交付 **Lead Reviewer**。
 - **并发调度与部分失败降级策略**：
-  - 首轮按可配置并发度（默认 4）并行调度所有激活且匹配当前变更文件路径 Glob 的 **Review Lens**，每路拥有独立超时预算与独立进程组。
+  - 首轮按可配置并发度（默认 `7`，与 7 路内置透镜数目一致）并行调度所有激活且匹配当前变更文件路径 Glob 的 **Review Lens**，每路拥有独立超时预算（默认 `300s`）与独立进程组。
+  - **内置异构模型与 `Runner` 感知默认值（统一由 `config.ReconcileRunnerModel` 收敛）**：默认 `agy` `Runner` 下，**Lead Reviewer** 内置默认 `gemini-4-carbon-high` + `600s` 超时（覆盖首轮 7 镜汇总仲裁、第 2..N 轮无透镜单兵修复/测试/反驳深审与 Schema 重试），全部内置与自定义 `agy` 技能 **Review Lens** 内置默认 `gemini-helium-high` + `300s` 超时；在 `config.yaml`、`<CR_HOME>/lenses/<id>.md` Frontmatter 或 `cr learn --runner` 中切换至非 `agy` `Runner`（或为透镜配置 `command` 原生命令）且未显式指定 `model` 时，自动清空继承的模型为 `""`；若在 `config.yaml` 或 `<CR_HOME>/lenses/<id>.md` Frontmatter 中显式设置 `model: ""`，一律保留为 `""` 以沿用宿主 `Runner` CLI 默认模型。
   - 只要至少 1 路激活透镜成功返回非空评审报告，个别超时或非零退出的透镜记入会话 `warnings`；若所有激活透镜均失败则立即返回退出码 `1`。
 - **`Lead Reviewer` 结构化归一化、优先级仲裁与多轮复核契约**：
   - **Lead Reviewer** 始终开启严格 JSON Schema 输出校验（格式损坏时允许最多 1 次带校验错误信息的自动重试；仍失败则返回退出码 `1`）。

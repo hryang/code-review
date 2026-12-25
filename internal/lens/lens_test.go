@@ -518,6 +518,62 @@ func TestResolveAllPopulatesCompanionSkillsRegression(t *testing.T) {
 	}
 }
 
+func TestGlobalMarkdownRunnerAwareModelDefaults(t *testing.T) {
+	repoRoot := t.TempDir()
+	homeDir := t.TempDir()
+	crHome := t.TempDir()
+
+	writeTestFile(t, filepath.Join(crHome, "lenses", "default_agy.md"), "# Default Agy Lens\nCheck invariants.\n")
+	writeTestFile(t, filepath.Join(crHome, "lenses", "codex_no_model.md"), "---\nrunner: codex\n---\n# Codex Lens\n")
+	writeTestFile(t, filepath.Join(crHome, "lenses", "spec.md"), "---\nrunner: codex\n---\n# Codex Spec Override\n")
+	writeTestFile(t, filepath.Join(crHome, "lenses", "opt_out.md"), "---\nmodel: \"\"\n---\n# Standalone Opt Out\n")
+	writeTestFile(t, filepath.Join(crHome, "lenses", "standards.md"), "---\nmodel: \"\"\n---\n# Standards Opt Out\n")
+	writeTestFile(t, filepath.Join(crHome, "lenses", "correctness.md"), "---\nrunner: agy\nmodel: \"\"\n---\n# Correctness Agy Opt Out\n")
+
+	cfg := config.Default()
+	corr := cfg.Lenses["correctness"]
+	corr.Runner = "codex"
+	corr.Model = "o3"
+	cfg.Lenses["correctness"] = corr
+
+	lenses, err := ResolveAll(repoRoot, homeDir, crHome, &cfg)
+	if err != nil {
+		t.Fatalf("ResolveAll() error = %v", err)
+	}
+	byID := indexByID(lenses)
+
+	if got := byID["default_agy"]; got.Runner != config.DefaultRunner || got.Model != config.DefaultLensModel {
+		t.Errorf("default_agy runner/model = %q/%q, want %q/%q", got.Runner, got.Model, config.DefaultRunner, config.DefaultLensModel)
+	}
+	if got := byID["codex_no_model"]; got.Runner != "codex" || got.Model != "" {
+		t.Errorf("codex_no_model runner/model = %q/%q, want codex/\"\"", got.Runner, got.Model)
+	}
+	if got := byID["spec"]; got.Runner != "codex" || got.Model != "" {
+		t.Errorf("spec override runner/model = %q/%q, want codex/\"\"", got.Runner, got.Model)
+	}
+	if got := byID["opt_out"]; got.Runner != config.DefaultRunner || got.Model != "" {
+		t.Errorf("opt_out runner/model = %q/%q, want %q/\"\"", got.Runner, got.Model, config.DefaultRunner)
+	}
+	if got := byID["standards"]; got.Runner != config.DefaultRunner || got.Model != "" {
+		t.Errorf("standards opt-out runner/model = %q/%q, want %q/\"\"", got.Runner, got.Model, config.DefaultRunner)
+	}
+	if got := byID["correctness"]; got.Runner != config.DefaultRunner || got.Model != "" {
+		t.Errorf("correctness codex->agy opt-out runner/model = %q/%q, want %q/\"\"", got.Runner, got.Model, config.DefaultRunner)
+	}
+
+	// Switching runner to agy on a native command lens with omitted model must keep Model empty.
+	cmdItem := ResolvedLens{
+		ID:      "native_cmd",
+		Runner:  "codex",
+		Model:   "",
+		Command: []string{"codex", "review"},
+	}
+	applyFrontmatter(&cmdItem, &Frontmatter{Runner: config.DefaultRunner})
+	if cmdItem.Runner != config.DefaultRunner || cmdItem.Model != "" {
+		t.Errorf("native_cmd after runner:agy frontmatter = %q/%q, want %q/\"\"", cmdItem.Runner, cmdItem.Model, config.DefaultRunner)
+	}
+}
+
 func indexByID(lenses []ResolvedLens) map[string]ResolvedLens {
 	out := make(map[string]ResolvedLens, len(lenses))
 	for i := range lenses {

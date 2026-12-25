@@ -19,7 +19,7 @@ type Frontmatter struct {
 	AxisFocus   string               `yaml:"axis_focus"`
 	SandboxMode protocol.SandboxMode `yaml:"sandbox_mode"`
 	Runner      string               `yaml:"runner"`
-	Model       string               `yaml:"model"`
+	Model       *string              `yaml:"model"`
 }
 
 func parseFrontmatter(content string) (Frontmatter, string, error) {

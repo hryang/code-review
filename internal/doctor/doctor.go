@@ -216,26 +216,63 @@ type runnerSet struct {
 	isLead          map[string]bool
 	isEnabledLens   map[string]bool
 	enabledLensList []string
+	models          map[string][]string
 }
 
-func collectRunners(cfg *config.Config) runnerSet {
+func collectRunners(cfg *config.Config, opts *Options) runnerSet {
 	rs := runnerSet{
 		isLead:        make(map[string]bool),
 		isEnabledLens: make(map[string]bool),
+		models:        make(map[string][]string),
 	}
 	seen := make(map[string]bool)
-	addRunner := func(name string) {
-		if name == "" || seen[name] {
+	addRunnerModel := func(name, model string) {
+		if name == "" {
 			return
 		}
-		seen[name] = true
-		rs.names = append(rs.names, name)
+		if !seen[name] {
+			seen[name] = true
+			rs.names = append(rs.names, name)
+		}
+		trimmedModel := strings.TrimSpace(model)
+		if !slices.Contains(rs.models[name], trimmedModel) {
+			rs.models[name] = append(rs.models[name], trimmedModel)
+		}
 	}
 
 	lead := strings.TrimSpace(cfg.LeadReviewer.Runner)
 	if lead != "" {
 		rs.isLead[lead] = true
-		addRunner(lead)
+		addRunnerModel(lead, cfg.LeadReviewer.Model)
+	}
+
+	collectEnabledLensRunners(&rs, cfg, opts, addRunnerModel)
+	return rs
+}
+
+func collectEnabledLensRunners(rs *runnerSet, cfg *config.Config, opts *Options, add func(name, model string)) {
+	recordLens := func(name, model string) {
+		if name == "" {
+			return
+		}
+		if !rs.isEnabledLens[name] {
+			rs.isEnabledLens[name] = true
+			rs.enabledLensList = append(rs.enabledLensList, name)
+		}
+		add(name, model)
+	}
+
+	if opts != nil && strings.TrimSpace(opts.RepoRoot) != "" {
+		if resolvedLenses, err := lens.ResolveAll(opts.RepoRoot, opts.HomeDir, opts.CRHome, cfg); err == nil {
+			for i := range resolvedLenses {
+				l := &resolvedLenses[i]
+				if !l.Enabled || l.ResolvedSource == protocol.LensResolvedNativeCmd || len(l.Command) > 0 {
+					continue
+				}
+				recordLens(strings.TrimSpace(l.Runner), l.Model)
+			}
+			return
+		}
 	}
 
 	lensIDs := make([]string, 0, len(cfg.Lenses))
@@ -249,21 +286,12 @@ func collectRunners(cfg *config.Config) runnerSet {
 		if !l.Enabled || len(l.Command) > 0 {
 			continue
 		}
-		name := strings.TrimSpace(l.Runner)
-		if name == "" {
-			continue
-		}
-		if !rs.isEnabledLens[name] {
-			rs.isEnabledLens[name] = true
-			rs.enabledLensList = append(rs.enabledLensList, name)
-		}
-		addRunner(name)
+		recordLens(strings.TrimSpace(l.Runner), l.Model)
 	}
-	return rs
 }
 
 func checkRunners(ctx context.Context, report *Report, cfg *config.Config, opts *Options) {
-	rs := collectRunners(cfg)
+	rs := collectRunners(cfg, opts)
 	if len(rs.names) == 0 {
 		report.add(
 			CategoryRunners,
@@ -325,11 +353,11 @@ func checkRunners(ctx context.Context, report *Report, cfg *config.Config, opts 
 	}
 
 	if opts.ProbeRunners {
-		probeRunners(ctx, report, rs.names, resolved, opts)
+		probeRunners(ctx, report, &rs, resolved, opts)
 	}
 }
 
-func probeRunners(ctx context.Context, report *Report, names []string, resolved map[string]string, opts *Options) {
+func probeRunners(ctx context.Context, report *Report, rs *runnerSet, resolved map[string]string, opts *Options) {
 	factory := opts.RunnerFactory
 	if factory == nil {
 		factory = runner.NewByName
@@ -348,18 +376,20 @@ func probeRunners(ctx context.Context, report *Report, names []string, resolved 
 	}
 	defer func() { _ = statefs.RemoveTempDir(probeDir) }()
 
-	for _, name := range names {
+	for _, name := range rs.names {
 		if _, ok := resolved[name]; !ok {
 			continue
 		}
-		probeOneRunner(ctx, report, name, probeDir, factory, opts.ProbeTimeout)
+		probeOneRunner(ctx, report, name, rs.models[name], probeDir, factory, opts.ProbeTimeout)
 	}
 }
 
 func probeOneRunner(
 	ctx context.Context,
 	report *Report,
-	name, probeDir string,
+	name string,
+	models []string,
+	probeDir string,
 	factory func(string) (protocol.Runner, error),
 	timeout time.Duration,
 ) {
@@ -376,28 +406,47 @@ func probeOneRunner(
 		return
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	_, runErr := r.Run(probeCtx, protocol.RunRequest{
-		Role:        "doctor_probe",
-		WorkDir:     probeDir,
-		SandboxMode: protocol.SandboxRepoReadOnly,
-		Prompt:      "Health check probe. Respond with OK.",
-		Timeout:     timeout,
-	})
-	if runErr != nil {
-		report.add(
-			CategoryRunners,
-			checkName,
-			StatusError,
-			fmt.Sprintf("runner %q probe failed: %s", name, runner.SanitizeErrorDetail(runErr.Error())),
-			fmt.Sprintf("check %s authentication, API key, and network connectivity", name),
-		)
-		return
+	if len(models) == 0 {
+		models = []string{""}
 	}
 
-	report.add(CategoryRunners, checkName, StatusOK, fmt.Sprintf("runner %q probe succeeded", name), "")
+	var nonEmptyModels []string
+	for _, model := range models {
+		if model != "" {
+			nonEmptyModels = append(nonEmptyModels, model)
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, timeout)
+		_, runErr := r.Run(probeCtx, protocol.RunRequest{
+			Role:        "doctor_probe",
+			WorkDir:     probeDir,
+			SandboxMode: protocol.SandboxRepoReadOnly,
+			Prompt:      "Health check probe. Respond with OK.",
+			Model:       model,
+			Timeout:     timeout,
+			Ephemeral:   true,
+		})
+		cancel()
+		if runErr != nil {
+			msg := fmt.Sprintf("runner %q probe failed: %s", name, runner.SanitizeErrorDetail(runErr.Error()))
+			if model != "" {
+				msg = fmt.Sprintf("runner %q (model %q) probe failed: %s", name, model, runner.SanitizeErrorDetail(runErr.Error()))
+			}
+			report.add(
+				CategoryRunners,
+				checkName,
+				StatusError,
+				msg,
+				fmt.Sprintf("check %s authentication, API key, and network connectivity", name),
+			)
+			return
+		}
+	}
+
+	msg := fmt.Sprintf("runner %q probe succeeded", name)
+	if len(nonEmptyModels) > 0 {
+		msg = fmt.Sprintf("runner %q probe succeeded (models: %s)", name, strings.Join(nonEmptyModels, ", "))
+	}
+	report.add(CategoryRunners, checkName, StatusOK, msg, "")
 }
 
 func checkLenses(report *Report, cfg *config.Config, opts *Options) {

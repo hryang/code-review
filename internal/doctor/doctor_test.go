@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -222,14 +223,17 @@ func TestRunProbeRunners(t *testing.T) {
 		}
 		reqs := runnerStub.Requests()
 		if len(reqs) != 1 {
-			t.Fatalf("expected 1 probe call, got %d", len(reqs))
+			t.Fatalf("expected 1 probe call (short-circuit on first failure), got %d", len(reqs))
 		}
 		if reqs[0].SandboxMode != protocol.SandboxRepoReadOnly {
 			t.Errorf("probe sandbox_mode = %q, want %q", reqs[0].SandboxMode, protocol.SandboxRepoReadOnly)
 		}
+		if reqs[0].Model != "gemini-4-carbon-high" || !reqs[0].Ephemeral {
+			t.Errorf("probe model/ephemeral = %q/%t, want gemini-4-carbon-high/true", reqs[0].Model, reqs[0].Ephemeral)
+		}
 	})
 
-	t.Run("probe success", func(t *testing.T) {
+	t.Run("probe success deduplicates configured models", func(t *testing.T) {
 		fx := testutil.NewRepoFixture(t)
 		runnerStub := testutil.NewScriptedRunner()
 		runnerStub.SetDefault(testutil.ScriptedResponse{
@@ -254,6 +258,48 @@ func TestRunProbeRunners(t *testing.T) {
 		}
 		if !hasCheck(report.Checks, CategoryRunners, "runner_probe:agy", StatusOK) {
 			t.Errorf("expected runner_probe:agy ok, got %+v", report.Checks)
+		}
+		reqs := runnerStub.Requests()
+		if len(reqs) != 2 {
+			t.Fatalf("expected 2 deduplicated model probes, got %d", len(reqs))
+		}
+		if reqs[0].Model != "gemini-4-carbon-high" || reqs[1].Model != "gemini-helium-high" {
+			t.Errorf("probe models = [%q, %q], want [gemini-4-carbon-high, gemini-helium-high]", reqs[0].Model, reqs[1].Model)
+		}
+		if !reqs[0].Ephemeral || !reqs[1].Ephemeral {
+			t.Errorf("expected Ephemeral=true on all probes, got [%t, %t]", reqs[0].Ephemeral, reqs[1].Ephemeral)
+		}
+	})
+
+	t.Run("probe fails when secondary lens model fails", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		runnerStub := testutil.NewScriptedRunner()
+		runnerStub.OnRoleFunc("doctor_probe", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
+			if req.Model == "gemini-helium-high" {
+				return protocol.RunResult{}, errors.New("model unavailable")
+			}
+			return protocol.RunResult{Output: "OK"}, nil
+		})
+
+		report := Run(t.Context(), &Options{
+			RepoRoot:     fx.RepoDir,
+			HomeDir:      fx.HomeDir,
+			CRHome:       fx.CRHome,
+			ProbeRunners: true,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+			RunnerFactory: func(_ string) (protocol.Runner, error) {
+				return runnerStub, nil
+			},
+		})
+		c := findCheck(report.Checks, CategoryRunners, "runner_probe:agy")
+		if c == nil || c.Status != StatusError {
+			t.Fatalf("expected runner_probe:agy error, got %+v", c)
+		}
+		if !strings.Contains(c.Message, "gemini-helium-high") || !strings.Contains(c.Message, "model unavailable") {
+			t.Errorf("expected failing model slug and detail in message, got %q", c.Message)
 		}
 	})
 }

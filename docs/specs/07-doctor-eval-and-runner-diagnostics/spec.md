@@ -35,7 +35,7 @@ Phase 1 完成并经过本机端到端实机冒烟验证后，在研发、排查
   - 依次检查 6 个固定 `category`：
     1. `git`：`git` 二进制可用性、当前目录位于有效 Git 工作区，以及 `git rev-parse --git-common-dir` 解析成功（用于定位仓外状态键）；
     2. `config`：按 `cr --config <path>` > `CR_CONFIG` > `<CR_HOME>/config.yaml` > 默认值加载并校验全部枚举/超时字段（显式指定的 `--config` 文件缺失或 YAML 语法错误记为 `error`）；
-    3. `runners`：收集 `lead_reviewer` 与所有 `enabled: true` 的 **Review Lens** 所引用的 `Runner` 名称，执行 `exec.LookPath` 校验（`lead_reviewer` 或全部启用透镜均缺失二进制时记为 `error`，仅部分可选透镜缺失时记为 `warn`）。启用 `--probe-runners` 时，在临时空目录中对每个去重 `Runner` 执行 `30s` 超时的只读探针（`SandboxRepoReadOnly`），失败时记为 `error`（附提取净化后的错误摘要）；
+    3. `runners`：收集 `lead_reviewer` 与所有 `enabled: true` 的 **Review Lens**（跳过原生 `command` 透镜，优先使用 `lens.ResolveAll` 结果）所引用的 `Runner` 及去重后的 `model` 列表，执行 `exec.LookPath` 校验（`lead_reviewer` 或全部启用透镜均缺失二进制时记为 `error`，仅部分可选透镜缺失时记为 `warn`）。启用 `--probe-runners` 时，在临时空目录中按去重后的 `(runner, model)` 组合逐一执行 `30s` 超时的只读临时探针（`SandboxRepoReadOnly`、`Ephemeral: true`，单 `Runner` 任一模型失败立即短路返回 `error` 并附模型名与净化后的错误摘要），以便在 `cr start` / `cr learn` 前提前暴露不可用的默认模型标识或账号套餐不匹配。
     4. `lenses`：调用 `lens.ResolveAll`，逐镜检查解析来源（`repo` / `external` / `vendored` / `native_cmd`）并将 `CheckCompatibility` 发现项输出为 `warn`；
     5. `precedents`：调用 `memory.LoadPrecedents` 读取 `<repo_state_dir>/precedents/`；将孤儿 `scope` 记为 `warn`（`hint: "run cr learn rm --orphans"`），将非空未转正的本地判例记为 `warn`（`unpromoted_precedents`，`hint: "promote into linter/canonical docs, then run cr learn rm <id>"`）；
     6. `state_and_sandbox`：检查 `os.TempDir()`（用于 `/tmp/cr-verify-*` 隔离快照与临时索引）、`<CR_HOME>` 及 `<CR_HOME>/cache/lenses/` 的读写权限（通过临时目录/探针检测并在结束后立即清理）。

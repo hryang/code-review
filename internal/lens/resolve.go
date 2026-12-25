@@ -81,6 +81,7 @@ func ResolveAll(repoRoot, homeDir, crHome string, cfg *config.Config) ([]Resolve
 				Always:      true,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      config.DefaultRunner,
+				Model:       config.DefaultModelForRunner(config.DefaultRunner, config.DefaultLensModel, false),
 			}
 		}
 
@@ -334,11 +335,22 @@ func applyFrontmatter(item *ResolvedLens, fm *Frontmatter) {
 	if fm.SandboxMode != "" {
 		item.SandboxMode = fm.SandboxMode
 	}
+	var runnerPtr *string
+	if fm.Runner != "" {
+		runnerPtr = &fm.Runner
+	}
+	hasCmd := len(item.Command) > 0
+	item.Model = config.ReconcileRunnerModel(config.ModelPatchInput{
+		PrevRunner: item.Runner,
+		PrevModel:  item.Model,
+		NewRunner:  runnerPtr,
+		NewModel:   fm.Model,
+		DefaultFor: config.DefaultLensModel,
+		HadCommand: hasCmd,
+		HasCommand: hasCmd,
+	})
 	if fm.Runner != "" {
 		item.Runner = fm.Runner
-	}
-	if fm.Model != "" {
-		item.Model = fm.Model
 	}
 }
 

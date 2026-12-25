@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/learn"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
@@ -261,4 +262,84 @@ func TestRunLearnRemoveModesAndErrors(t *testing.T) {
 	if !strings.Contains(stdout.String(), "cr learn rm") {
 		t.Errorf("learn --help missing rm usage:\n%s", stdout.String())
 	}
+}
+
+func TestResolveLearnRunnerModelDefaults(t *testing.T) {
+	sr := testutil.NewScriptedRunner()
+	deps := &Dependencies{Runner: sr}
+
+	tests := []struct {
+		name           string
+		cfg            config.Config
+		runnerOverride string
+		modelOverride  string
+		wantModel      string
+	}{
+		{
+			name:      "default config uses built-in agy lead model",
+			cfg:       config.Default(),
+			wantModel: config.DefaultLeadModel,
+		},
+		{
+			name:           "runner override to codex without model clears agy default",
+			cfg:            config.Default(),
+			runnerOverride: "codex",
+			wantModel:      "",
+		},
+		{
+			name: "codex config overridden to agy uses built-in agy lead model",
+			cfg: func() config.Config {
+				c := config.Default()
+				c.LeadReviewer.Runner = "codex"
+				c.LeadReviewer.Model = "o3"
+				return c
+			}(),
+			runnerOverride: "agy",
+			wantModel:      config.DefaultLeadModel,
+		},
+		{
+			name: "explicit empty lead model on agy is preserved",
+			cfg: func() config.Config {
+				c := config.Default()
+				c.LeadReviewer.Model = ""
+				return c
+			}(),
+			wantModel: "",
+		},
+		{
+			name:           "explicit model override always wins",
+			cfg:            config.Default(),
+			runnerOverride: "codex",
+			modelOverride:  "o3-mini",
+			wantModel:      "o3-mini",
+		},
+		{
+			name:      "zero-value config resolves built-in agy lead model",
+			cfg:       config.Config{},
+			wantModel: config.DefaultLeadModel,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			_, gotModel, err := resolveLearnRunner(deps, &cfg, tc.runnerOverride, tc.modelOverride)
+			if err != nil {
+				t.Fatalf("resolveLearnRunner() error = %v", err)
+			}
+			if gotModel != tc.wantModel {
+				t.Fatalf("model = %q, want %q", gotModel, tc.wantModel)
+			}
+		})
+	}
+
+	t.Run("nil config resolves built-in agy lead model", func(t *testing.T) {
+		_, gotModel, err := resolveLearnRunner(deps, nil, "", "")
+		if err != nil {
+			t.Fatalf("resolveLearnRunner(nil) error = %v", err)
+		}
+		if gotModel != config.DefaultLeadModel {
+			t.Fatalf("model = %q, want %q", gotModel, config.DefaultLeadModel)
+		}
+	})
 }

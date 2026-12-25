@@ -39,6 +39,15 @@ flowchart LR
 
 ---
 
+## Key Capabilities
+
+- **Heterogeneous Built-In Model Routing**: Under the default `agy` Runner, all 7 parallel **Review Lenses** run on fast `gemini-helium-high` (`concurrency: 7`, `300s` timeout), while the stateful **Lead Reviewer** (and `cr learn` distiller) runs on deep-reasoning `gemini-4-carbon-high` (`600s` timeout) for Round 1 synthesis and solo Round 2..N patch, test, and **Rebuttal** verification. Switching `runner` away from `agy` (e.g., `codex`) or configuring a native `command` without `model` automatically clears inherited `agy` model slugs; setting `model: ""` explicitly (in `config.yaml` or `~/.cr/lenses/<id>.md` frontmatter) falls back to the Runner CLI's own default model.
+- **Tracked Batch Review for Large Diffs**: Diffs exceeding `batch_max_files` (`20`) or `batch_max_lines` (`1200`) automatically partition in topological package-DAG order (`package_batch` `1..N`), followed by a cross-package `holistic_final` pass (`spec`, `architecture`, `verification`) with crash-safe checkpoints (`batch_coverage.json`).
+- **Authoritative Verification Levels & Ephemeral Sandbox Runner**: The **Lead Reviewer** assigns `verification_level` (`new_regression_test`, `existing_checks`, or `none`) on every **Finding**, and `cr reply` executes narrow changed tests and impacted packages inside an isolated, networkless `/tmp/cr-verify-*` worktree (`<cr_empirical_test_run>`) before accepting fixes.
+- **Automatic Ephemeral `agy` Conversation Cleanup**: With `session.keep_runner_sessions: false` (default), `cr` automatically deletes one-shot headless conversations (Review Lenses, `cr learn`, `cr doctor --probe-runners`, schema-retry orphans) and retired **Lead Reviewer** conversations upon batch transition or terminal session completion (`APPROVED` / `cr resolve`), leaving interactive user conversations untouched.
+
+---
+
 ## Installation
 
 ### POSIX One-Line Installer (macOS / Linux)
@@ -93,14 +102,15 @@ cr skill setup
 
 | Command | Purpose |
 | :--- | :--- |
-| `cr start` | Start a new **Review Session** against the current workspace diff |
+| `cr guide` | Print the **Author Agent** protocol, exit codes, workflow loop, and `ReplyPayload` schema (`--json`) |
+| `cr start` | Start a new **Review Session** (auto-batches large diffs; supports `--base`, `--spec`, `--no-exec-verify`, `--batch`) |
 | `cr reply` | Submit structured **Author Agent** fix/rebuttal responses for the next round |
 | `cr status` | Inspect the active or specified **Review Session** |
 | `cr resolve` | Human arbitration (`uphold` / `overrule` / `exempt`) for an escalated **Finding** |
-| `cr learn` | Mine/list/accept/reject/remove scoped **Precedents** and candidates |
+| `cr learn` | Mine merged PRs or `list\|accept\|reject\|rm` staged **Precedents** and candidates |
 | `cr lens` | Inspect resolved **Review Lenses**, sources, and compatibility warnings |
 | `cr stats` | Show local **Review Session** telemetry and attribution metrics |
-| `cr doctor` | Diagnose local runner CLIs, config, permissions, and environment health |
+| `cr doctor` | Diagnose local runner CLIs (`--probe-runners` checks deduplicated `(runner, model)` pairs), config, and environment health |
 | `cr eval` | Run the offline golden evaluation suite against regression thresholds |
 | `cr upgrade` | Check or self-upgrade `cr` with mandatory SHA-256 verification |
 | `cr version` | Print CLI version, commit, build date, and JSON schema version (`--json`) |
@@ -111,20 +121,23 @@ Use `--json` for machine-readable stdout payloads (diagnostics go to stderr), `-
 
 ## Built-in SOTA Review Lenses
 
-All 6 built-in **Review Lenses** are vendored directly inside the binary (recorded in [internal/lens/vendored/manifest.json](./internal/lens/vendored/manifest.json)):
+All 7 built-in **Review Lenses** are vendored directly inside the binary (recorded in [internal/lens/vendored/manifest.json](./internal/lens/vendored/manifest.json)):
 
-| Lens ID | Upstream Repository | License | Pinned Commit |
-| :--- | :--- | :--- | :--- |
-| `spec` | [mattpocock/skills](https://github.com/mattpocock/skills) | MIT | `6634aff3` |
-| `standards` | [mattpocock/skills](https://github.com/mattpocock/skills) | MIT | `6634aff3` |
-| `correctness` | [garrytan/gstack](https://github.com/garrytan/gstack) | MIT | `fab7520e` |
-| `simplification` | [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) | MIT | `c0184881` |
-| `verification` | [backnotprop/pstack](https://github.com/backnotprop/pstack) | MIT | `8dc8b6a4` |
-| `security` | [getsentry/skills](https://github.com/getsentry/skills) | Apache-2.0 | `c6bfe453` |
+| Lens ID | Upstream Repository | License | Pinned Commit | Activation & Sandbox |
+| :--- | :--- | :--- | :--- | :--- |
+| `spec` | [mattpocock/skills](https://github.com/mattpocock/skills) | MIT | `6634aff3` | `always` · `repo-read-only` |
+| `standards` | [mattpocock/skills](https://github.com/mattpocock/skills) | MIT | `6634aff3` | `always` · `repo-read-only` |
+| `architecture` | [hryang/code-review](https://github.com/hryang/code-review) (4-plane falsification + `principle-four-plane-falsification`) | MIT | `adfc3644` | 4 structural signals · `repo-read-only` |
+| `correctness` | [garrytan/gstack](https://github.com/garrytan/gstack) | MIT | `fab7520e` | `always` · `repo-read-only` |
+| `simplification` | [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) | MIT | `c0184881` | `always` · `repo-read-only` |
+| `verification` | [backnotprop/pstack](https://github.com/backnotprop/pstack) | MIT | `8dc8b6a4` | `always` · `ephemeral-worktree-exec` |
+| `security` | [getsentry/skills](https://github.com/getsentry/skills) | Apache-2.0 | `c6bfe453` | sensitive path globs · `repo-read-only` |
 
 ---
 
 ## Sample `~/.cr/config.yaml`
+
+`~/.cr/config.yaml` is optional — the snippet below reflects `cr`'s built-in defaults:
 
 ```yaml
 version: 1
@@ -134,22 +147,32 @@ session:
   max_untracked_file_bytes: 1048576
   rebuttal_reject_limit: 2
   stalled_fix_limit: 3
+  batch_max_files: 20
+  batch_max_lines: 1200
+  batch_spillover_inline_max_lines: 200
   keep_runner_sessions: false
+spec_paths: []
 concurrency: 7
 lead_reviewer:
   runner: agy
-  model: ""
-  timeout: 300s
+  model: gemini-4-carbon-high         # built-in default on agy (inherited by cr learn); auto-cleared on non-agy runner unless set; "" uses CLI default
+  timeout: 600s
 lenses:
   spec:
     enabled: true
     axis_focus: spec
     sandbox_mode: repo-read-only
     runner: agy
+    model: gemini-helium-high         # built-in default for all 7 and custom agy skill lenses; auto-cleared on non-agy runner/command unless set; "" uses CLI default
     timeout: 300s
     # Optional: opt in to an external skill or custom command (orthogonal)
     # skill: code-review
     # command: ["custom-cli", "-p"]
+  architecture:
+    enabled: true
+    always: false
+    paths: []
+    sandbox_mode: repo-read-only
   security:
     enabled: true
     always: false
@@ -159,6 +182,10 @@ lenses:
     enabled: true
     sandbox_mode: ephemeral-worktree-exec
     timeout: 300s
+verification:
+  test_cmd: ""
+  env: {}
+  timeout: 300s
 telemetry:
   enabled: true
   max_file_bytes: 20971520

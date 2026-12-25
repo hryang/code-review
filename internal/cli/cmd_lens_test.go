@@ -43,6 +43,9 @@ func TestLensListJSONAndText(t *testing.T) {
 			if item.ResolvedSource != protocol.LensResolvedVendored {
 				t.Errorf("lens %q source = %q, want vendored", item.ID, item.ResolvedSource)
 			}
+			if item.Runner != "agy" || item.Model != "gemini-helium-high" {
+				t.Errorf("lens %q runner/model = %q/%q, want agy/gemini-helium-high", item.ID, item.Runner, item.Model)
+			}
 			if len(item.CompatibilityWarnings) != 0 {
 				t.Errorf("lens %q unexpected warnings: %+v", item.ID, item.CompatibilityWarnings)
 			}

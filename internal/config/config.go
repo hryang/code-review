@@ -36,13 +36,17 @@ const (
 	// DefaultConcurrency limits concurrent Review Lens executions (matches the 7 built-in Review Lenses).
 	DefaultConcurrency = 7
 	// DefaultLeadTimeout is the default timeout for Lead Reviewer invocations.
-	DefaultLeadTimeout = 300 * time.Second
+	DefaultLeadTimeout = 600 * time.Second
 	// DefaultLensTimeout is the default timeout for Review Lens invocations.
 	DefaultLensTimeout = 300 * time.Second
 	// DefaultVerificationTimeout is the default timeout for verification commands.
 	DefaultVerificationTimeout = 300 * time.Second
 	// DefaultRunner is the default external Agent CLI runner.
 	DefaultRunner = "agy"
+	// DefaultLeadModel is the default model for Lead Reviewer when using DefaultRunner ("agy").
+	DefaultLeadModel = "gemini-4-carbon-high"
+	// DefaultLensModel is the default model for skill Review Lenses when using DefaultRunner ("agy").
+	DefaultLensModel = "gemini-helium-high"
 	// DefaultTelemetryMaxFileBytes rotates telemetry JSONL files at 20 MiB.
 	DefaultTelemetryMaxFileBytes = 20971520
 )
@@ -205,7 +209,7 @@ func Default() Config {
 		Concurrency: DefaultConcurrency,
 		LeadReviewer: LeadReviewerConfig{
 			Runner:  DefaultRunner,
-			Model:   "",
+			Model:   DefaultLeadModel,
 			Timeout: Duration(DefaultLeadTimeout),
 		},
 		Lenses: map[string]LensConfig{
@@ -215,6 +219,7 @@ func Default() Config {
 				AxisFocus:   "spec",
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
+				Model:       DefaultLensModel,
 				Timeout:     Duration(DefaultLensTimeout),
 			},
 			"standards": {
@@ -223,6 +228,7 @@ func Default() Config {
 				AxisFocus:   "standards",
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
+				Model:       DefaultLensModel,
 				Timeout:     Duration(DefaultLensTimeout),
 			},
 			"architecture": {
@@ -230,6 +236,7 @@ func Default() Config {
 				Always:      false,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
+				Model:       DefaultLensModel,
 				Timeout:     Duration(DefaultLensTimeout),
 			},
 			"correctness": {
@@ -237,6 +244,7 @@ func Default() Config {
 				Always:      true,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
+				Model:       DefaultLensModel,
 				Timeout:     Duration(DefaultLensTimeout),
 			},
 			"simplification": {
@@ -244,6 +252,7 @@ func Default() Config {
 				Always:      true,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
+				Model:       DefaultLensModel,
 				Timeout:     Duration(DefaultLensTimeout),
 			},
 			"verification": {
@@ -251,6 +260,7 @@ func Default() Config {
 				Always:      true,
 				SandboxMode: protocol.SandboxEphemeralWorktreeExec,
 				Runner:      DefaultRunner,
+				Model:       DefaultLensModel,
 				Timeout:     Duration(DefaultLensTimeout),
 			},
 			"security": {
@@ -266,6 +276,7 @@ func Default() Config {
 				},
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
+				Model:       DefaultLensModel,
 				Timeout:     Duration(DefaultLensTimeout),
 			},
 		},
@@ -477,15 +488,61 @@ func mergeSession(dst *SessionConfig, src *sessionConfigPatch) {
 	}
 }
 
+// ModelPatchInput describes runner, model, and command state before and after a patch.
+type ModelPatchInput struct {
+	PrevRunner string
+	PrevModel  string
+	NewRunner  *string
+	NewModel   *string
+	DefaultFor string
+	HadCommand bool
+	HasCommand bool
+}
+
+// DefaultModelForRunner returns fallbackModel when runnerName equals DefaultRunner
+// and hasCommand is false, or "" otherwise.
+func DefaultModelForRunner(runnerName, fallbackModel string, hasCommand bool) string {
+	if !hasCommand && strings.TrimSpace(runnerName) == DefaultRunner {
+		return fallbackModel
+	}
+	return ""
+}
+
+// ReconcileRunnerModel resolves the effective model after applying an optional runner,
+// model, or native-command patch on top of a previous runner/model pair.
+func ReconcileRunnerModel(in ModelPatchInput) string {
+	if in.NewModel != nil {
+		return *in.NewModel
+	}
+	if !in.HadCommand && in.HasCommand {
+		return ""
+	}
+	if in.NewRunner == nil {
+		return in.PrevModel
+	}
+	if in.HasCommand {
+		return ""
+	}
+	nextRunner := strings.TrimSpace(*in.NewRunner)
+	if nextRunner == strings.TrimSpace(in.PrevRunner) {
+		return in.PrevModel
+	}
+	return DefaultModelForRunner(nextRunner, in.DefaultFor, false)
+}
+
 func mergeLeadReviewer(dst *LeadReviewerConfig, src *leadReviewerConfigPatch) {
 	if src == nil {
 		return
 	}
+	dst.Model = ReconcileRunnerModel(ModelPatchInput{
+		PrevRunner: dst.Runner,
+		PrevModel:  dst.Model,
+		NewRunner:  src.Runner,
+		NewModel:   src.Model,
+		DefaultFor: DefaultLeadModel,
+	})
 	if src.Runner != nil {
 		dst.Runner = *src.Runner
-	}
-	if src.Model != nil {
-		dst.Model = *src.Model
 	}
 	if src.Timeout != nil {
 		dst.Timeout = *src.Timeout
@@ -530,17 +587,29 @@ func applyLensPatch(dst *LensConfig, src *lensConfigPatch) {
 	if src.SandboxMode != nil {
 		dst.SandboxMode = *src.SandboxMode
 	}
-	if src.Runner != nil {
-		dst.Runner = *src.Runner
-	}
-	if src.Model != nil {
-		dst.Model = *src.Model
-	}
+	applyLensExecutionPatch(dst, src)
 	if src.Timeout != nil {
 		dst.Timeout = *src.Timeout
 	}
+}
+
+func applyLensExecutionPatch(dst *LensConfig, src *lensConfigPatch) {
+	hadCmd := len(dst.Command) > 0
 	if src.Command != nil {
 		dst.Command = append([]string{}, (*src.Command)...)
+	}
+	hasCmd := len(dst.Command) > 0
+	dst.Model = ReconcileRunnerModel(ModelPatchInput{
+		PrevRunner: dst.Runner,
+		PrevModel:  dst.Model,
+		NewRunner:  src.Runner,
+		NewModel:   src.Model,
+		DefaultFor: DefaultLensModel,
+		HadCommand: hadCmd,
+		HasCommand: hasCmd,
+	})
+	if src.Runner != nil {
+		dst.Runner = *src.Runner
 	}
 }
 

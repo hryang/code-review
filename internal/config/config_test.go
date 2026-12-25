@@ -38,7 +38,7 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Concurrency != len(cfg.Lenses) || cfg.Concurrency != 7 {
 		t.Fatalf("Concurrency = %d, want len(cfg.Lenses) = %d (7)", cfg.Concurrency, len(cfg.Lenses))
 	}
-	if cfg.LeadReviewer.Runner != "agy" || cfg.LeadReviewer.Timeout.Std() != 300*time.Second {
+	if cfg.LeadReviewer.Runner != "agy" || cfg.LeadReviewer.Model != DefaultLeadModel || cfg.LeadReviewer.Timeout.Std() != 600*time.Second {
 		t.Fatalf("unexpected LeadReviewer defaults: %+v", cfg.LeadReviewer)
 	}
 	if !cfg.Telemetry.Enabled || cfg.Telemetry.MaxFileBytes != 20971520 {
@@ -54,6 +54,9 @@ func TestDefaultConfig(t *testing.T) {
 		if !ok {
 			t.Errorf("missing default lens %q", id)
 			continue
+		}
+		if l.Runner != "agy" || l.Model != DefaultLensModel {
+			t.Errorf("default lens %q runner/model = %q/%q, want agy/%q", id, l.Runner, l.Model, DefaultLensModel)
 		}
 		if l.Skill != "" {
 			t.Errorf("default lens %q Skill = %q, want empty (vendored default)", id, l.Skill)
@@ -312,4 +315,116 @@ func TestKeepRunnerSessionsDefaultAndOverride(t *testing.T) {
 	if !loaded.Session.KeepRunnerSessions {
 		t.Fatal("expected Session.KeepRunnerSessions true when overridden in config.yaml")
 	}
+}
+
+func TestRunnerAwareModelDefaultsAndOverrides(t *testing.T) {
+	t.Setenv("CR_CONFIG", "")
+
+	tests := []struct {
+		name      string
+		yaml      string
+		checkFunc func(t *testing.T, cfg Config)
+	}{
+		{
+			name: "lead switched to codex without model clears agy default",
+			yaml: "lead_reviewer:\n  runner: codex\n",
+			checkFunc: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if cfg.LeadReviewer.Runner != "codex" || cfg.LeadReviewer.Model != "" {
+					t.Fatalf("LeadReviewer = %+v, want codex with empty model", cfg.LeadReviewer)
+				}
+			},
+		},
+		{
+			name: "lead explicit empty model on agy is respected",
+			yaml: "lead_reviewer:\n  model: \"\"\n",
+			checkFunc: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if cfg.LeadReviewer.Runner != "agy" || cfg.LeadReviewer.Model != "" {
+					t.Fatalf("LeadReviewer = %+v, want agy with empty model", cfg.LeadReviewer)
+				}
+			},
+		},
+		{
+			name: "lens switched to codex without model clears agy default",
+			yaml: "lenses:\n  spec:\n    runner: codex\n",
+			checkFunc: func(t *testing.T, cfg Config) {
+				t.Helper()
+				spec := cfg.Lenses["spec"]
+				if spec.Runner != "codex" || spec.Model != "" {
+					t.Fatalf("spec = %+v, want codex with empty model", spec)
+				}
+			},
+		},
+		{
+			name: "lens switched to native command without model clears agy default",
+			yaml: "lenses:\n  spec:\n    command: [\"codex\", \"review\"]\n",
+			checkFunc: func(t *testing.T, cfg Config) {
+				t.Helper()
+				spec := cfg.Lenses["spec"]
+				if spec.Model != "" {
+					t.Fatalf("spec.Model = %q, want empty for native command", spec.Model)
+				}
+			},
+		},
+		{
+			name: "lens explicit empty model on agy is respected",
+			yaml: "lenses:\n  spec:\n    model: \"\"\n",
+			checkFunc: func(t *testing.T, cfg Config) {
+				t.Helper()
+				spec := cfg.Lenses["spec"]
+				if spec.Runner != "agy" || spec.Model != "" {
+					t.Fatalf("spec = %+v, want agy with empty model", spec)
+				}
+			},
+		},
+		{
+			name: "custom agy and codex lenses get runner-aware defaults",
+			yaml: "lenses:\n  custom_agy:\n    runner: agy\n    skill: custom\n  custom_codex:\n    runner: codex\n    skill: custom\n",
+			checkFunc: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if got := cfg.Lenses["custom_agy"].Model; got != DefaultLensModel {
+					t.Fatalf("custom_agy.Model = %q, want %q", got, DefaultLensModel)
+				}
+				if got := cfg.Lenses["custom_codex"].Model; got != "" {
+					t.Fatalf("custom_codex.Model = %q, want empty", got)
+				}
+			},
+		},
+		{
+			name: "command plus runner agy without model keeps model empty",
+			yaml: "lenses:\n  custom_cmd:\n    runner: agy\n    command: [\"custom-cli\", \"-p\"]\n",
+			checkFunc: func(t *testing.T, cfg Config) {
+				t.Helper()
+				if got := cfg.Lenses["custom_cmd"].Model; got != "" {
+					t.Fatalf("custom_cmd.Model = %q, want empty", got)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			crHome := t.TempDir()
+			writeTestFile(t, filepath.Join(crHome, "config.yaml"), tc.yaml)
+			cfg, err := Load(LoadOptions{CRHome: crHome})
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			tc.checkFunc(t, cfg)
+		})
+	}
+
+	t.Run("same-runner patch without model preserves custom agy model", func(t *testing.T) {
+		sameRunner := DefaultRunner
+		got := ReconcileRunnerModel(ModelPatchInput{
+			PrevRunner: DefaultRunner,
+			PrevModel:  "gemini-helium-xhigh",
+			NewRunner:  &sameRunner,
+			DefaultFor: DefaultLensModel,
+		})
+		if got != "gemini-helium-xhigh" {
+			t.Fatalf("ReconcileRunnerModel() = %q, want gemini-helium-xhigh", got)
+		}
+	})
 }

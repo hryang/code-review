@@ -73,15 +73,15 @@ spec_paths: []                        # 可选显式规格文档路径列表
 concurrency: 7
 lead_reviewer:
   runner: agy                         # agy | codex
-  model: ""                           # 空则沿用 Runner 默认模型
-  timeout: 300s
+  model: gemini-4-carbon-high         # agy 内置默认（cr learn 默认继承）；切换非 agy runner 且未显式配 model 时自动清空；显式设 "" 则沿用 Runner CLI 默认模型
+  timeout: 600s                       # Lead Reviewer 深度仲裁/多轮增量独审及 cr learn 蒸馏默认超时上限
 lenses:
   spec:
     enabled: true
     axis_focus: spec                  # spec | standards（多子轴 Skill 专用）
     sandbox_mode: repo-read-only
     runner: agy
-    model: ""
+    model: gemini-helium-high         # 所有内置与自定义 agy 技能 Lens 均默认 gemini-helium-high；切换非 agy runner 或配置 command 且未显式配 model 时自动清空；显式设 ""（含 ~/.cr/lenses/<id>.md frontmatter）则沿用 Runner CLI 默认模型
     timeout: 300s
     # 默认使用内置静态去壳 vendored 基线（若存在 ~/.cr/lenses/<id>.md 则优先加载）。
     # skill 与 command 两个维度完全正交，可独立或组合配置：
