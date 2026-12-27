@@ -68,12 +68,16 @@ func TestLiveClaudeMaxTurnsSmoke(t *testing.T) {
 	if _, err := exec.LookPath(DefaultClaudeBinary); err != nil {
 		t.Skipf("claude binary not available in PATH: %v", err)
 	}
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "sample.txt"), []byte("hello from max-turns smoke\n"), 0o600); err != nil {
+		t.Fatalf("write sample file: %v", err)
+	}
 	r := NewClaudeRunner("")
 	_, err := r.Run(t.Context(), protocol.RunRequest{
 		Role:        "smoke",
-		WorkDir:     t.TempDir(),
+		WorkDir:     workDir,
 		SandboxMode: protocol.SandboxRepoReadOnly,
-		Prompt:      "Use the Bash tool to run `sleep 1; echo hi`, then reply with the output.",
+		Prompt:      "You MUST call the Read tool on sample.txt before answering. Do not guess; read the file first, then reply with its exact content.",
 		MaxTurns:    1,
 		Timeout:     90 * time.Second,
 		Ephemeral:   true,
