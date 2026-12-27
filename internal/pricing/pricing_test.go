@@ -6,15 +6,17 @@ import (
 )
 
 func TestComputeCost(t *testing.T) {
-	rates := Rates{InputPer1M: 0.28, CacheReadPer1M: 0.028, CacheWritePer1M: 0.28, OutputPer1M: 0.42}
+	rates := Rates{InputPer1M: 0.30, CacheReadPer1M: 0.006, CacheWritePer1M: 0.30, OutputPer1M: 1.20}
 	got := ComputeCost(rates, 26000, 2000, 48000, 1200)
-	want := 0.009688
+	want := 0.010128
 	if math.Abs(got-want) > 1e-12 {
 		t.Fatalf("ComputeCost = %v, want %v", got, want)
 	}
 }
 
 func TestResolvePublicAPIExactRates(t *testing.T) {
+	deepseekFlash := Rates{InputPer1M: 0.30, CacheReadPer1M: 0.006, CacheWritePer1M: 0.30, OutputPer1M: 1.20}
+	deepseekPro := Rates{InputPer1M: 1.32, CacheReadPer1M: 0.044, CacheWritePer1M: 1.32, OutputPer1M: 3.96}
 	tests := []struct {
 		name   string
 		runner string
@@ -23,18 +25,46 @@ func TestResolvePublicAPIExactRates(t *testing.T) {
 		want   Rates
 	}{
 		{
-			name:   "deepseek chat",
+			name:   "deepseek v4.1 flash configured model",
+			runner: "claude",
+			model:  "deepseek-v4.1-flash-1214",
+			tier:   "light",
+			want:   deepseekFlash,
+		},
+		{
+			name:   "deepseek flash case insensitive",
+			runner: "claude",
+			model:  " DeepSeek-Flash ",
+			tier:   "light",
+			want:   deepseekFlash,
+		},
+		{
+			name:   "deepseek legacy v4 flash alias",
+			runner: "claude",
+			model:  "deepseek-v4-flash-vision-exp",
+			tier:   "light",
+			want:   deepseekFlash,
+		},
+		{
+			name:   "deepseek chat legacy alias",
 			runner: "claude",
 			model:  "deepseek-chat",
 			tier:   "light",
-			want:   Rates{InputPer1M: 0.28, CacheReadPer1M: 0.028, CacheWritePer1M: 0.28, OutputPer1M: 0.42},
+			want:   deepseekFlash,
 		},
 		{
-			name:   "deepseek reasoner case insensitive",
+			name:   "deepseek reasoner legacy alias case insensitive",
 			runner: "claude",
 			model:  " DeepSeek-Reasoner ",
 			tier:   "heavy",
-			want:   Rates{InputPer1M: 0.28, CacheReadPer1M: 0.028, CacheWritePer1M: 0.28, OutputPer1M: 0.42},
+			want:   deepseekFlash,
+		},
+		{
+			name:   "deepseek v4 pro served model",
+			runner: "claude",
+			model:  "DeepSeek-V4-Pro-0813",
+			tier:   "heavy",
+			want:   deepseekPro,
 		},
 		{
 			name:   "claude sonnet",

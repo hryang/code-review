@@ -693,7 +693,7 @@ func TestClaudeRunnerAggregatesModelUsageAcrossTurnsAndCost(t *testing.T) {
 	if tk.CostAccuracy != protocol.CostAccuracyExact {
 		t.Fatalf("CostAccuracy = %q, want exact", tk.CostAccuracy)
 	}
-	if want := 0.009688; tk.CostUSD < want-1e-9 || tk.CostUSD > want+1e-9 {
+	if want := 0.010128; tk.CostUSD < want-1e-9 || tk.CostUSD > want+1e-9 {
 		t.Fatalf("CostUSD = %v, want %v", tk.CostUSD, want)
 	}
 }

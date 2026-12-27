@@ -53,10 +53,41 @@ var lightReferenceRates = Rates{
 	OutputPer1M:     2.50,
 }
 
+// DeepSeek official API prices, retrieved 2026-12-27 from
+// https://api-docs.deepseek.com/quick_start/pricing/.
+//
+// Rates are peak-hour USD list prices. DeepSeek charges half of these rates
+// outside the peak windows (01:00-04:00 and 06:00-10:00 UTC, Monday-Friday,
+// excluding Chinese public holidays). Since cost calculation has no run
+// timestamp, using peak rates keeps telemetry as a conservative upper bound.
+// DeepSeek does not publish a separate cache-write price, so cache writes are
+// billed at the cache-miss input rate.
+var deepseekFlashPeakRates = Rates{
+	InputPer1M:      0.30,
+	CacheReadPer1M:  0.006,
+	CacheWritePer1M: 0.30,
+	OutputPer1M:     1.20,
+}
+
+var deepseekProPeakRates = Rates{
+	InputPer1M:      1.32,
+	CacheReadPer1M:  0.044,
+	CacheWritePer1M: 1.32,
+	OutputPer1M:     3.96,
+}
+
 // publicAPIPrices is ordered most-specific prefix first.
 var publicAPIPrices = []modelPrice{
-	{prefix: "deepseek-chat", rates: Rates{InputPer1M: 0.28, CacheReadPer1M: 0.028, CacheWritePer1M: 0.28, OutputPer1M: 0.42}},
-	{prefix: "deepseek-reasoner", rates: Rates{InputPer1M: 0.28, CacheReadPer1M: 0.028, CacheWritePer1M: 0.28, OutputPer1M: 0.42}},
+	// DeepSeek Flash (served by DeepSeek-V4.1-Flash-1214); deepseek-v4-flash
+	// and deepseek-v4-flash-vision-exp are documented legacy aliases.
+	{prefix: "deepseek-v4.1-flash", rates: deepseekFlashPeakRates},
+	{prefix: "deepseek-flash", rates: deepseekFlashPeakRates},
+	{prefix: "deepseek-v4-flash", rates: deepseekFlashPeakRates},
+	// Legacy Anthropic-compatible model names retained for existing configs.
+	{prefix: "deepseek-chat", rates: deepseekFlashPeakRates},
+	{prefix: "deepseek-reasoner", rates: deepseekFlashPeakRates},
+	// DeepSeek V4 Pro (served by DeepSeek-V4-Pro-0813).
+	{prefix: "deepseek-v4-pro", rates: deepseekProPeakRates},
 	{prefix: "claude-3-5-haiku", rates: Rates{InputPer1M: 1.00, CacheReadPer1M: 0.10, CacheWritePer1M: 1.25, OutputPer1M: 5.00}},
 	{prefix: "claude-3-haiku", rates: Rates{InputPer1M: 1.00, CacheReadPer1M: 0.10, CacheWritePer1M: 1.25, OutputPer1M: 5.00}},
 	{prefix: "claude-3-opus", rates: Rates{InputPer1M: 15.00, CacheReadPer1M: 1.50, CacheWritePer1M: 18.75, OutputPer1M: 75.00}},
