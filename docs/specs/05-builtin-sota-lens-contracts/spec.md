@@ -108,5 +108,5 @@
 
 ## Further Notes
 
-- 本规格与 [Spec 02](../02-multi-lens-arbitration-and-runners/spec.md) 配套落实 [ADR-0002](../../adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)、[ADR-0005](../../adr/0005-agent-cli-runners-over-direct-llm-sdks.md) 与 [ADR-0007](../../adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md)。
+- 本规格与 [Spec 02](../02-multi-lens-arbitration-and-runners/spec.md) 配套落实 [ADR-0009](../../adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md)、[ADR-0005](../../adr/0005-agent-cli-runners-over-direct-llm-sdks.md) 与 [ADR-0007](../../adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md)。
 - 任何内置上游开源快照在同步更新时，必须同时保留其上游许可证文件、版权声明与精确来源提交哈希，并通过 [Spec 04](../04-skill-stub-and-offline-eval-suite/spec.md) 定义的离线黄金评测门禁。

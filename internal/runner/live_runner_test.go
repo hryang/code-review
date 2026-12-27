@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,18 +16,19 @@ import (
 
 func TestLiveAgyAndCodexReadOnlySmoke(t *testing.T) {
 	cases := []struct {
-		name   string
-		binary string
-		runner protocol.Runner
+		name    string
+		resolve func() (string, error)
+		runner  protocol.Runner
 	}{
-		{name: "agy", binary: DefaultAgyBinary, runner: NewAgyRunner("")},
-		{name: "codex", binary: DefaultCodexBinary, runner: NewCodexRunner("")},
+		{name: "agy", resolve: func() (string, error) { return exec.LookPath(DefaultAgyBinary) }, runner: NewAgyRunner("")},
+		{name: "codex", resolve: func() (string, error) { return exec.LookPath(DefaultCodexBinary) }, runner: NewCodexRunner("")},
+		{name: RunnerNameQoder, resolve: ResolveQoderBinary, runner: NewQoderRunner("")},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := exec.LookPath(tc.binary); err != nil {
-				t.Skipf("%s binary not available in PATH: %v", tc.binary, err)
+			if _, err := tc.resolve(); err != nil {
+				t.Skipf("%s binary not available in PATH: %v", tc.name, err)
 			}
 
 			repoDir := t.TempDir()
@@ -59,5 +61,24 @@ func TestLiveAgyAndCodexReadOnlySmoke(t *testing.T) {
 				t.Fatalf("sample.txt was modified by read-only runner: got %q", string(afterBytes))
 			}
 		})
+	}
+}
+
+func TestLiveClaudeMaxTurnsSmoke(t *testing.T) {
+	if _, err := exec.LookPath(DefaultClaudeBinary); err != nil {
+		t.Skipf("claude binary not available in PATH: %v", err)
+	}
+	r := NewClaudeRunner("")
+	_, err := r.Run(t.Context(), protocol.RunRequest{
+		Role:        "smoke",
+		WorkDir:     t.TempDir(),
+		SandboxMode: protocol.SandboxRepoReadOnly,
+		Prompt:      "Use the Bash tool to run `sleep 1; echo hi`, then reply with the output.",
+		MaxTurns:    1,
+		Timeout:     90 * time.Second,
+		Ephemeral:   true,
+	})
+	if !errors.Is(err, ErrMaxTurns) {
+		t.Fatalf("expected ErrMaxTurns from real claude max-turns smoke, got %v", err)
 	}
 }

@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/hryang/code-review/internal/diffpack"
 )
 
 // MaxArchImportSummaryBytes is the default 8 KiB budget for architecture package_imports.
@@ -542,11 +544,11 @@ func (s *repoScanner) scanDir(relDir string) (displays, edges []string) {
 			continue
 		}
 		name := entry.Name()
-		lower := strings.ToLower(name)
-		if isTestSourceName(lower) {
+		relFile := path.Join(relDir, name)
+		if diffpack.IsTestCodePath(relFile) {
 			continue
 		}
-		relFile := path.Join(relDir, name)
+		lower := strings.ToLower(name)
 		switch {
 		case strings.HasSuffix(lower, ".go"):
 			s.scanGoFile(relFile, sink)
@@ -992,16 +994,11 @@ func isJSExt(lower string) bool {
 	return strings.HasSuffix(lower, ".ts") ||
 		strings.HasSuffix(lower, ".tsx") ||
 		strings.HasSuffix(lower, ".js") ||
-		strings.HasSuffix(lower, ".jsx")
-}
-
-func isTestSourceName(lower string) bool {
-	return strings.HasSuffix(lower, "_test.go") ||
-		strings.HasSuffix(lower, "_test.rs") ||
-		strings.HasSuffix(lower, "_test.py") ||
-		strings.HasPrefix(lower, "test_") && strings.HasSuffix(lower, ".py") ||
-		strings.Contains(lower, ".test.") ||
-		strings.Contains(lower, ".spec.")
+		strings.HasSuffix(lower, ".jsx") ||
+		strings.HasSuffix(lower, ".mjs") ||
+		strings.HasSuffix(lower, ".cjs") ||
+		strings.HasSuffix(lower, ".mts") ||
+		strings.HasSuffix(lower, ".cts")
 }
 
 func normSafeRelDir(raw string) (string, bool) {

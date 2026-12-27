@@ -32,23 +32,6 @@ var (
 	slugSplitPattern = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
-const (
-	changelogBasename = "changelog.md"
-	readmeBasename    = "readme.md"
-)
-
-var excludedDocBasenames = map[string]bool{
-	changelogBasename:     true,
-	readmeBasename:        true,
-	"license":             true,
-	"license.md":          true,
-	"glossary.md":         true,
-	"coding_standards.md": true,
-	"contributing.md":     true,
-	"agents.md":           true,
-	"claude.md":           true,
-}
-
 var branchStopWords = map[string]bool{
 	"feat":     true,
 	"feature":  true,
@@ -204,7 +187,7 @@ func resolveTier2Specs(repoRoot string, changedFiles []string) []string {
 		}
 		full := filepath.Clean(filepath.Join(repoRoot, filepath.FromSlash(rel)))
 		info, err := os.Stat(full)
-		if err != nil || info.IsDir() {
+		if err != nil || info.IsDir() || !isTier2SpecCandidate(rel, full) {
 			continue
 		}
 		seen[rel] = true
@@ -394,14 +377,20 @@ func isCandidateSpecFile(relPath string) bool {
 	if strings.HasPrefix(lower, ".review/") || strings.Contains(lower, "/.review/") {
 		return false
 	}
-	base := strings.ToLower(path.Base(norm))
-	if excludedDocBasenames[base] {
-		return false
-	}
-	if strings.HasPrefix(base, "license") {
+	if diffpack.IsTestFixtureDocPath(norm) || diffpack.IsExemptNarrativeDocPath(norm) || diffpack.IsGovernanceDocBasename(norm) {
 		return false
 	}
 	return true
+}
+
+func isTier2SpecCandidate(rel, full string) bool {
+	if isADRPath(rel) {
+		return false
+	}
+	if specPathPriority(rel) > 0 {
+		return true
+	}
+	return diffpack.HasDesignDocMarkers(readBoundedFile(full, maxFrontmatterBuf))
 }
 
 func specPathPriority(relPath string) int {

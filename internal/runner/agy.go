@@ -95,9 +95,11 @@ func (r *AgyRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.
 	if token := strings.TrimSpace(req.ResumeToken); token != "" {
 		args = append(args, "--conversation", token)
 	}
-	if model := strings.TrimSpace(req.Model); model != "" {
+	model := strings.TrimSpace(req.Model)
+	if model != "" {
 		args = append(args, "--model", model)
 	}
+	args = append(args, agyEffortArgs(req.Effort, model)...)
 
 	schema := strings.TrimSpace(req.JSONSchema)
 	hasSchema := schema != ""
@@ -188,6 +190,24 @@ func sanitizeAgyConversationIDs(ids []string) []string {
 	return out
 }
 
+func agyEffortArgs(effort protocol.ReasoningEffort, model string) []string {
+	switch effort {
+	case protocol.ReasoningEffortNone:
+		return []string{flagEffort, "none"}
+	case protocol.ReasoningEffortMedium:
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), "-high") {
+			return nil
+		}
+		return []string{flagEffort, "medium"}
+	case protocol.ReasoningEffortHigh:
+		return []string{flagEffort, "high"}
+	case "":
+		return nil
+	default:
+		return nil
+	}
+}
+
 func buildAgyPrompt(prompt, schema string) string {
 	promptText := prompt
 	if strings.HasPrefix(strings.TrimLeft(promptText, " \t\r\n"), "/") {
@@ -266,6 +286,8 @@ func parseAgyOutput(stdout []byte, expectJSON bool) protocol.RunResult {
 	return res
 }
 
+const streamEventResult = "result"
+
 func parseAgyStreamOutput(stdout []byte, expectJSON bool) (protocol.RunResult, bool) {
 	var res protocol.RunResult
 	var sawStreamEvent bool
@@ -287,7 +309,7 @@ func parseAgyStreamOutput(stdout []byte, expectJSON bool) (protocol.RunResult, b
 		if id := strings.TrimSpace(ev.ConversationID); id != "" && initConvID == "" {
 			initConvID = id
 		}
-		if ev.Event == "result" && ev.Result != nil {
+		if ev.Event == streamEventResult && ev.Result != nil {
 			envCopy := *ev.Result
 			resultEnv = &envCopy
 		}
@@ -350,7 +372,7 @@ func extractAgyStdoutError(stdout []byte) string {
 			continue
 		}
 		var ev agyStreamEvent
-		if err := json.Unmarshal(rawLine, &ev); err == nil && ev.Event == "result" && ev.Result != nil {
+		if err := json.Unmarshal(rawLine, &ev); err == nil && ev.Event == streamEventResult && ev.Result != nil {
 			if msg := extractJSONErrorMessage(ev.Result.Error); msg != "" {
 				streamResultErr = msg
 			}

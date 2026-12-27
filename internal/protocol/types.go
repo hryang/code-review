@@ -285,51 +285,17 @@ const (
 	WarningSpecSourceNotFound         = "spec_source_not_found"
 	WarningLensTimeout                = "lens_timeout"
 	WarningLensFailed                 = "lens_failed"
+	WarningLensMaxTurns               = "lens_max_turns"
 	WarningVerificationEnvUnavailable = "verification_env_unavailable"
 	WarningOrphanPrecedentScope       = "orphan_precedent_scope"
 	WarningUnpromotedPrecedents       = "unpromoted_precedents"
 	WarningSkippedUntrackedFiles      = "skipped_untracked_files"
 	WarningCorruptTelemetryLines      = "corrupt_telemetry_lines"
-	WarningCorruptBatchCoverage       = "corrupt_batch_coverage"
-	WarningMissingApprovedBlob        = "missing_approved_blob"
+	WarningHighTokenAmplification     = "high_token_amplification" //nolint:gosec // G101: warning code identifier, not a credential
 )
 
-// BatchPhase identifies the current execution stage in Tracked Batch Review mode.
-type BatchPhase string
-
-const (
-	// BatchPhasePackageBatch reviews one cohesive dependency-ordered batch of files.
-	BatchPhasePackageBatch BatchPhase = "package_batch"
-	// BatchPhaseHolisticFinal executes final holistic spec, architecture, and cross-package verification.
-	BatchPhaseHolisticFinal BatchPhase = "holistic_final"
-	// BatchPhaseComplete indicates all files and holistic_final have passed.
-	BatchPhaseComplete BatchPhase = "complete"
-)
-
-// Valid reports whether p is a recognized BatchPhase value.
-func (p BatchPhase) Valid() bool {
-	switch p {
-	case BatchPhasePackageBatch, BatchPhaseHolisticFinal, BatchPhaseComplete:
-		return true
-	default:
-		return false
-	}
-}
-
-// BatchState tracks optional Tracked Batch Review progress in SessionEnvelope and session.json.
-type BatchState struct {
-	Active                    bool       `json:"active"`
-	Phase                     BatchPhase `json:"phase"`
-	BatchIndex                int        `json:"batch_index"`
-	TotalBatchesEstimated     int        `json:"total_batches_estimated"`
-	BatchFiles                []string   `json:"batch_files"`
-	ApprovedFiles             int        `json:"approved_files"`
-	TotalChangedFiles         int        `json:"total_changed_files"`
-	RemainingFiles            int        `json:"remaining_files"`
-	PendingAdvance            bool       `json:"pending_advance"`
-	RoundsWithoutBatchAdvance int        `json:"rounds_without_batch_advance"`
-	HolisticFinalDone         bool       `json:"holistic_final_done"`
-}
+// EscalationReasonTokenBudgetExceeded identifies an Escalation caused by hitting session.max_input_tokens.
+const EscalationReasonTokenBudgetExceeded = "token_budget_exceeded" //nolint:gosec // G101: escalation reason identifier, not a credential
 
 // SessionEnvelope is the JSON response emitted by cr start, cr reply, cr status, and cr resolve --json.
 type SessionEnvelope struct {
@@ -349,7 +315,6 @@ type SessionEnvelope struct {
 	CandidatePrecedents   []CandidatePrecedent `json:"candidate_precedents"`
 	LensRuns              []LensRunSummary     `json:"lens_runs"`
 	Warnings              []Warning            `json:"warnings"`
-	Batch                 *BatchState          `json:"batch,omitempty"`
 	NextActionHint        string               `json:"next_action_hint"`
 }
 
@@ -361,26 +326,36 @@ type Counts struct {
 	AdvisoryTotal     int `json:"advisory_total"`
 }
 
+// FindingHistoryEntry records one prior Review Round exchange for stateless Lead Reviewer folding.
+type FindingHistoryEntry struct {
+	Round         int           `json:"round"`
+	Action        ReplyAction   `json:"action"`
+	AuthorSummary string        `json:"author_summary"`
+	ReviewerNote  string        `json:"reviewer_note"`
+	NextStatus    FindingStatus `json:"next_status"`
+}
+
 // Finding represents a confirmed review Finding tracked across rounds.
 type Finding struct {
-	ID                   string            `json:"id"`
-	Severity             FindingSeverity   `json:"severity"`
-	Status               FindingStatus     `json:"status"`
-	Lenses               []string          `json:"lenses"`
-	File                 string            `json:"file"`
-	StartLine            int               `json:"start_line"`
-	EndLine              int               `json:"end_line"`
-	Title                string            `json:"title"`
-	Summary              string            `json:"summary"`
-	Evidence             string            `json:"evidence"`
-	RuleOrSpecRef        string            `json:"rule_or_spec_ref"`
-	RequiresVerification bool              `json:"requires_verification"`
-	VerificationLevel    VerificationLevel `json:"verification_level"`
-	OpenedRound          int               `json:"opened_round,omitempty"`
-	RebuttalRejectCount  int               `json:"rebuttal_reject_count"`
-	StalledFixCount      int               `json:"stalled_fix_count"`
-	HumanGuidance        *string           `json:"human_guidance"`
-	LastReviewerNote     *string           `json:"last_reviewer_note"`
+	ID                   string                `json:"id"`
+	Severity             FindingSeverity       `json:"severity"`
+	Status               FindingStatus         `json:"status"`
+	Lenses               []string              `json:"lenses"`
+	File                 string                `json:"file"`
+	StartLine            int                   `json:"start_line"`
+	EndLine              int                   `json:"end_line"`
+	Title                string                `json:"title"`
+	Summary              string                `json:"summary"`
+	Evidence             string                `json:"evidence"`
+	RuleOrSpecRef        string                `json:"rule_or_spec_ref"`
+	RequiresVerification bool                  `json:"requires_verification"`
+	VerificationLevel    VerificationLevel     `json:"verification_level"`
+	OpenedRound          int                   `json:"opened_round,omitempty"`
+	RebuttalRejectCount  int                   `json:"rebuttal_reject_count"`
+	StalledFixCount      int                   `json:"stalled_fix_count"`
+	HumanGuidance        *string               `json:"human_guidance"`
+	LastReviewerNote     *string               `json:"last_reviewer_note"`
+	History              []FindingHistoryEntry `json:"history,omitempty"`
 }
 
 // SuppressedFinding records a raw finding suppressed by an active Precedent.
@@ -494,21 +469,29 @@ type StatsSessions struct {
 type StatsLatency struct {
 	SnapshotP50Ms       int64         `json:"snapshot_p50_ms"`
 	ContextCompileP50Ms int64         `json:"context_compile_p50_ms"`
+	TotalCostUSD        float64       `json:"total_cost_usd"`
+	ExactCostUSD        float64       `json:"exact_cost_usd"`
+	EstimatedCostUSD    float64       `json:"estimated_cost_usd"`
 	ByRole              []RoleLatency `json:"by_role"`
 }
 
-// RoleLatency summarizes execution reliability, latency, and token usage for one role.
+// RoleLatency summarizes execution reliability, latency, token usage, and cost for one role.
 type RoleLatency struct {
-	Role               string  `json:"role"`
-	Runs               int     `json:"runs"`
-	Skipped            int     `json:"skipped"`
-	TimeoutRate        float64 `json:"timeout_rate"`
-	EnvUnavailableRate float64 `json:"env_unavailable_rate"`
-	SchemaRetryRate    float64 `json:"schema_retry_rate"`
-	P50Ms              int64   `json:"p50_ms"`
-	P95Ms              int64   `json:"p95_ms"`
-	InputTokens        int64   `json:"input_tokens"`
-	OutputTokens       int64   `json:"output_tokens"`
+	Role                string       `json:"role"`
+	Runs                int          `json:"runs"`
+	Skipped             int          `json:"skipped"`
+	TimeoutRate         float64      `json:"timeout_rate"`
+	EnvUnavailableRate  float64      `json:"env_unavailable_rate"`
+	SchemaRetryRate     float64      `json:"schema_retry_rate"`
+	P50Ms               int64        `json:"p50_ms"`
+	P95Ms               int64        `json:"p95_ms"`
+	InputTokens         int64        `json:"input_tokens"`
+	UncachedInputTokens int64        `json:"uncached_input_tokens"`
+	CacheWriteTokens    int64        `json:"cache_write_tokens"`
+	CachedTokens        int64        `json:"cached_tokens"`
+	OutputTokens        int64        `json:"output_tokens"`
+	CostUSD             float64      `json:"cost_usd"`
+	CostAccuracy        CostAccuracy `json:"cost_accuracy"`
 }
 
 // LensStats summarizes attribution metrics for a single Review Lens.
@@ -591,11 +574,40 @@ type LeadPrecedentNomination struct {
 	Rationale      string        `json:"rationale"`
 }
 
-// TokenUsage records input and output token counts reported by a Runner.
+// CostAccuracy describes how trustworthy a computed invocation cost is.
+type CostAccuracy string
+
+const (
+	// CostAccuracyExact indicates a public API list price or explicit user pricing override.
+	CostAccuracyExact CostAccuracy = "exact"
+	// CostAccuracyEstimated indicates a tier reference price for subscription/Credits backends.
+	CostAccuracyEstimated CostAccuracy = "estimated"
+)
+
+// TokenUsage records four-bucket input/output token counts, turns, and cost reported by a Runner.
 type TokenUsage struct {
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
+	InputTokens         int64        `json:"input_tokens"`
+	UncachedInputTokens int64        `json:"uncached_input_tokens,omitempty"`
+	CacheWriteTokens    int64        `json:"cache_write_tokens,omitempty"`
+	CachedInputTokens   int64        `json:"cached_tokens,omitempty"`
+	OutputTokens        int64        `json:"output_tokens"`
+	NumTurns            int          `json:"num_turns,omitempty"`
+	CostUSD             float64      `json:"cost_usd,omitempty"`
+	CostAccuracy        CostAccuracy `json:"cost_accuracy,omitempty"`
 }
+
+// ReasoningEffort is the internal (non-configurable) reasoning level scheduled
+// per role and translated by each Runner into CLI-specific flags.
+type ReasoningEffort string
+
+const (
+	// ReasoningEffortNone disables reasoning/thinking when explicitly scheduled (reserved for future tuning).
+	ReasoningEffortNone ReasoningEffort = "none"
+	// ReasoningEffortMedium enables moderate reasoning for routine arbitration and custom lenses.
+	ReasoningEffortMedium ReasoningEffort = "medium"
+	// ReasoningEffortHigh enables deep reasoning for built-in lenses and adversarial review.
+	ReasoningEffortHigh ReasoningEffort = "high"
+)
 
 // Runner executes a single headless Review Lens or Lead Reviewer invocation.
 type Runner interface {
@@ -612,6 +624,9 @@ type RunRequest struct {
 	JSONSchema       string
 	ResumeToken      string
 	Model            string
+	Effort           ReasoningEffort
+	MaxTurns         int
+	DisableTools     bool
 	Timeout          time.Duration
 	Ephemeral        bool
 	CleanOrphanRetry bool
@@ -639,70 +654,69 @@ type RunResult struct {
 	Duration    time.Duration
 }
 
-// Round1Request carries inputs for initial Review Lens fan-out and Lead Reviewer arbitration.
+// Round1Request carries inputs for initial Review Lens Wave Sweep fan-out and Lead Reviewer arbitration.
 type Round1Request struct {
-	RepoRoot             string
-	SessionID            string
-	Round                int
-	BaseRef              string
-	TreeSHA              string
-	NetDiff              string
-	PatchPath            string
-	SpecPath             string
-	ChangedFiles         []string
-	NoExecVerify         bool
-	BatchPhase           BatchPhase
-	BatchIndex           int
-	TotalBatches         int
-	BatchFiles           []string
-	GlobalChangeOverview string
-	PriorBatchesDigest   string
-	DeferArchToHolistic  bool
-	PriorArchDigest      string
-	ArchCoveredFiles     []string
-	BranchChangedFiles   []string
+	RepoRoot         string
+	SessionID        string
+	Round            int
+	BaseRef          string
+	TreeSHA          string
+	BaseTreeSHA      string
+	NetDiff          string
+	PatchPath        string
+	SpecPath         string
+	ChangedFiles     []string
+	NoExecVerify     bool
+	NoCache          bool
+	PriorInputTokens int64
+	MaxInputTokens   int64
 }
 
 // Round1Result carries normalized Round 1 arbitration results.
 type Round1Result struct {
-	Output           LeadRound1Output
-	LensRuns         []LensRunSummary
-	Warnings         []Warning
-	ResolvedSpecPath string
-	ResumeToken      string
+	Output              LeadRound1Output
+	LensRuns            []LensRunSummary
+	Warnings            []Warning
+	ResolvedSpecPath    string
+	ResumeToken         string
+	TotalInputTokens    int64
+	ContextCompileMs    int64
+	BudgetExceeded      bool
+	BudgetExceededCause string
 }
 
-// ReplyRoundRequest carries inputs for incremental Round 2..N Lead Reviewer evaluation.
+// ReplyRoundRequest carries inputs for stateless Round 2..N Lead Reviewer evaluation.
 type ReplyRoundRequest struct {
-	RepoRoot             string
-	SessionID            string
-	Round                int
-	BaseRef              string
-	TreeSHA              string
-	NetDiff              string
-	DeltaDiff            string
-	PatchPath            string
-	SpilloverDiff        string
-	SpilloverPatchPath   string
-	Findings             []Finding
-	Responses            []FindingResponse
-	ResumeToken          string
-	IsFinalCheck         bool
-	NoExecVerify         bool
-	TestVerifyDiff       string
-	FindingTestTouched   map[string]bool
-	EmpiricalTestReport  string
-	BatchPhase           BatchPhase
-	GlobalChangeOverview string
-	PriorBatchesDigest   string
+	RepoRoot            string
+	SessionID           string
+	Round               int
+	BaseRef             string
+	TreeSHA             string
+	NetDiff             string
+	DeltaDiff           string
+	PatchPath           string
+	ResolvedSpecPath    string
+	Findings            []Finding
+	Responses           []FindingResponse
+	ResumeToken         string
+	IsFinalCheck        bool
+	NoExecVerify        bool
+	TestVerifyDiff      string
+	FindingTestTouched  map[string]bool
+	EmpiricalTestReport string
+	PriorInputTokens    int64
+	MaxInputTokens      int64
 }
 
 // ReplyRoundResult carries incremental Round 2..N review results.
 type ReplyRoundResult struct {
-	Output      LeadRound2Output
-	LensRuns    []LensRunSummary
-	Warnings    []Warning
-	ResumeToken string
+	Output              LeadRound2Output
+	LensRuns            []LensRunSummary
+	Warnings            []Warning
+	ResumeToken         string
+	TotalInputTokens    int64
+	BudgetExceeded      bool
+	BudgetExceededCause string
 }
 
 // ReviewOrchestrator coordinates Review Lens execution and Lead Reviewer arbitration

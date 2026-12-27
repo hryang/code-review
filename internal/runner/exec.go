@@ -19,6 +19,13 @@ import (
 )
 
 const (
+	// RunnerNameQoder is the canonical runner name for Qoder CLI.
+	RunnerNameQoder = "qoder"
+	// DefaultQoderCLIBinary is the preferred official executable name for Qoder CLI.
+	DefaultQoderCLIBinary = "qodercli"
+	// FallbackQoderBinary is the fallback executable name when qodercli is not on PATH.
+	FallbackQoderBinary = "qoder"
+
 	defaultWaitDelay   = 2 * time.Second
 	maxStderrErrorSize = 1024
 	// MaxErrorDetailBytes caps sanitized single-line error summaries.
@@ -35,6 +42,10 @@ var (
 	ErrRunnerUnavailable = errors.New("runner binary unavailable")
 	// ErrNonZeroExit indicates the subprocess exited with a non-zero status code.
 	ErrNonZeroExit = errors.New("runner exited with non-zero status")
+	// ErrMaxTurns indicates the runner stopped because it reached its configured turn cap.
+	ErrMaxTurns = errors.New("runner reached max turns")
+	// ErrSandboxUnavailable indicates the runner cannot enforce the requested sandbox mode safely.
+	ErrSandboxUnavailable = errors.New("runner sandbox unavailable")
 )
 
 type execSpec struct {
@@ -52,15 +63,67 @@ type execOutput struct {
 	Duration time.Duration
 }
 
+// CanonicalName trims and lowercases name and normalizes "qodercli" to "qoder".
+func CanonicalName(name string) string {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	if normalized == DefaultQoderCLIBinary {
+		return RunnerNameQoder
+	}
+	return normalized
+}
+
+// ResolveQoderBinary locates the Qoder CLI executable on PATH, preferring
+// "qodercli" and falling back to "qoder".
+func ResolveQoderBinary() (string, error) {
+	for _, candidate := range []string{DefaultQoderCLIBinary, FallbackQoderBinary} {
+		if path, err := exec.LookPath(candidate); err == nil {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("%w: neither %q nor %q found in PATH", ErrRunnerUnavailable, DefaultQoderCLIBinary, FallbackQoderBinary)
+}
+
+// ResolveBinary resolves the executable path on PATH for a configured runner name.
+func ResolveBinary(name string) (string, error) {
+	switch CanonicalName(name) {
+	case DefaultAgyBinary:
+		path, err := exec.LookPath(DefaultAgyBinary)
+		if err != nil {
+			return "", fmt.Errorf("%w: %s: %w", ErrRunnerUnavailable, DefaultAgyBinary, err)
+		}
+		return path, nil
+	case DefaultCodexBinary:
+		path, err := exec.LookPath(DefaultCodexBinary)
+		if err != nil {
+			return "", fmt.Errorf("%w: %s: %w", ErrRunnerUnavailable, DefaultCodexBinary, err)
+		}
+		return path, nil
+	case RunnerNameQoder:
+		return ResolveQoderBinary()
+	case RunnerNameClaude:
+		path, err := exec.LookPath(DefaultClaudeBinary)
+		if err != nil {
+			return "", fmt.Errorf("%w: %s: %w", ErrRunnerUnavailable, DefaultClaudeBinary, err)
+		}
+		return path, nil
+	default:
+		return "", fmt.Errorf("unsupported runner %q (expected %q, %q, %q, or %q)", name, DefaultAgyBinary, DefaultCodexBinary, RunnerNameQoder, RunnerNameClaude)
+	}
+}
+
 // NewByName constructs a protocol.Runner for the given configured runner name.
 func NewByName(name string) (protocol.Runner, error) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	switch CanonicalName(name) {
 	case DefaultAgyBinary:
 		return NewAgyRunner(""), nil
 	case DefaultCodexBinary:
 		return NewCodexRunner(""), nil
+	case RunnerNameQoder:
+		return NewQoderRunner(""), nil
+	case RunnerNameClaude:
+		return NewClaudeRunner(""), nil
 	default:
-		return nil, fmt.Errorf("unsupported runner %q (expected %q or %q)", name, DefaultAgyBinary, DefaultCodexBinary)
+		return nil, fmt.Errorf("unsupported runner %q (expected %q, %q, %q, or %q)", name, DefaultAgyBinary, DefaultCodexBinary, RunnerNameQoder, RunnerNameClaude)
 	}
 }
 

@@ -325,3 +325,30 @@ func TestBuildGraphKahnAndLeafDetection(t *testing.T) {
 		t.Fatalf("unexpected Kahn order: %v", g.Ordered)
 	}
 }
+
+func TestBuildGraphESMExtensionsAndPolyglotTestExclusion(t *testing.T) {
+	root := t.TempDir()
+	writeDepFixtureFile(t, root, "esm/core/util.mjs", "export const u = 1;\n")
+	writeDepFixtureFile(t, root, "esm/app/index.mts", "import { u } from '../core/util.mjs';\nexport const a = u;\n")
+	writeDepFixtureFile(t, root, "esm/cjs/legacy.cjs", "module.exports = {};\n")
+	writeDepFixtureFile(t, root, "esm/cli/run.cts", "const x = require('../cjs/legacy.cjs');\n")
+	// Test files must NOT create false production dependency edges.
+	writeDepFixtureFile(t, root, "esm/core/helper.spec.mts", "import '../app/index.mts';\n")
+	writeDepFixtureFile(t, root, "esm/core/CoreTest.cts", "import '../cli/run.cts';\n")
+
+	g := BuildGraph(root, map[string]bool{
+		"esm/core": true,
+		"esm/app":  true,
+		"esm/cjs":  true,
+		"esm/cli":  true,
+	})
+	if !slices.Contains(g.Deps["esm/app"], "esm/core") {
+		t.Fatalf("expected esm/app -> esm/core edge for .mts/.mjs, got %+v", g.Deps)
+	}
+	if !slices.Contains(g.Deps["esm/cli"], "esm/cjs") {
+		t.Fatalf("expected esm/cli -> esm/cjs edge for .cts/.cjs, got %+v", g.Deps)
+	}
+	if slices.Contains(g.Deps["esm/core"], "esm/app") || slices.Contains(g.Deps["esm/core"], "esm/cli") {
+		t.Fatalf("test files must not pollute production dependency graph: %+v", g.Deps)
+	}
+}

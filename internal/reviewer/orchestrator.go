@@ -6,19 +6,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/memory"
+	"github.com/hryang/code-review/internal/pricing"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/runner"
+	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
 )
@@ -27,36 +33,39 @@ const (
 	sessionsDirName      = "sessions"
 	leadRoleName         = "lead_reviewer"
 	lensIDSpec           = "spec"
+	lensIDStandards      = "standards"
+	lensIDCorrectness    = "correctness"
+	lensIDSimplification = "simplification"
+	lensIDSecurity       = "security"
 	lensIDVerification   = "verification"
 	skipReasonPathFilter = "path_filter"
+	skipReasonNoCode     = "no_code_changes"
+	skipReasonNoArch     = "no_architectural_signals"
+	skipReasonDisabled   = "disabled"
 )
 
 // VerificationRequest describes inputs passed to the pluggable VerificationExecutor.
 type VerificationRequest struct {
-	RepoRoot             string
-	SessionID            string
-	BaseRef              string
-	TreeSHA              string
-	NetDiff              string
-	PatchPath            string
-	ChangedFiles         []string
-	SpecPaths            []string
-	CanonicalDocs        []string
-	RulePrecedents       []memory.Precedent
-	Lens                 lens.ResolvedLens
-	AssetDirs            []string
-	ReadOnlyDirs         []string
-	DiffManifest         DiffManifest
-	BatchPhase           protocol.BatchPhase
-	BatchIndex           int
-	TotalBatches         int
-	BatchFiles           []string
-	GlobalChangeOverview string
-	Timeout              time.Duration
-	Runner               protocol.Runner
-	Config               config.VerificationConfig
-	LeadModel            string
-	Ephemeral            bool
+	RepoRoot       string
+	SessionID      string
+	BaseRef        string
+	TreeSHA        string
+	NetDiff        string
+	PatchPath      string
+	ChangedFiles   []string
+	SpecPaths      []string
+	CanonicalDocs  []string
+	RulePrecedents []memory.Precedent
+	Lens           lens.ResolvedLens
+	AssetDirs      []string
+	ReadOnlyDirs   []string
+	DiffManifest   DiffManifest
+	Timeout        time.Duration
+	Runner         protocol.Runner
+	Config         config.VerificationConfig
+	LeadModel      string
+	Ephemeral      bool
+	Effort         protocol.ReasoningEffort
 }
 
 // VerificationOutcome captures the result returned by a VerificationExecutor.
@@ -177,7 +186,11 @@ func NewOrchestrator(opts *OrchestratorOptions) *Orchestrator {
 		o.now = opts.Now
 	}
 	if o.runnerFactory == nil {
-		o.runnerFactory = runner.NewByName
+		if o.cfg != nil {
+			o.runnerFactory = runner.NewFactory(o.cfg.Runners.Claude.ClaudeOptions())
+		} else {
+			o.runnerFactory = runner.NewByName
+		}
 	}
 	if o.cacheRoot == "" {
 		if resolved, err := statefs.ResolveCRHome(o.crHome, o.homeDir); err == nil {
@@ -190,6 +203,12 @@ func NewOrchestrator(opts *OrchestratorOptions) *Orchestrator {
 		o.now = time.Now
 	}
 	return &o
+}
+
+type waveTask struct {
+	lens    lens.ResolvedLens
+	shard   *ReviewShard
+	repoCtx *RepoContextSummary
 }
 
 type round1Prep struct {
@@ -205,13 +224,18 @@ type round1Prep struct {
 	specDisc          SpecDiscovery
 	manifest          DiffManifest
 	repoCtx           RepoContextSummary
+	shards            []ReviewShard
+	shardPatchPaths   map[int]string
+	treeFS            *snapshot.TreeFS
+	contextCompileMs  int64
+	ckpt              *waveCheckpoint
 	warnings          []protocol.Warning
-	runnable          []lens.ResolvedLens
+	tasks             []waveTask
 	skippedSummaries  []protocol.LensRunSummary
 }
 
-// StartRound1 resolves lenses and repository context, runs eligible Review Lenses
-// concurrently with partial-failure degradation, and arbitrates via Lead Reviewer.
+// StartRound1 resolves lenses and repository context, executes Wave Sweep tasks
+// concurrently with partial-failure degradation, and arbitrates via stateless Lead Reviewer.
 func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Request) (protocol.Round1Result, error) { //nolint:gocritic // matches protocol.ReviewOrchestrator interface signature
 	if strings.TrimSpace(req.RepoRoot) == "" {
 		return protocol.Round1Result{}, errors.New("repo root is required")
@@ -222,31 +246,53 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 		return protocol.Round1Result{}, err
 	}
 	defer func() { _ = prep.stateRoot.Close() }()
+	if prep.treeFS != nil {
+		defer func() { _ = prep.treeFS.Close() }()
+	}
 
-	reports, runSummaries, runWarnings := o.executeLenses(ctx, &req, prep)
+	if cbErr := validateWaveCircuitBreakers(prep); cbErr != nil {
+		return protocol.Round1Result{}, cbErr
+	}
+
+	reports, runSummaries, runWarnings, waveTokens, budgetExceeded := o.executeLenses(ctx, &req, prep)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return protocol.Round1Result{}, fmt.Errorf("round 1 canceled: %w", ctxErr)
+	}
 	warnings := slices.Concat(prep.warnings, runWarnings)
 	lensRuns := slices.Concat(prep.skippedSummaries, runSummaries)
 
-	if len(prep.runnable) > 0 && len(reports) == 0 {
-		return protocol.Round1Result{}, formatBatchScopeError(&req, formatAllLensesFailedError(len(prep.runnable), runWarnings))
-	}
-	if req.BatchPhase == protocol.BatchPhaseHolisticFinal {
-		if holisticErr := checkMandatoryHolisticLenses(runWarnings); holisticErr != nil {
-			return protocol.Round1Result{}, holisticErr
-		}
+	if budgetExceeded {
+		return protocol.Round1Result{
+			LensRuns:            lensRuns,
+			Warnings:            warnings,
+			ResolvedSpecPath:    prep.specDisc.ResolvedSpecPath,
+			TotalInputTokens:    waveTokens,
+			BudgetExceeded:      true,
+			BudgetExceededCause: protocol.EscalationReasonTokenBudgetExceeded,
+			ContextCompileMs:    prep.contextCompileMs,
+		}, nil
 	}
 
-	leadOut, resumeToken, err := o.runLeadRound1(ctx, &req, prep, reports, lensRuns)
-	if err != nil {
-		return protocol.Round1Result{}, formatBatchScopeError(&req, err)
+	if len(prep.tasks) > 0 && len(reports) == 0 {
+		return protocol.Round1Result{}, formatAllLensesFailedError(len(prep.tasks), runWarnings)
 	}
+
+	leadOut, leadTokens, err := o.runLeadRound1(ctx, &req, prep, reports, lensRuns)
+	if err != nil {
+		return protocol.Round1Result{}, err
+	}
+	totalTokens := waveTokens + leadTokens
+	leadExceeded := req.MaxInputTokens > 0 && req.PriorInputTokens+totalTokens > req.MaxInputTokens
 
 	return protocol.Round1Result{
 		Output:           leadOut,
 		LensRuns:         lensRuns,
 		Warnings:         warnings,
 		ResolvedSpecPath: prep.specDisc.ResolvedSpecPath,
-		ResumeToken:      resumeToken,
+		ResumeToken:      "",
+		TotalInputTokens: totalTokens,
+		ContextCompileMs: prep.contextCompileMs,
+		BudgetExceeded:   leadExceeded,
 	}, nil
 }
 
@@ -307,6 +353,7 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 		leadTimeout = config.DefaultLeadTimeout
 	}
 
+	leadModel := selectReplyLeadModel(&cfg, leadRunnerName, &req, &docs, &replyVerify)
 	schemaRes, err := runner.RunWithSchemaRetry(ctx, leadRunner, protocol.RunRequest{
 		Role:             leadRoleName,
 		WorkDir:          repoRoot,
@@ -314,37 +361,168 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 		ReadOnlyDirs:     readOnlyDirs,
 		Prompt:           prompt,
 		JSONSchema:       LeadRound2JSONSchema,
-		ResumeToken:      req.ResumeToken,
-		Model:            cfg.LeadReviewer.Model,
+		ResumeToken:      "",
+		Model:            leadModel,
+		Effort:           replyRoundReasoningEffort(&req),
 		Timeout:          leadTimeout,
+		Ephemeral:        true,
 		CleanOrphanRetry: !cfg.Session.KeepRunnerSessions,
 	})
-	o.recordLeadTelemetry(rec, req.SessionID, req.Round, leadRunnerName, cfg.LeadReviewer.Model, prompt, &schemaRes, err)
+	o.recordLeadTelemetry(rec, &cfg, req.SessionID, req.Round, leadRunnerName, leadModel, prompt, &schemaRes, err)
 	if err != nil {
 		return protocol.ReplyRoundResult{}, fmt.Errorf("lead reviewer round %d failed: %w", req.Round, err)
 	}
 
 	var out protocol.LeadRound2Output
 	if err := json.Unmarshal(schemaRes.JSON, &out); err != nil {
-		if !cfg.Session.KeepRunnerSessions && strings.TrimSpace(req.ResumeToken) == "" && schemaRes.ResumeToken != "" {
-			o.cleanRunnerConversations(ctx, leadRunner, []string{schemaRes.ResumeToken})
-		}
 		return protocol.ReplyRoundResult{}, fmt.Errorf("unmarshal lead reviewer round %d output: %w", req.Round, err)
 	}
 	normalizeRound2Output(&out)
 	enforceReplyVerificationGates(rec, &req, &replyVerify, &out)
 
-	resumeToken := schemaRes.ResumeToken
-	if resumeToken == "" {
-		resumeToken = req.ResumeToken
-	}
-
 	return protocol.ReplyRoundResult{
-		Output:      out,
-		LensRuns:    []protocol.LensRunSummary{},
-		Warnings:    warnings,
-		ResumeToken: resumeToken,
+		Output:           out,
+		LensRuns:         []protocol.LensRunSummary{},
+		Warnings:         warnings,
+		ResumeToken:      "",
+		TotalInputTokens: schemaRes.Tokens.InputTokens,
+		BudgetExceeded:   req.MaxInputTokens > 0 && req.PriorInputTokens+schemaRes.Tokens.InputTokens > req.MaxInputTokens,
 	}, nil
+}
+
+var deletedTestDeclRE = regexp.MustCompile(`^\s*(?:func\s+Test\w*\s*\(|(?:async\s+)?def\s+test_\w*\s*\(|#\[(?:tokio::|async_std::)?test\b|(?:it|test)\s*\()`)
+
+func selectReplyLeadModel(
+	cfg *config.Config,
+	leadRunnerName string,
+	req *protocol.ReplyRoundRequest,
+	docs *memory.CanonicalDocs,
+	replyVerify *ReplyVerificationOutcome,
+) string {
+	if cfg.LeadReviewer.ModelExplicit || config.CanonicalRunnerName(leadRunnerName) != config.CanonicalRunnerName(config.DefaultRunner) {
+		return cfg.LeadReviewer.Model
+	}
+	if req.IsFinalCheck || hasRebutResponse(req.Responses) {
+		return dynamicTierModel(cfg, leadRunnerName, pricing.TierHeavy, config.LeadModelCarbonHigh)
+	}
+	if hasActiveHeavyFinding(req.Findings, cfg) ||
+		(replyVerify != nil && replyVerify.HardFailure) ||
+		deltaTouchesTier0(req.RepoRoot, req.DeltaDiff) ||
+		deltaHasArchSignals(req.RepoRoot, req.DeltaDiff, docs) ||
+		deltaDeletesTests(req.DeltaDiff) {
+		return dynamicTierModel(cfg, leadRunnerName, pricing.TierHeavy, config.DefaultLeadModel)
+	}
+	return dynamicTierModel(cfg, leadRunnerName, pricing.TierLight, config.DefaultLensModel)
+}
+
+func dynamicTierModel(cfg *config.Config, leadRunnerName, tier, fallback string) string {
+	if cfg == nil {
+		return fallback
+	}
+	tierCfg := cfg.Models.Light
+	if tier == pricing.TierHeavy {
+		tierCfg = cfg.Models.Heavy
+	}
+	if !tierCfg.RunnerExplicit && !tierCfg.ModelExplicit {
+		return fallback
+	}
+	if config.CanonicalRunnerName(tierCfg.Runner) != config.CanonicalRunnerName(leadRunnerName) {
+		return fallback
+	}
+	if strings.TrimSpace(tierCfg.Model) == "" {
+		return fallback
+	}
+	return tierCfg.Model
+}
+
+func hasRebutResponse(responses []protocol.FindingResponse) bool {
+	for i := range responses {
+		if responses[i].Action == protocol.ReplyActionRebut {
+			return true
+		}
+	}
+	return false
+}
+
+func hasActiveHeavyFinding(findings []protocol.Finding, cfg *config.Config) bool {
+	for i := range findings {
+		finding := &findings[i]
+		if finding.Status.IsClosed() {
+			continue
+		}
+		for _, lensID := range finding.Lenses {
+			tier := config.LensTier(lensID, "")
+			if cfg != nil {
+				if lensCfg, ok := cfg.Lenses[lensID]; ok {
+					tier = config.LensTier(lensID, lensCfg.Tier)
+				}
+			}
+			if tier == pricing.TierHeavy {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func deltaTouchesTier0(repoRoot, deltaDiff string) bool {
+	slicesList := diffpack.SplitUnifiedDiff(deltaDiff, nil)
+	for i := range slicesList {
+		if classifyShardTier(repoRoot, slicesList[i].Path, slicesList[i].RawPatch) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func deltaHasArchSignals(repoRoot, deltaDiff string, docs *memory.CanonicalDocs) bool {
+	if strings.TrimSpace(deltaDiff) == "" {
+		return false
+	}
+	manifest := BuildDiffManifest(deltaDiff, nil)
+	return AnalyzeArchitecture(repoRoot, deltaDiff, &manifest, nil, docs).Active
+}
+
+func deltaDeletesTests(deltaDiff string) bool {
+	if strings.TrimSpace(deltaDiff) == "" {
+		return false
+	}
+	manifest := BuildDiffManifest(deltaDiff, nil)
+	for i := range manifest.Files {
+		if manifest.Files[i].Status == "D" && diffpack.IsTestCodePath(manifest.Files[i].Path) {
+			return true
+		}
+	}
+	var curPath string
+	var removed []string
+	addedSet := make(map[string]bool)
+	for line := range strings.SplitSeq(deltaDiff, "\n") {
+		if strings.HasPrefix(line, "diff --git ") {
+			_, newP := diffpack.ParseGitDiffPaths(line)
+			curPath = newP
+			continue
+		}
+		if !diffpack.IsTestCodePath(curPath) || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") {
+			continue
+		}
+		if strings.HasPrefix(line, "-") {
+			decl := strings.TrimSpace(line[1:])
+			if deletedTestDeclRE.MatchString(decl) {
+				removed = append(removed, decl)
+			}
+		} else if strings.HasPrefix(line, "+") {
+			decl := strings.TrimSpace(line[1:])
+			if deletedTestDeclRE.MatchString(decl) {
+				addedSet[decl] = true
+			}
+		}
+	}
+	for _, decl := range removed {
+		if !addedSet[decl] {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *Orchestrator) maybeRunReplyVerification(
@@ -366,9 +544,6 @@ func (o *Orchestrator) maybeRunReplyVerification(
 	testDiff := req.TestVerifyDiff
 	if strings.TrimSpace(testDiff) == "" {
 		testDiff = req.DeltaDiff
-		if strings.TrimSpace(req.SpilloverDiff) != "" {
-			testDiff += "\n" + req.SpilloverDiff
-		}
 	}
 	manifest := BuildDiffManifest(testDiff, nil)
 	changedFiles := make([]string, 0, len(manifest.Files))
@@ -510,6 +685,19 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 			_ = stateRoot.Close()
 		}
 	}()
+	var treeFS *snapshot.TreeFS
+	if strings.TrimSpace(req.TreeSHA) != "" {
+		opened, openErr := snapshot.OpenTreeFS(ctx, repoRoot, req.TreeSHA)
+		if openErr == nil {
+			treeFS = opened
+		}
+	}
+	closeTreeOnErr := true
+	defer func() {
+		if closeTreeOnErr && treeFS != nil {
+			_ = treeFS.Close()
+		}
+	}()
 
 	cfg, err := o.effectiveConfig(crHome)
 	if err != nil {
@@ -536,7 +724,7 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 	specDisc := DiscoverSpecs(ctx, repoRoot, req.BaseRef, req.SpecPath, cfg.SpecPaths, req.ChangedFiles)
 	warnings := make([]protocol.Warning, 0, len(precWarnings)+1)
 	warnings = append(warnings, precWarnings...)
-	if !specDisc.Found && specDisc.Warning != nil && req.BatchPhase != protocol.BatchPhasePackageBatch {
+	if !specDisc.Found && specDisc.Warning != nil {
 		warnings = append(warnings, *specDisc.Warning)
 		rec.RecordGuardrail(req.SessionID, effRound, telemetry.GuardrailPayload{
 			Guardrail: telemetry.GuardrailSpecSourceNotFound,
@@ -546,7 +734,7 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 
 	layout := stateRoot.Layout()
 	manifest := BuildDiffManifest(req.NetDiff, req.ChangedFiles)
-	archAnalysis := AnalyzeArchitecture(repoRoot, req.NetDiff, &manifest, specDisc.Paths, &docs, req.BranchChangedFiles...)
+	archAnalysis := AnalyzeArchitecture(repoRoot, req.NetDiff, &manifest, specDisc.Paths, &docs)
 	sessionDir := filepath.Join(layout.WorktreeStateDir, sessionsDirName, req.SessionID)
 	patchPath := req.PatchPath
 	if patchPath == "" && req.SessionID != "" {
@@ -554,33 +742,50 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 	}
 
 	repoCtx := RepoContextSummary{
-		CanonicalDocs:        docs,
-		LinterConfigs:        DetectLinterConfigs(repoRoot),
-		TrustBoundary:        BuildProjectTrustBoundary(repoRoot, &docs),
-		CommitLog:            readCommitLog(ctx, repoRoot, req.BaseRef),
-		SpecPaths:            specDisc.Paths,
-		MatchedPrecedents:    matched,
-		DiffManifest:         manifest,
-		Architecture:         archAnalysis,
-		PatchPath:            patchPath,
-		BaseRef:              req.BaseRef,
-		RepoRoot:             repoRoot,
-		NetDiff:              req.NetDiff,
-		BatchPhase:           req.BatchPhase,
-		BatchIndex:           req.BatchIndex,
-		TotalBatches:         req.TotalBatches,
-		BatchFiles:           req.BatchFiles,
-		GlobalChangeOverview: req.GlobalChangeOverview,
-		PriorBatchesDigest:   req.PriorBatchesDigest,
-		PriorArchDigest:      req.PriorArchDigest,
-		ArchCoveredFiles:     req.ArchCoveredFiles,
+		CanonicalDocs:     docs,
+		LinterConfigs:     DetectLinterConfigs(repoRoot),
+		TrustBoundary:     BuildProjectTrustBoundary(repoRoot, &docs),
+		CommitLog:         readCommitLog(ctx, repoRoot, req.BaseRef),
+		SpecPaths:         specDisc.Paths,
+		MatchedPrecedents: matched,
+		DiffManifest:      manifest,
+		Architecture:      archAnalysis,
+		PatchPath:         patchPath,
+		BaseRef:           req.BaseRef,
+		RepoRoot:          repoRoot,
+		NetDiff:           req.NetDiff,
 	}
-	packedArch := BuildArchitectureDiffPack(&repoCtx)
+	compileStart := o.now()
+	packedArch := BuildArchitectureDiffPackForModel(&repoCtx, resolvedArchitectureModel(lenses, &cfg))
 	repoCtx.ArchPackedDiff = &packedArch
+	specModel := resolvedSpecLensModel(lenses)
+	if strings.TrimSpace(specModel) == "" {
+		specModel = cfg.Lenses[lensIDSpec].Model
+	}
+	var specSrc fs.FS
+	if treeFS != nil {
+		specSrc = treeFS
+	} else {
+		specSrc = os.DirFS(repoRoot)
+	}
+	specDocsBlock, omittedSpecDocs, specDocsComplete, specDocsBytes := BuildSpecDocsBlock(specSrc, specDisc.Paths, specModel)
+	repoCtx.SpecDocsBlock = specDocsBlock
+	repoCtx.OmittedSpecDocs = omittedSpecDocs
+	repoCtx.SpecDocsComplete = specDocsComplete
+	repoCtx.SpecDocsBytes = specDocsBytes
+	repoCtx.SpecDocsOmitted = len(omittedSpecDocs)
+	if diffpack.EffectivePromptBytes(req.NetDiff) <= inlineCapForModel(specModel) {
+		repoCtx.SpecInlineDiff = req.NetDiff
+		repoCtx.SpecDiffComplete = true
+	}
 
-	runnable, skipped := o.partitionLenses(rec, req, effRound, lenses, specDisc.Found, archAnalysis.Active, archAnalysis.Signals)
-	closeOnErr = false
-	return &round1Prep{
+	shards := PlanShards(repoRoot, req.NetDiff, req.ChangedFiles, cfg.Session)
+	shards = packReviewShards(treeFS, shards, lenses)
+	contextCompileMs := elapsedMs(o.now().Sub(compileStart))
+	shardPatchPaths := writeShardPatches(stateRoot, &layout, req.SessionID, shards, patchPath)
+	ckpt := openWaveCheckpoint(stateRoot, req.TreeSHA, req.BaseTreeSHA, allPrecedents, &cfg, req.NoCache)
+
+	prep := &round1Prep{
 		repoRoot:          repoRoot,
 		round:             effRound,
 		layout:            layout,
@@ -593,101 +798,157 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 		specDisc:          specDisc,
 		manifest:          manifest,
 		repoCtx:           repoCtx,
+		shards:            shards,
+		shardPatchPaths:   shardPatchPaths,
+		treeFS:            treeFS,
+		contextCompileMs:  contextCompileMs,
+		ckpt:              ckpt,
 		warnings:          warnings,
-		runnable:          runnable,
-		skippedSummaries:  skipped,
-	}, nil
+	}
+	prep.tasks, prep.skippedSummaries = o.buildWaveTasks(prep, req, lenses, specDisc.Found, archAnalysis.Active)
+	closeOnErr = false
+	closeTreeOnErr = false
+	return prep, nil
 }
 
-func (o *Orchestrator) partitionLenses(
-	rec *telemetry.Recorder,
+func writeShardPatches(stateRoot *statefs.RepoRoot, layout *statefs.Layout, sessionID string, shards []ReviewShard, fallbackPatchPath string) map[int]string {
+	out := make(map[int]string, len(shards))
+	if stateRoot == nil || sessionID == "" {
+		for i := range shards {
+			out[shards[i].Index] = fallbackPatchPath
+		}
+		return out
+	}
+	for i := range shards {
+		s := &shards[i]
+		fileName := fmt.Sprintf("round-1.shard-%d.patch", s.Index)
+		rel := path.Join(stateRoot.WorktreeRel(sessionsDirName, sessionID), fileName)
+		if err := stateRoot.WriteFileAtomic(rel, []byte(s.Patch), 0o600); err == nil {
+			out[s.Index] = filepath.Join(layout.RepoStateDir, filepath.FromSlash(rel))
+		} else {
+			out[s.Index] = fallbackPatchPath
+		}
+	}
+	return out
+}
+
+func (o *Orchestrator) buildWaveTasks(
+	prep *round1Prep,
 	req *protocol.Round1Request,
-	round int,
 	lenses []lens.ResolvedLens,
 	specFound bool,
 	archActive bool,
-	archSignals []string,
-) (runnable []lens.ResolvedLens, skipped []protocol.LensRunSummary) {
+) (tasks []waveTask, skipped []protocol.LensRunSummary) {
 	skipped = make([]protocol.LensRunSummary, 0)
-	runnable = make([]lens.ResolvedLens, 0, len(lenses))
+	nonTier3 := hasNonTier3Shards(prep.shards)
+	recordSkip := func(l *lens.ResolvedLens, reason string) {
+		skipped = append(skipped, protocol.LensRunSummary{
+			Lens:           l.ID,
+			Status:         "skipped",
+			ResolvedSource: l.ResolvedSource,
+			SkipReason:     reason,
+		})
+		prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
+			Role:            l.ID,
+			LensSource:      toTelemetryLensSource(l.ResolvedSource),
+			SandboxMode:     l.SandboxMode,
+			Runner:          l.Runner,
+			Model:           l.Model,
+			Status:          telemetry.RunnerStatusSkipped,
+			SkipOrErrorCode: reason,
+		})
+	}
+
 	for i := range lenses {
 		l := lenses[i]
-		reason := o.skipReasonForLens(&l, req, specFound, archActive, archSignals)
-		if reason != "" {
-			skipped = append(skipped, protocol.LensRunSummary{
-				Lens:           l.ID,
-				Status:         "skipped",
-				ResolvedSource: l.ResolvedSource,
-				SkipReason:     reason,
-			})
-			rec.RecordRunnerInvocation(req.SessionID, round, &telemetry.RunnerInvocationPayload{
-				Role:            l.ID,
-				LensSource:      toTelemetryLensSource(l.ResolvedSource),
-				SandboxMode:     l.SandboxMode,
-				Runner:          l.Runner,
-				Model:           l.Model,
-				Status:          telemetry.RunnerStatusSkipped,
-				SkipOrErrorCode: reason,
-			})
+		if !l.Enabled {
+			recordSkip(&l, skipReasonDisabled)
 			continue
 		}
-		runnable = append(runnable, l)
+		if isGlobalWaveLens(l.ID) {
+			reason := o.globalLensSkipReason(&l, req, specFound, archActive)
+			if reason != "" {
+				recordSkip(&l, reason)
+				continue
+			}
+			if l.ID == lensIDArchitecture {
+				archCtxs := buildArchShardContextsForModel(prep, l.Model)
+				for k := range archCtxs {
+					ctxCopy := archCtxs[k]
+					tasks = append(tasks, waveTask{lens: l, repoCtx: &ctxCopy})
+				}
+				continue
+			}
+			tasks = append(tasks, waveTask{lens: l, repoCtx: &prep.repoCtx})
+			continue
+		}
+		if len(prep.shards) == 0 {
+			if !lens.ShouldActivate(&l, req.ChangedFiles) {
+				recordSkip(&l, skipReasonPathFilter)
+				continue
+			}
+			tasks = append(tasks, waveTask{lens: l, repoCtx: &prep.repoCtx})
+			continue
+		}
+		for j := range prep.shards {
+			s := &prep.shards[j]
+			reason := shardLensSkipReason(&l, s, nonTier3)
+			if reason != "" {
+				recordSkip(&l, reason)
+				continue
+			}
+			scoped := buildShardRepoContext(prep, s, len(prep.shards))
+			tasks = append(tasks, waveTask{lens: l, shard: s, repoCtx: &scoped})
+		}
 	}
-	return runnable, skipped
+	return tasks, skipped
 }
 
-func (o *Orchestrator) skipReasonForLens(l *lens.ResolvedLens, req *protocol.Round1Request, specFound, archActive bool, archSignals []string) string {
-	if !l.Enabled {
-		return "disabled"
-	}
-	if req.BatchPhase == protocol.BatchPhasePackageBatch {
-		if l.ID == lensIDSpec {
-			return "deferred_to_holistic_final"
-		}
-		if l.ID == lensIDArchitecture && len(l.Paths) > 0 && !lens.ShouldActivate(l, req.ChangedFiles) {
-			return skipReasonPathFilter
-		}
-		if l.ID == lensIDArchitecture && req.DeferArchToHolistic && !l.Always && !slices.Contains(archSignals, signalDesignDocChange) {
-			return "deferred_to_holistic_final"
-		}
-	}
-	if req.BatchPhase == protocol.BatchPhaseHolisticFinal {
-		return o.holisticFinalSkipReason(l, req, specFound, archActive)
-	}
+func isGlobalWaveLens(id string) bool {
+	return id == lensIDSpec || id == lensIDVerification || id == lensIDArchitecture
+}
+
+func (o *Orchestrator) globalLensSkipReason(l *lens.ResolvedLens, req *protocol.Round1Request, specFound, archActive bool) string {
 	switch {
 	case l.ID == lensIDSpec && !specFound:
 		return protocol.WarningSpecSourceNotFound
 	case l.ID == lensIDArchitecture && !l.Always && len(l.Paths) == 0 && !archActive:
-		return "no_architectural_signals"
+		return skipReasonNoArch
+	case l.ID == lensIDArchitecture && !lens.ShouldActivate(l, req.ChangedFiles):
+		return skipReasonPathFilter
 	case l.ID == lensIDVerification:
 		return o.verificationSkipReason(req)
-	case !lens.ShouldActivate(l, req.ChangedFiles):
-		return skipReasonPathFilter
 	default:
 		return ""
 	}
 }
 
-func (o *Orchestrator) holisticFinalSkipReason(l *lens.ResolvedLens, req *protocol.Round1Request, specFound, archActive bool) string {
-	switch l.ID {
-	case lensIDSpec:
-		if !specFound {
-			return protocol.WarningSpecSourceNotFound
-		}
-		return ""
-	case lensIDArchitecture:
-		if !l.Always && len(l.Paths) == 0 && !archActive {
-			return "no_architectural_signals"
-		}
-		if !lens.ShouldActivate(l, req.ChangedFiles) {
-			return skipReasonPathFilter
-		}
-		return ""
-	case lensIDVerification:
-		return o.verificationSkipReason(req)
-	default:
-		return "handled_in_package_batch"
+func shardLensSkipReason(l *lens.ResolvedLens, s *ReviewShard, nonTier3 bool) string {
+	if l.ID == lensIDStandards && s.Tier == 3 && nonTier3 {
+		return skipReasonPathFilter
 	}
+	if s.PureDoc && (l.ID == lensIDCorrectness || l.ID == lensIDSimplification || l.ID == lensIDSecurity) {
+		return skipReasonNoCode
+	}
+	if !lens.ShouldActivate(l, s.Files) {
+		return skipReasonPathFilter
+	}
+	return ""
+}
+
+func buildShardRepoContext(prep *round1Prep, s *ReviewShard, totalShards int) RepoContextSummary {
+	copied := prep.repoCtx
+	copied.DiffManifest = BuildDiffManifest(s.Patch, s.Files)
+	copied.NetDiff = s.Patch
+	if p := prep.shardPatchPaths[s.Index]; p != "" {
+		copied.PatchPath = p
+	}
+	copied.ShardIndex = s.Index
+	copied.TotalShards = totalShards
+	copied.ShardFiles = slices.Clone(s.Files)
+	copied.ShardEffBytes = s.EffBytes
+	copied.ShardPack = s.Pack
+	return copied
 }
 
 func (o *Orchestrator) verificationSkipReason(req *protocol.Round1Request) string {
@@ -704,25 +965,32 @@ func (o *Orchestrator) verificationSkipReason(req *protocol.Round1Request) strin
 }
 
 type lensExecResult struct {
-	report  *LensReport
-	summary protocol.LensRunSummary
-	warning *protocol.Warning
+	report      *LensReport
+	summary     protocol.LensRunSummary
+	warning     *protocol.Warning
+	inputTokens int64
+	aborted     bool
 }
 
 func (o *Orchestrator) executeLenses(
 	ctx context.Context,
 	req *protocol.Round1Request,
 	prep *round1Prep,
-) (reports []LensReport, summaries []protocol.LensRunSummary, warnings []protocol.Warning) {
-	count := len(prep.runnable)
+) (reports []LensReport, summaries []protocol.LensRunSummary, warnings []protocol.Warning, totalInputTokens int64, budgetExceeded bool) {
+	count := len(prep.tasks)
 	if count == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, 0, false
 	}
+
+	waveCtx, cancelWave := context.WithCancel(ctx)
+	defer cancelWave()
 
 	results := make([]lensExecResult, count)
 	concurrency := max(1, prep.cfg.Concurrency)
 	sem := make(chan struct{}, concurrency)
 
+	var usedTokens atomic.Int64
+	var exceeded atomic.Bool
 	var wg sync.WaitGroup
 	for i := range count {
 		wg.Add(1)
@@ -730,14 +998,29 @@ func (o *Orchestrator) executeLenses(
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			l := prep.runnable[idx]
-			results[idx] = o.executeOneLens(ctx, req, prep, &l)
+			if exceeded.Load() || waveCtx.Err() != nil {
+				results[idx].aborted = true
+				return
+			}
+			task := &prep.tasks[idx]
+			res := o.executeOneLens(waveCtx, req, prep, task)
+			results[idx] = res
+			if res.inputTokens > 0 {
+				nowUsed := usedTokens.Add(res.inputTokens)
+				if req.MaxInputTokens > 0 && req.PriorInputTokens+nowUsed > req.MaxInputTokens {
+					exceeded.Store(true)
+					cancelWave()
+				}
+			}
 		}(i)
 	}
 	wg.Wait()
 
 	for i := range results {
 		res := &results[i]
+		if res.aborted {
+			continue
+		}
 		summaries = append(summaries, res.summary)
 		if res.report != nil {
 			reports = append(reports, *res.report)
@@ -746,27 +1029,42 @@ func (o *Orchestrator) executeLenses(
 			warnings = append(warnings, *res.warning)
 		}
 	}
-	return reports, summaries, warnings
+	return reports, summaries, warnings, usedTokens.Load(), exceeded.Load()
 }
 
 func (o *Orchestrator) executeOneLens(
 	ctx context.Context,
 	req *protocol.Round1Request,
 	prep *round1Prep,
-	l *lens.ResolvedLens,
+	task *waveTask,
 ) lensExecResult {
+	var fp string
+	if prep.ckpt != nil {
+		fp = prep.ckpt.taskFingerprint(task, prep.specDisc.Paths)
+		if cached, ok := prep.ckpt.load(fp); ok {
+			return cached
+		}
+	}
+
+	l := &task.lens
 	timeout := prep.cfg.Lenses[l.ID].Timeout.Std()
 	if timeout <= 0 {
 		timeout = config.DefaultLensTimeout
 	}
 
-	if l.ID == lensIDVerification {
-		return o.executeVerificationLens(ctx, req, prep, l, timeout)
+	var res lensExecResult
+	switch {
+	case l.ID == lensIDVerification:
+		res = o.executeVerificationLens(ctx, req, prep, l, timeout)
+	case l.ResolvedSource == protocol.LensResolvedNativeCmd:
+		res = o.executeNativeCmdLens(ctx, req, prep, l, task.repoCtx, timeout)
+	default:
+		res = o.executeSkillLens(ctx, req, prep, l, task.repoCtx, timeout)
 	}
-	if l.ResolvedSource == protocol.LensResolvedNativeCmd {
-		return o.executeNativeCmdLens(ctx, req, prep, l, timeout)
+	if prep.ckpt != nil {
+		prep.ckpt.store(fp, &res)
 	}
-	return o.executeSkillLens(ctx, req, prep, l, timeout)
+	return res
 }
 
 func (o *Orchestrator) executeVerificationLens(
@@ -778,14 +1076,14 @@ func (o *Orchestrator) executeVerificationLens(
 ) lensExecResult {
 	assetDirs, err := lens.MaterializeAssets(o.cacheRoot, l)
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, l.Runner, 0, 0, err)
+		return o.recordLensFailure(prep, req.SessionID, l, l.Runner, 0, 0, 0, nil, err)
 	}
 	readOnlyDirs := appendExistingDir(assetDirs, prep.sessionDir)
 
 	runnerName := defaultIfEmpty(l.Runner, defaultIfEmpty(prep.cfg.LeadReviewer.Runner, config.DefaultRunner))
 	r, err := o.runnerFactory(runnerName)
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, runnerName, 0, 0, err)
+		return o.recordLensFailure(prep, req.SessionID, l, runnerName, 0, 0, 0, nil, err)
 	}
 
 	rulePrecedents := make([]memory.Precedent, 0)
@@ -797,30 +1095,26 @@ func (o *Orchestrator) executeVerificationLens(
 
 	start := o.now()
 	outcome, runErr := o.verificationRunner.RunVerification(ctx, &VerificationRequest{
-		RepoRoot:             prep.repoRoot,
-		SessionID:            req.SessionID,
-		BaseRef:              req.BaseRef,
-		TreeSHA:              req.TreeSHA,
-		NetDiff:              req.NetDiff,
-		PatchPath:            prep.repoCtx.PatchPath,
-		ChangedFiles:         req.ChangedFiles,
-		SpecPaths:            prep.specDisc.Paths,
-		CanonicalDocs:        prep.canonicalDocs.All(),
-		RulePrecedents:       rulePrecedents,
-		Lens:                 *l,
-		AssetDirs:            assetDirs,
-		ReadOnlyDirs:         readOnlyDirs,
-		DiffManifest:         prep.manifest,
-		BatchPhase:           prep.repoCtx.BatchPhase,
-		BatchIndex:           prep.repoCtx.BatchIndex,
-		TotalBatches:         prep.repoCtx.TotalBatches,
-		BatchFiles:           prep.repoCtx.BatchFiles,
-		GlobalChangeOverview: prep.repoCtx.GlobalChangeOverview,
-		Timeout:              timeout,
-		Runner:               r,
-		Config:               prep.cfg.Verification,
-		LeadModel:            prep.cfg.LeadReviewer.Model,
-		Ephemeral:            !prep.cfg.Session.KeepRunnerSessions,
+		RepoRoot:       prep.repoRoot,
+		SessionID:      req.SessionID,
+		BaseRef:        req.BaseRef,
+		TreeSHA:        req.TreeSHA,
+		NetDiff:        req.NetDiff,
+		PatchPath:      prep.repoCtx.PatchPath,
+		ChangedFiles:   req.ChangedFiles,
+		SpecPaths:      prep.specDisc.Paths,
+		CanonicalDocs:  prep.canonicalDocs.All(),
+		RulePrecedents: rulePrecedents,
+		Lens:           *l,
+		AssetDirs:      assetDirs,
+		ReadOnlyDirs:   readOnlyDirs,
+		DiffManifest:   prep.manifest,
+		Timeout:        timeout,
+		Runner:         r,
+		Config:         prep.cfg.Verification,
+		LeadModel:      prep.cfg.LeadReviewer.Model,
+		Ephemeral:      !prep.cfg.Session.KeepRunnerSessions,
+		Effort:         lensReasoningEffort(l),
 	})
 	dur := outcome.Duration
 	if dur <= 0 {
@@ -830,7 +1124,7 @@ func (o *Orchestrator) executeVerificationLens(
 	effRunner := defaultIfEmpty(outcome.RunnerName, runnerName)
 	effModel := defaultIfEmpty(outcome.Model, l.Model)
 	if runErr != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, effRunner, dur, 0, runErr)
+		return o.recordLensFailure(prep, req.SessionID, l, effRunner, dur, 0, 0, nil, runErr)
 	}
 
 	if outcome.EnvUnavailable {
@@ -838,7 +1132,7 @@ func (o *Orchestrator) executeVerificationLens(
 		if msg == "" {
 			msg = "verification environment unavailable"
 		}
-		prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
+		payload := &telemetry.RunnerInvocationPayload{
 			Role:            l.ID,
 			LensSource:      toTelemetryLensSource(l.ResolvedSource),
 			SandboxMode:     l.SandboxMode,
@@ -848,9 +1142,9 @@ func (o *Orchestrator) executeVerificationLens(
 			SkipOrErrorCode: protocol.WarningVerificationEnvUnavailable,
 			DurationMs:      elapsedMs(dur),
 			OutputBytes:     int64(len(outcome.Report)),
-			InputTokens:     optionalTokenPtr(outcome.Tokens.InputTokens),
-			OutputTokens:    optionalTokenPtr(outcome.Tokens.OutputTokens),
-		})
+		}
+		fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, effRunner, effModel, outcome.Tokens))
+		prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
 		return lensExecResult{
 			summary: protocol.LensRunSummary{
 				Lens:           l.ID,
@@ -867,21 +1161,21 @@ func (o *Orchestrator) executeVerificationLens(
 	}
 
 	if strings.TrimSpace(outcome.Report) == "" {
-		return o.recordLensFailure(prep, req.SessionID, l, effRunner, dur, 0, errors.New("empty verification report"))
+		return o.recordLensFailure(prep, req.SessionID, l, effRunner, dur, 0, 0, nil, errors.New("empty verification report"))
 	}
 
-	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
-		Role:         l.ID,
-		LensSource:   toTelemetryLensSource(l.ResolvedSource),
-		SandboxMode:  l.SandboxMode,
-		Runner:       effRunner,
-		Model:        effModel,
-		Status:       telemetry.RunnerStatusOK,
-		DurationMs:   elapsedMs(dur),
-		OutputBytes:  int64(len(outcome.Report)),
-		InputTokens:  optionalTokenPtr(outcome.Tokens.InputTokens),
-		OutputTokens: optionalTokenPtr(outcome.Tokens.OutputTokens),
-	})
+	payload := &telemetry.RunnerInvocationPayload{
+		Role:        l.ID,
+		LensSource:  toTelemetryLensSource(l.ResolvedSource),
+		SandboxMode: l.SandboxMode,
+		Runner:      effRunner,
+		Model:       effModel,
+		Status:      telemetry.RunnerStatusOK,
+		DurationMs:  elapsedMs(dur),
+		OutputBytes: int64(len(outcome.Report)),
+	}
+	fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, effRunner, effModel, outcome.Tokens))
+	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
 	return lensExecResult{
 		report: &LensReport{
 			LensID: l.ID,
@@ -894,6 +1188,7 @@ func (o *Orchestrator) executeVerificationLens(
 			ResolvedSource: l.ResolvedSource,
 			DurationMs:     elapsedMs(dur),
 		},
+		inputTokens: outcome.Tokens.InputTokens,
 	}
 }
 
@@ -902,11 +1197,12 @@ func (o *Orchestrator) executeNativeCmdLens(
 	req *protocol.Round1Request,
 	prep *round1Prep,
 	l *lens.ResolvedLens,
+	repoCtx *RepoContextSummary,
 	timeout time.Duration,
 ) lensExecResult {
 	prompt := BuildLensPrompt(&LensPromptInput{
 		Lens:    l,
-		Context: &prep.repoCtx,
+		Context: repoCtx,
 	})
 	native := runner.NewNativeCmdRunner(l.Command)
 	cmdName := ""
@@ -928,13 +1224,13 @@ func (o *Orchestrator) executeNativeCmdLens(
 		dur = o.now().Sub(start)
 	}
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, cmdName, dur, int64(len(prompt)), err)
+		return o.recordLensFailure(prep, req.SessionID, l, cmdName, dur, int64(len(prompt)), 0, nil, err)
 	}
 	if strings.TrimSpace(res.Output) == "" {
-		return o.recordLensFailure(prep, req.SessionID, l, cmdName, dur, int64(len(prompt)), errors.New("empty native command output"))
+		return o.recordLensFailure(prep, req.SessionID, l, cmdName, dur, int64(len(prompt)), 0, nil, errors.New("empty native command output"))
 	}
 
-	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
+	payload := &telemetry.RunnerInvocationPayload{
 		Role:                l.ID,
 		LensSource:          telemetry.LensSourceNativeCmd,
 		SandboxMode:         protocol.SandboxRepoReadOnly,
@@ -945,9 +1241,9 @@ func (o *Orchestrator) executeNativeCmdLens(
 		DurationMs:          elapsedMs(dur),
 		PromptBytes:         int64(len(prompt)),
 		OutputBytes:         int64(len(res.Output)),
-		InputTokens:         optionalTokenPtr(res.Tokens.InputTokens),
-		OutputTokens:        optionalTokenPtr(res.Tokens.OutputTokens),
-	})
+	}
+	fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, cmdName, l.Model, res.Tokens))
+	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
 	return lensExecResult{
 		report: &LensReport{
 			LensID: l.ID,
@@ -960,6 +1256,8 @@ func (o *Orchestrator) executeNativeCmdLens(
 			ResolvedSource: l.ResolvedSource,
 			DurationMs:     elapsedMs(dur),
 		},
+		warning:     buildAmplificationWarning(l.ID, prompt, res.Tokens.InputTokens),
+		inputTokens: res.Tokens.InputTokens,
 	}
 }
 
@@ -968,26 +1266,28 @@ func (o *Orchestrator) executeSkillLens(
 	req *protocol.Round1Request,
 	prep *round1Prep,
 	l *lens.ResolvedLens,
+	repoCtx *RepoContextSummary,
 	timeout time.Duration,
 ) lensExecResult {
 	assetDirs, err := lens.MaterializeAssets(o.cacheRoot, l)
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, l.Runner, 0, 0, err)
+		return o.recordLensFailure(prep, req.SessionID, l, l.Runner, 0, 0, 0, nil, err)
 	}
 	readOnlyDirs := appendExistingDir(assetDirs, prep.sessionDir)
 
 	prompt := BuildLensPrompt(&LensPromptInput{
 		Lens:      l,
-		Context:   &prep.repoCtx,
+		Context:   repoCtx,
 		AssetDirs: assetDirs,
 	})
 
 	runnerName := defaultIfEmpty(l.Runner, defaultIfEmpty(prep.cfg.LeadReviewer.Runner, config.DefaultRunner))
 	r, err := o.runnerFactory(runnerName)
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, runnerName, 0, int64(len(prompt)), err)
+		return o.recordLensFailure(prep, req.SessionID, l, runnerName, 0, int64(len(prompt)), lensMaxTurns(l, repoCtx), repoCtx, err)
 	}
 
+	maxTurns := lensMaxTurns(l, repoCtx)
 	start := o.now()
 	res, err := r.Run(ctx, protocol.RunRequest{
 		Role:         l.ID,
@@ -997,6 +1297,8 @@ func (o *Orchestrator) executeSkillLens(
 		Prompt:       prompt,
 		JSONSchema:   "", // Review Lenses always emit free Markdown.
 		Model:        l.Model,
+		Effort:       lensReasoningEffort(l),
+		MaxTurns:     maxTurns,
 		Timeout:      timeout,
 		Ephemeral:    !prep.cfg.Session.KeepRunnerSessions,
 	})
@@ -1005,16 +1307,19 @@ func (o *Orchestrator) executeSkillLens(
 		dur = o.now().Sub(start)
 	}
 	if err != nil {
-		if o.canRetryArchZeroTool(ctx, req, prep, l, timeout, err) {
+		if o.canRetryArchZeroTool(ctx, req, repoCtx, l, timeout, err) {
 			return o.executeArchZeroToolRetry(ctx, req, prep, r, l, readOnlyDirs, prompt, runnerName, dur, timeout, err)
 		}
-		return o.recordLensFailure(prep, req.SessionID, l, runnerName, dur, int64(len(prompt)), err)
+		if o.canRetryMaxTurns(ctx, l, err) {
+			return o.executeMaxTurnsZeroToolRetry(ctx, req, prep, r, l, readOnlyDirs, prompt, runnerName, dur, timeout, maxTurns, repoCtx, err)
+		}
+		return o.recordLensFailure(prep, req.SessionID, l, runnerName, dur, int64(len(prompt)), maxTurns, repoCtx, err)
 	}
 	if strings.TrimSpace(res.Output) == "" {
-		return o.recordLensFailure(prep, req.SessionID, l, runnerName, dur, int64(len(prompt)), errors.New("empty lens report"))
+		return o.recordLensFailure(prep, req.SessionID, l, runnerName, dur, int64(len(prompt)), maxTurns, repoCtx, errors.New("empty lens report"))
 	}
 
-	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
+	payload := &telemetry.RunnerInvocationPayload{
 		Role:                l.ID,
 		LensSource:          toTelemetryLensSource(l.ResolvedSource),
 		SandboxMode:         protocol.SandboxRepoReadOnly,
@@ -1025,9 +1330,11 @@ func (o *Orchestrator) executeSkillLens(
 		DurationMs:          elapsedMs(dur),
 		PromptBytes:         int64(len(prompt)),
 		OutputBytes:         int64(len(res.Output)),
-		InputTokens:         optionalTokenPtr(res.Tokens.InputTokens),
-		OutputTokens:        optionalTokenPtr(res.Tokens.OutputTokens),
-	})
+		MaxTurns:            intPtrIfPositive(maxTurns),
+	}
+	applyPackTelemetry(payload, l, repoCtx)
+	fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, runnerName, l.Model, res.Tokens))
+	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
 	return lensExecResult{
 		report: &LensReport{
 			LensID: l.ID,
@@ -1040,6 +1347,8 @@ func (o *Orchestrator) executeSkillLens(
 			ResolvedSource: l.ResolvedSource,
 			DurationMs:     elapsedMs(dur),
 		},
+		warning:     buildAmplificationWarning(l.ID, prompt, res.Tokens.InputTokens),
+		inputTokens: res.Tokens.InputTokens,
 	}
 }
 
@@ -1055,7 +1364,7 @@ func effectiveArchSignals(prep *round1Prep, l *lens.ResolvedLens) []string {
 
 func classifyLensRunError(err error) (statusStr string, telStatus telemetry.RunnerStatus, warnCode string) {
 	if isTimeoutErr(err) {
-		return "timeout", telemetry.RunnerStatusTimeout, protocol.WarningLensTimeout
+		return triggerTimeout, telemetry.RunnerStatusTimeout, protocol.WarningLensTimeout
 	}
 	return "failed", telemetry.RunnerStatusError, protocol.WarningLensFailed
 }
@@ -1071,11 +1380,13 @@ func (*Orchestrator) recordLensFailure(
 	runnerName string,
 	dur time.Duration,
 	promptBytes int64,
+	maxTurns int,
+	repoCtx *RepoContextSummary,
 	err error,
 ) lensExecResult {
 	statusStr, telStatus, warnCode := classifyLensRunError(err)
 
-	prep.rec.RecordRunnerInvocation(sessionID, prep.round, &telemetry.RunnerInvocationPayload{
+	payload := &telemetry.RunnerInvocationPayload{
 		Role:                l.ID,
 		LensSource:          toTelemetryLensSource(l.ResolvedSource),
 		SandboxMode:         l.SandboxMode,
@@ -1086,7 +1397,10 @@ func (*Orchestrator) recordLensFailure(
 		ArchitectureSignals: effectiveArchSignals(prep, l),
 		DurationMs:          elapsedMs(dur),
 		PromptBytes:         promptBytes,
-	})
+		MaxTurns:            intPtrIfPositive(maxTurns),
+	}
+	applyPackTelemetry(payload, l, repoCtx)
+	prep.rec.RecordRunnerInvocation(sessionID, prep.round, payload)
 
 	return lensExecResult{
 		summary: protocol.LensRunSummary{
@@ -1109,36 +1423,74 @@ func (o *Orchestrator) runLeadRound1(
 	prep *round1Prep,
 	reports []LensReport,
 	lensRuns []protocol.LensRunSummary,
-) (protocol.LeadRound1Output, string, error) {
-	prompt := BuildLeadRound1Prompt(&LeadRound1PromptInput{
-		BaseRef:              req.BaseRef,
-		TreeSHA:              req.TreeSHA,
-		NetDiff:              req.NetDiff,
-		SnapshotPatchPath:    prep.repoCtx.PatchPath,
-		ResolvedSpecPath:     prep.specDisc.ResolvedSpecPath,
-		SpecPaths:            prep.specDisc.Paths,
-		ModifiedDesignDocs:   prep.repoCtx.Architecture.ModifiedDesignDocs,
-		ExcludedPaths:        req.BranchChangedFiles,
-		CanonicalDocs:        prep.canonicalDocs,
-		Precedents:           prep.matchedPrecedents,
-		Reports:              reports,
-		LensRuns:             lensRuns,
-		BatchPhase:           req.BatchPhase,
-		GlobalChangeOverview: req.GlobalChangeOverview,
-		PriorBatchesDigest:   req.PriorBatchesDigest,
-	})
-
+) (protocol.LeadRound1Output, int64, error) {
 	leadRunnerName := defaultIfEmpty(prep.cfg.LeadReviewer.Runner, config.DefaultRunner)
 	leadRunner, err := o.runnerFactory(leadRunnerName)
 	if err != nil {
-		return protocol.LeadRound1Output{}, "", fmt.Errorf("init lead reviewer runner %q: %w", leadRunnerName, err)
+		return protocol.LeadRound1Output{}, 0, fmt.Errorf("init lead reviewer runner %q: %w", leadRunnerName, err)
 	}
 	leadTimeout := prep.cfg.LeadReviewer.Timeout.Std()
 	if leadTimeout <= 0 {
 		leadTimeout = config.DefaultLeadTimeout
 	}
-
 	readOnlyDirs := existingSessionDirs(&prep.layout, req.SessionID)
+	chunks := chunkLensReports(reports)
+	if len(chunks) == 1 {
+		return o.invokeLeadRound1Chunk(ctx, leadRunner, leadRunnerName, leadTimeout, readOnlyDirs, req, prep, chunks[0], lensRuns)
+	}
+
+	outputs := make([]protocol.LeadRound1Output, len(chunks))
+	tokens := make([]int64, len(chunks))
+	errs := make([]error, len(chunks))
+	concurrency := max(1, prep.cfg.Concurrency)
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for i := range chunks {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			outputs[idx], tokens[idx], errs[idx] = o.invokeLeadRound1Chunk(ctx, leadRunner, leadRunnerName, leadTimeout, readOnlyDirs, req, prep, chunks[idx], lensRuns)
+		}(i)
+	}
+	wg.Wait()
+	var totalTokens int64
+	for _, t := range tokens {
+		totalTokens += t
+	}
+	for _, chunkErr := range errs {
+		if chunkErr != nil {
+			return protocol.LeadRound1Output{}, totalTokens, chunkErr
+		}
+	}
+	return mergeLeadRound1Outputs(outputs), totalTokens, nil
+}
+
+func (o *Orchestrator) invokeLeadRound1Chunk(
+	ctx context.Context,
+	leadRunner protocol.Runner,
+	leadRunnerName string,
+	leadTimeout time.Duration,
+	readOnlyDirs []string,
+	req *protocol.Round1Request,
+	prep *round1Prep,
+	reports []LensReport,
+	lensRuns []protocol.LensRunSummary,
+) (protocol.LeadRound1Output, int64, error) {
+	prompt := BuildLeadRound1Prompt(&LeadRound1PromptInput{
+		BaseRef:            req.BaseRef,
+		TreeSHA:            req.TreeSHA,
+		NetDiff:            req.NetDiff,
+		SnapshotPatchPath:  prep.repoCtx.PatchPath,
+		ResolvedSpecPath:   prep.specDisc.ResolvedSpecPath,
+		SpecPaths:          prep.specDisc.Paths,
+		ModifiedDesignDocs: prep.repoCtx.Architecture.ModifiedDesignDocs,
+		CanonicalDocs:      prep.canonicalDocs,
+		Precedents:         prep.matchedPrecedents,
+		Reports:            reports,
+		LensRuns:           lensRuns,
+	})
 	schemaRes, err := runner.RunWithSchemaRetry(ctx, leadRunner, protocol.RunRequest{
 		Role:             leadRoleName,
 		WorkDir:          prep.repoRoot,
@@ -1147,27 +1499,39 @@ func (o *Orchestrator) runLeadRound1(
 		Prompt:           prompt,
 		JSONSchema:       LeadRound1JSONSchema,
 		Model:            prep.cfg.LeadReviewer.Model,
+		Effort:           protocol.ReasoningEffortMedium,
 		Timeout:          leadTimeout,
+		Ephemeral:        true,
 		CleanOrphanRetry: !prep.cfg.Session.KeepRunnerSessions,
 	})
-	o.recordLeadTelemetry(prep.rec, req.SessionID, prep.round, leadRunnerName, prep.cfg.LeadReviewer.Model, prompt, &schemaRes, err)
+	o.recordLeadTelemetry(prep.rec, &prep.cfg, req.SessionID, prep.round, leadRunnerName, prep.cfg.LeadReviewer.Model, prompt, &schemaRes, err)
 	if err != nil {
-		return protocol.LeadRound1Output{}, "", fmt.Errorf("lead reviewer round %d failed: %w", prep.round, err)
+		return protocol.LeadRound1Output{}, schemaRes.Tokens.InputTokens, fmt.Errorf("lead reviewer round %d failed: %w", prep.round, err)
 	}
 
 	var out protocol.LeadRound1Output
 	if err := json.Unmarshal(schemaRes.JSON, &out); err != nil {
-		if !prep.cfg.Session.KeepRunnerSessions && schemaRes.ResumeToken != "" {
-			o.cleanRunnerConversations(ctx, leadRunner, []string{schemaRes.ResumeToken})
-		}
-		return protocol.LeadRound1Output{}, "", fmt.Errorf("unmarshal lead reviewer round %d output: %w", prep.round, err)
+		return protocol.LeadRound1Output{}, schemaRes.Tokens.InputTokens, fmt.Errorf("unmarshal lead reviewer round %d output: %w", prep.round, err)
 	}
 	normalizeRound1Output(&out)
-	return out, schemaRes.ResumeToken, nil
+	return out, schemaRes.Tokens.InputTokens, nil
+}
+
+func buildAmplificationWarning(lensID, prompt string, inputTokens int64) *protocol.Warning {
+	w := amplificationWarning(lensID, prompt, inputTokens)
+	if w == nil {
+		return nil
+	}
+	return &protocol.Warning{
+		Code:    protocol.WarningHighTokenAmplification,
+		Lens:    w.lensID,
+		Message: w.msg,
+	}
 }
 
 func (*Orchestrator) recordLeadTelemetry(
 	rec *telemetry.Recorder,
+	cfg *config.Config,
 	sessionID string,
 	round int,
 	runnerName, model, prompt string,
@@ -1194,7 +1558,7 @@ func (*Orchestrator) recordLeadTelemetry(
 		status = telemetry.RunnerStatusSchemaRetryOK
 	}
 
-	rec.RecordRunnerInvocation(sessionID, round, &telemetry.RunnerInvocationPayload{
+	payload := &telemetry.RunnerInvocationPayload{
 		Role:            leadRoleName,
 		LensSource:      telemetry.LensSourceNA,
 		SandboxMode:     protocol.SandboxRepoReadOnly,
@@ -1205,9 +1569,10 @@ func (*Orchestrator) recordLeadTelemetry(
 		DurationMs:      elapsedMs(safe.Duration),
 		PromptBytes:     int64(len(prompt)),
 		OutputBytes:     int64(len(safe.JSON)),
-		InputTokens:     optionalTokenPtr(safe.Tokens.InputTokens),
-		OutputTokens:    optionalTokenPtr(safe.Tokens.OutputTokens),
-	})
+	}
+	tokens := finalizeInvocationTokens(cfg, leadRoleName, runnerName, model, safe.Tokens)
+	fillTokenTelemetry(payload, tokens)
+	rec.RecordRunnerInvocation(sessionID, round, payload)
 }
 
 func (o *Orchestrator) openStateRoot(ctx context.Context, repoRoot string) (string, *statefs.RepoRoot, error) {
@@ -1342,34 +1707,6 @@ func existingSessionDirs(layout *statefs.Layout, sessionID string) []string {
 	return nil
 }
 
-func checkMandatoryHolisticLenses(warnings []protocol.Warning) error {
-	var failed []string
-	for _, w := range warnings {
-		if (w.Lens == lensIDSpec || w.Lens == lensIDArchitecture) &&
-			(w.Code == protocol.WarningLensFailed || w.Code == protocol.WarningLensTimeout) {
-			failed = append(failed, fmt.Sprintf("[%s/%s] %s", w.Lens, w.Code, strings.TrimSpace(w.Message)))
-		}
-	}
-	if len(failed) > 0 {
-		return fmt.Errorf("holistic_final mandatory lens failed: %s", strings.Join(failed, "; "))
-	}
-	return nil
-}
-
-func formatBatchScopeError(req *protocol.Round1Request, err error) error {
-	if err == nil || req == nil {
-		return err
-	}
-	switch req.BatchPhase {
-	case protocol.BatchPhasePackageBatch:
-		return fmt.Errorf("batch %d/%d: %w", req.BatchIndex, req.TotalBatches, err)
-	case protocol.BatchPhaseHolisticFinal:
-		return fmt.Errorf("holistic_final: %w", err)
-	default:
-		return err
-	}
-}
-
 func formatAllLensesFailedError(count int, warnings []protocol.Warning) error {
 	base := fmt.Sprintf("all %d active review lens(es) failed", count)
 	if len(warnings) == 0 {
@@ -1440,160 +1777,4 @@ func elapsedMs(d time.Duration) int64 {
 		return 0
 	}
 	return d.Milliseconds()
-}
-
-const (
-	maxArchZeroToolRetryTimeout = 240 * time.Second
-	telemetryZeroToolRetryOK    = "zero_tool_retry_ok"
-	telemetryZeroToolRetryFail  = "zero_tool_retry_failed"
-)
-
-func (*Orchestrator) canRetryArchZeroTool(
-	ctx context.Context,
-	req *protocol.Round1Request,
-	prep *round1Prep,
-	l *lens.ResolvedLens,
-	timeout time.Duration,
-	runErr error,
-) bool {
-	if ctx.Err() != nil || req == nil || prep == nil || l == nil || timeout <= 0 {
-		return false
-	}
-	if req.BatchPhase != protocol.BatchPhaseHolisticFinal || l.ID != lensIDArchitecture {
-		return false
-	}
-	if !isTimeoutErr(runErr) {
-		return false
-	}
-	return (prep.repoCtx.ArchPackedDiff != nil && prep.repoCtx.ArchPackedDiff.Complete) || allOmittedArchCovered(prep.repoCtx.ArchPackedDiff, req.ArchCoveredFiles)
-}
-
-func allOmittedArchCovered(packed *diffpack.PackedDiff, coveredFiles []string) bool {
-	if packed == nil || len(packed.Omitted) == 0 {
-		return false
-	}
-	covered := make(map[string]bool, len(coveredFiles))
-	for _, p := range coveredFiles {
-		if norm := normalizeRepoPath(p); norm != "" {
-			covered[norm] = true
-		}
-	}
-	for i := range packed.Omitted {
-		if packed.Omitted[i].Boilerplate {
-			continue
-		}
-		if !covered[normalizeRepoPath(packed.Omitted[i].Path)] {
-			return false
-		}
-	}
-	return true
-}
-
-func (o *Orchestrator) executeArchZeroToolRetry(
-	ctx context.Context,
-	req *protocol.Round1Request,
-	prep *round1Prep,
-	r protocol.Runner,
-	l *lens.ResolvedLens,
-	readOnlyDirs []string,
-	prompt, runnerName string,
-	firstDur, timeout time.Duration,
-	firstErr error,
-) lensExecResult {
-	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
-		Role:                l.ID,
-		LensSource:          toTelemetryLensSource(l.ResolvedSource),
-		SandboxMode:         l.SandboxMode,
-		Runner:              runnerName,
-		Model:               l.Model,
-		Status:              telemetry.RunnerStatusTimeout,
-		SkipOrErrorCode:     protocol.WarningLensTimeout,
-		ArchitectureSignals: effectiveArchSignals(prep, l),
-		DurationMs:          elapsedMs(firstDur),
-		PromptBytes:         int64(len(prompt)),
-	})
-
-	retryPrompt := prompt + "\n<cr_zero_tool_retry_override>\n" +
-		"- ZERO-TOOL TIMEOUT RECOVERY (MANDATORY): Previous multi-turn exploration timed out. Call ZERO tools (do NOT call read_file, search, or any command). " +
-		"Synthesize your complete [P1..P4] Markdown architectural review in a single turn strictly from the inlined <cr_inline_production_diff>, <cr_authority_docs>, package_imports, <cr_global_change_overview>, and <cr_prior_batches_digest> above.\n" +
-		"</cr_zero_tool_retry_override>\n"
-
-	retryTimeout := min(timeout, maxArchZeroToolRetryTimeout)
-	start := o.now()
-	retryRes, retryErr := r.Run(ctx, protocol.RunRequest{
-		Role:         l.ID,
-		WorkDir:      prep.repoRoot,
-		SandboxMode:  protocol.SandboxRepoReadOnly,
-		ReadOnlyDirs: readOnlyDirs,
-		Prompt:       retryPrompt,
-		JSONSchema:   "",
-		Model:        l.Model,
-		Timeout:      retryTimeout,
-		Ephemeral:    !prep.cfg.Session.KeepRunnerSessions,
-	})
-	retryDur := retryRes.Duration
-	if retryDur <= 0 {
-		retryDur = o.now().Sub(start)
-	}
-
-	if retryErr == nil && strings.TrimSpace(retryRes.Output) != "" {
-		prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
-			Role:                l.ID,
-			LensSource:          toTelemetryLensSource(l.ResolvedSource),
-			SandboxMode:         protocol.SandboxRepoReadOnly,
-			Runner:              runnerName,
-			Model:               l.Model,
-			Status:              telemetry.RunnerStatusOK,
-			SkipOrErrorCode:     telemetryZeroToolRetryOK,
-			ArchitectureSignals: effectiveArchSignals(prep, l),
-			DurationMs:          elapsedMs(retryDur),
-			PromptBytes:         int64(len(retryPrompt)),
-			OutputBytes:         int64(len(retryRes.Output)),
-			InputTokens:         optionalTokenPtr(retryRes.Tokens.InputTokens),
-			OutputTokens:        optionalTokenPtr(retryRes.Tokens.OutputTokens),
-		})
-		return lensExecResult{
-			report: &LensReport{
-				LensID: l.ID,
-				Source: l.ResolvedSource,
-				Report: retryRes.Output,
-			},
-			summary: protocol.LensRunSummary{
-				Lens:           l.ID,
-				Status:         "ok",
-				ResolvedSource: l.ResolvedSource,
-				DurationMs:     elapsedMs(firstDur + retryDur),
-			},
-		}
-	}
-
-	if retryErr == nil {
-		retryErr = errors.New("empty lens report on zero-tool retry")
-	}
-	statusStr, telStatus, warnCode := classifyLensRunError(retryErr)
-	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
-		Role:                l.ID,
-		LensSource:          toTelemetryLensSource(l.ResolvedSource),
-		SandboxMode:         protocol.SandboxRepoReadOnly,
-		Runner:              runnerName,
-		Model:               l.Model,
-		Status:              telStatus,
-		SkipOrErrorCode:     telemetryZeroToolRetryFail,
-		ArchitectureSignals: effectiveArchSignals(prep, l),
-		DurationMs:          elapsedMs(retryDur),
-		PromptBytes:         int64(len(retryPrompt)),
-	})
-	return lensExecResult{
-		summary: protocol.LensRunSummary{
-			Lens:           l.ID,
-			Status:         statusStr,
-			ResolvedSource: l.ResolvedSource,
-			DurationMs:     elapsedMs(firstDur + retryDur),
-		},
-		warning: &protocol.Warning{
-			Code:    warnCode,
-			Lens:    l.ID,
-			Message: fmt.Sprintf("lens %q timed out (%v) and zero-tool retry %s: %v", l.ID, firstErr, statusStr, retryErr),
-		},
-	}
 }

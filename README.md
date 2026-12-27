@@ -1,6 +1,6 @@
 # `cr` — Multi-Lens, Multi-Round Local Code Review CLI
 
-`cr` is a zero-CGO static Go CLI that runs parallel, context-isolated **Review Lenses** and a stateful **Lead Reviewer** against local Git diffs so an **Author Agent** can iteratively fix issues, submit evidence-backed **Rebuttals**, and converge on approval without writing a single byte into the target repository.
+`cr` is a zero-CGO static Go CLI that runs parallel, context-isolated **Review Lenses** and a **Lead Reviewer** against local Git diffs so an **Author Agent** can iteratively fix issues, submit evidence-backed **Rebuttals**, and converge on approval without writing a single byte into the target repository.
 
 ---
 
@@ -41,10 +41,10 @@ flowchart LR
 
 ## Key Capabilities
 
-- **Heterogeneous Built-In Model Routing**: Under the default `agy` Runner, the 6 routine **Review Lenses** and custom `agy` skill lenses run on fast `gemini-helium-high` (`concurrency: 7`, `300s` timeout), while the signal-activated **`architecture`** lens (4-plane falsification) and the stateful **Lead Reviewer** (plus `cr learn` distiller) run on deep-reasoning `gemini-4-carbon-high` (`600s` timeout). Switching `runner` away from `agy` (e.g., `codex`) or configuring a native `command` without `model` automatically clears inherited `agy` model slugs; setting `model: ""` explicitly (in `config.yaml` or `~/.cr/lenses/<id>.md` frontmatter) falls back to the Runner CLI's own default model.
-- **Tracked Batch Review for Large Diffs**: Diffs exceeding `batch_max_files` (`20`) or `batch_max_lines` (`1200`) automatically partition in topological package-DAG order (`package_batch` `1..N`), followed by a cross-package `holistic_final` pass (`spec`, `architecture`, `verification`) with crash-safe checkpoints (`batch_coverage.json`).
+- **Built-In Runners & Heterogeneous Model Routing**: First-class headless runners support `agy` (default), `codex`, `qoder` (accepts the `qodercli` alias; binary lookup prefers `qodercli` and falls back to `qoder`), and `claude`. `models.heavy` routes `architecture` + **Lead Reviewer** (default `agy` + `gemini-4-carbon-high`), while `models.light` routes the remaining six built-in **Review Lenses** (default `agy` + `gemini-helium-high`); per-role `runner`/`model` and `lenses.<id>.tier` override tiers. Inference effort is scheduled internally (all seven built-in lenses default to `high`; custom lenses `medium`). Switching `runner` away from `agy` or configuring a native `command` without `model` clears inherited `agy` model slugs; explicit `model: ""` uses the Runner CLI default model.
+- **Wave Sweep for Large Diffs**: Round 1 partitions changes into tier-isolated, dependency-ordered `64 KiB` **Review Shards** executed concurrently (`concurrency: 10`) with prefix-aligned inline shard diffs, followed by a stateless **Lead Reviewer** arbitration round; per-snapshot wave checkpoints live under `wave_checkpoint/`.
 - **Authoritative Verification Levels & Ephemeral Sandbox Runner**: The **Lead Reviewer** assigns `verification_level` (`new_regression_test`, `existing_checks`, or `none`) on every **Finding**, and `cr reply` executes narrow changed tests and impacted packages inside an isolated, networkless `/tmp/cr-verify-*` worktree (`<cr_empirical_test_run>`) before accepting fixes.
-- **Automatic Ephemeral `agy` Conversation Cleanup**: With `session.keep_runner_sessions: false` (default), `cr` automatically deletes one-shot headless conversations (Review Lenses, `cr learn`, `cr doctor --probe-runners`, schema-retry orphans) and retired **Lead Reviewer** conversations upon batch transition or terminal session completion (`APPROVED` / `cr resolve`), leaving interactive user conversations untouched.
+- **Ephemeral Session Hygiene & Hard Tool Lockdown**: With `session.keep_runner_sessions: false` (default), `cr` automatically deletes one-shot headless `agy` conversations (Review Lenses, `cr learn`, `cr doctor --probe-runners`, schema-retry orphans) and retired **Lead Reviewer** conversations upon batch transition or terminal session completion (`APPROVED` / `cr resolve`). For `qoder` (`qodercli`), `cr` runs with `--strict-mcp-config`, `--permission-mode dont_ask`, and explicit `--tools`/`--allowed-tools`/`--disallowed-tools` lockdown (`Read,Grep,Glob` in `repo-read-only`; `ephemeral-worktree-exec` fails closed with `runner.ErrSandboxUnavailable` mapped to `verification_env_unavailable` because `qodercli` lacks a native OS sandbox), passes `--no-session-persistence` for one-shot ephemeral calls (never invoking `--delete-session`), validates `--resume <token>` against a strict allowlist, and surfaces empty-`stderr` `stdout` diagnostics (e.g., `Not logged in · Please run /login`).
 
 ---
 
@@ -94,7 +94,9 @@ cr upgrade --version v0.2.0 --force
 cr skill setup
 ```
 
-`cr skill setup` installs a decoupled thin `/cr` stub under `~/.agents/skills/cr/SKILL.md` so host agents invoke `cr` directly. Upgrading the binary never silently overwrites a customized stub. Remove with `cr skill remove`.
+`cr skill setup` installs a decoupled thin `/cr` stub under `~/.agents/skills/cr/SKILL.md` and maintains symlinks in detected host directories (including `~/.qoder/skills/cr`) so host agents invoke `cr` directly. Upgrading the binary never silently overwrites a customized stub. Remove with `cr skill remove`.
+
+When resolving a configured `skill: <name>` **Review Lens**, `cr` searches in order: `.agents/skills/<name>/SKILL.md` → `.qoder/skills/<name>/SKILL.md` → `~/.agents/skills/<name>/SKILL.md` → `~/.qoder/skills/<name>/SKILL.md`.
 
 ---
 
@@ -107,11 +109,11 @@ cr skill setup
 | `cr reply` | Submit structured **Author Agent** fix/rebuttal responses for the next round |
 | `cr status` | Inspect the active or specified **Review Session** |
 | `cr resolve` | Human arbitration (`uphold` / `overrule` / `exempt`) for an escalated **Finding** |
-| `cr learn` | Mine merged PRs or `list\|accept\|reject\|rm` staged **Precedents** and candidates |
+| `cr learn` | Mine merged PRs or `list\|accept\|reject\|rm` staged **Precedents** and candidates (`--runner <agy\|codex\|qoder>`) |
 | `cr lens` | Inspect resolved **Review Lenses**, sources, and compatibility warnings |
 | `cr stats` | Show local **Review Session** telemetry and attribution metrics |
-| `cr doctor` | Diagnose local runner CLIs (`--probe-runners` checks deduplicated `(runner, model)` pairs), config, and environment health |
-| `cr eval` | Run the offline golden evaluation suite against regression thresholds |
+| `cr doctor` | Diagnose local runner CLIs (canonicalizing `qodercli` → `qoder`, preferring `qodercli` on `PATH`; `--probe-runners` checks deduplicated `(runner, model)` pairs), config, and environment health |
+| `cr eval` | Run the offline golden evaluation suite against regression thresholds (`--runner <agy\|codex\|qoder>`) |
 | `cr upgrade` | Check or self-upgrade `cr` with mandatory SHA-256 verification |
 | `cr version` | Print CLI version, commit, build date, and JSON schema version (`--json`) |
 
@@ -147,14 +149,11 @@ session:
   max_untracked_file_bytes: 1048576
   rebuttal_reject_limit: 2
   stalled_fix_limit: 3
-  batch_max_files: 20
-  batch_max_lines: 1200
-  batch_spillover_inline_max_lines: 200
   keep_runner_sessions: false
 spec_paths: []
-concurrency: 7
+concurrency: 10
 lead_reviewer:
-  runner: agy
+  runner: agy                         # agy | codex | qoder (accepts qodercli alias)
   model: gemini-4-carbon-high         # built-in default on agy (inherited by cr learn); auto-cleared on non-agy runner unless set; "" uses CLI default
   timeout: 600s
 lenses:
@@ -162,7 +161,7 @@ lenses:
     enabled: true
     axis_focus: spec
     sandbox_mode: repo-read-only
-    runner: agy
+    runner: agy                       # agy | codex | qoder (accepts qodercli alias)
     model: gemini-helium-high         # built-in default for the 6 routine and custom agy skill lenses; auto-cleared on non-agy runner/command unless set; "" uses CLI default
     timeout: 300s
     # Optional: opt in to an external skill or custom command (orthogonal)
@@ -195,6 +194,19 @@ telemetry:
 ```
 
 See [docs/protocol-and-config-schema.md](./docs/protocol-and-config-schema.md) for the complete config and `--json` contract.
+
+Example heterogeneous setup mixing `agy` (Lead Reviewer) with `qoder` (Review Lenses; `qodercli` is normalized to `qoder`):
+
+```yaml
+lead_reviewer:
+  runner: agy
+lenses:
+  correctness:
+    runner: qoder                     # uses Qoder default model (no -m flag)
+  security:
+    runner: qodercli                  # alias normalized to qoder; deduplicated in cr doctor
+    model: qoder-security-model       # forwarded via -m qoder-security-model
+```
 
 ---
 

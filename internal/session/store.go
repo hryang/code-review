@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -51,9 +52,7 @@ type State struct {
 	SkippedFiles          []snapshot.SkippedFile        `json:"skipped_files"`
 	NextFindingSeq        int                           `json:"next_finding_seq"`
 	NextActionHint        string                        `json:"next_action_hint"`
-	Batch                 *protocol.BatchState          `json:"batch,omitempty"`
-	BatchStartBlobs       map[string]string             `json:"batch_start_blob,omitempty"`
-	BatchArchBlobs        map[string]string             `json:"batch_arch_blobs,omitempty"`
+	CumulativeInputTokens int64                         `json:"cumulative_input_tokens,omitempty"`
 	CreatedAt             time.Time                     `json:"created_at"`
 	UpdatedAt             time.Time                     `json:"updated_at"`
 }
@@ -150,6 +149,13 @@ func Load(root *statefs.RepoRoot, sessionID string) (*State, error) {
 
 // LoadLatest returns the most recently updated persisted Review Session.
 func LoadLatest(root *statefs.RepoRoot) (*State, error) {
+	return LoadLatestWithDiag(root, nil)
+}
+
+// LoadLatestWithDiag returns the most recently updated valid persisted Review Session,
+// skipping unreadable or corrupt session entries and emitting at most one single-line
+// diagnostic to stderr when any corrupt sessions were skipped.
+func LoadLatestWithDiag(root *statefs.RepoRoot, stderr io.Writer) (*State, error) {
 	if root == nil {
 		return nil, ErrSessionNotFound
 	}
@@ -162,7 +168,10 @@ func LoadLatest(root *statefs.RepoRoot) (*State, error) {
 		return nil, fmt.Errorf("read sessions dir %s: %w", sessionsRel, err)
 	}
 
-	var latest *State
+	var (
+		latest  *State
+		corrupt []string
+	)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -172,11 +181,15 @@ func LoadLatest(root *statefs.RepoRoot) (*State, error) {
 			if errors.Is(loadErr, ErrSessionNotFound) {
 				continue
 			}
-			return nil, loadErr
+			corrupt = append(corrupt, singleLineDiag(fmt.Sprintf("%s: %s", entry.Name(), loadErr.Error())))
+			continue
 		}
 		if latest == nil || isNewerState(st, latest) {
 			latest = st
 		}
+	}
+	if len(corrupt) > 0 && stderr != nil {
+		_, _ = fmt.Fprintf(stderr, "session: skipped %d corrupt session(s) (%s)\n", len(corrupt), corrupt[0])
 	}
 	if latest == nil {
 		return nil, ErrSessionNotFound
@@ -198,14 +211,6 @@ func WritePatch(root *statefs.RepoRoot, sessionID string, round int, netDiff, de
 		}
 	}
 	return netPath, deltaPath, nil
-}
-
-// WriteBatchPatch atomically writes round-<k>.<kind>.patch ("batch" or "spillover").
-func WriteBatchPatch(root *statefs.RepoRoot, sessionID string, round int, kind, content string) (string, error) {
-	if kind != "batch" && kind != "spillover" {
-		return "", fmt.Errorf("invalid batch patch kind %q (must be batch or spillover)", kind)
-	}
-	return writeRoundPatchFile(root, sessionID, round, fmt.Sprintf("round-%d.%s.patch", round, kind), content)
 }
 
 func writeRoundPatchFile(root *statefs.RepoRoot, sessionID string, round int, fileName, content string) (string, error) {
@@ -295,7 +300,6 @@ func ToEnvelope(state *State) protocol.SessionEnvelope {
 		CandidatePrecedents:   candidates,
 		LensRuns:              lensRuns,
 		Warnings:              warnings,
-		Batch:                 state.Batch,
 		NextActionHint:        state.NextActionHint,
 	}
 }
@@ -381,4 +385,10 @@ func validateSessionID(id string) error {
 		return fmt.Errorf("invalid session id %q", id)
 	}
 	return nil
+}
+
+func singleLineDiag(msg string) string {
+	s := strings.ReplaceAll(msg, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.Join(strings.Fields(s), " ")
 }

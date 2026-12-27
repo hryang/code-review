@@ -10,6 +10,7 @@ import (
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/reviewer"
+	"github.com/hryang/code-review/internal/runner"
 )
 
 const (
@@ -62,7 +63,8 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 	}
 
 	topo := CompileTopology(req.RepoRoot, &req.Config, req.ChangedFiles, req.NetDiff, req.SpecPaths, ruleRefs)
-	prompt := buildVerificationPrompt(req, &topo)
+	baselineBlock := runBaselineInDir(ctx, tmpDir, req)
+	prompt := buildVerificationPrompt(req, &topo, baselineBlock)
 
 	timeout := resolveVerificationTimeout(req)
 	role := strings.TrimSpace(req.Lens.ID)
@@ -79,6 +81,7 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 		Prompt:       prompt,
 		JSONSchema:   "", // Empirical verification Review Lens emits free Markdown.
 		Model:        req.Lens.Model,
+		Effort:       req.Effort,
 		Timeout:      timeout,
 		Ephemeral:    req.Ephemeral,
 	})
@@ -95,6 +98,11 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 		Model:      req.Lens.Model,
 	}
 	if runErr != nil {
+		if errors.Is(runErr, runner.ErrSandboxUnavailable) {
+			outcome.EnvUnavailable = true
+			outcome.Reason = runErr.Error()
+			return outcome, nil
+		}
 		return outcome, runErr
 	}
 
@@ -156,7 +164,59 @@ func resolveVerificationTimeout(req *reviewer.VerificationRequest) time.Duration
 	return config.DefaultVerificationTimeout
 }
 
-func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopology) string {
+func runBaselineInDir(ctx context.Context, tmpDir string, req *reviewer.VerificationRequest) string {
+	useSeatbelt := canApplySeatbelt()
+	if !useSeatbelt {
+		unlinkRepoDepSymlinks(tmpDir)
+	}
+	replyReq := &reviewer.ReplyVerificationRequest{
+		RepoRoot:     req.RepoRoot,
+		SessionID:    req.SessionID,
+		TreeSHA:      req.TreeSHA,
+		TestDiff:     req.NetDiff,
+		ChangedFiles: req.ChangedFiles,
+		Config:       req.Config,
+	}
+	layers, missingRunners := buildReplyTestLayers(tmpDir, replyReq)
+	if len(layers) == 0 && len(missingRunners) == 0 {
+		return ""
+	}
+	if len(layers) == 0 {
+		out := missingRunnerOutcome(missingRunners, 0)
+		return strings.ReplaceAll(strings.ReplaceAll(out.Report, "<cr_empirical_test_run", "<cr_baseline_test_run"), "</cr_empirical_test_run>", "</cr_baseline_test_run>")
+	}
+	timeout := min(60*time.Second, resolveVerificationTimeout(req)/3)
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	env := buildIsolatedEnv(runCtx, tmpDir, req.Config.Env, layersNeedGoModCache(layers))
+	results, anyHardFail, anyEnvUnavail, envReason := runReplyLayers(runCtx, tmpDir, env, useSeatbelt, layers)
+	status := reviewer.ReplyVerifyPassed
+	switch {
+	case anyHardFail:
+		status = reviewer.ReplyVerifyFailed
+	case anyEnvUnavail:
+		status = reviewer.ReplyVerifyEnvUnavailable
+	}
+	out := reviewer.ReplyVerificationOutcome{
+		Status:         status,
+		HardFailure:    anyHardFail,
+		EnvUnavailable: !anyHardFail && anyEnvUnavail,
+		Reason:         envReason,
+		Layers:         results,
+	}
+	report := FormatReplyVerificationBlock(&out)
+	if report == "" {
+		return ""
+	}
+	report = strings.Replace(report, "<cr_empirical_test_run", "<cr_baseline_test_run", 1)
+	report = strings.Replace(report, "</cr_empirical_test_run>", "</cr_baseline_test_run>", 1)
+	return report
+}
+
+func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopology, baselineBlock string) string {
 	var b strings.Builder
 
 	b.WriteString("<cr_context>\n")
@@ -179,7 +239,7 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 	b.WriteString("  1. Run narrow impacted baseline tests from <cr_test_topology> (never default to repo-wide `go test ./...`; when >6 packages are listed, prioritize the highest-risk newly added/changed production packages first).\n")
 	b.WriteString("  2. Audit newly added or modified tests (principle-prove-it-works): catch always-true assertions or fake mocks that bypass the logic under test.\n")
 	b.WriteString("  3. Write and execute a minimal adversarial probe (interrogate): ONLY findings proven by a real failing command with output/stack trace survive; discard suspicions that pass.\n")
-	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete baseline tests, test-authenticity check, and at most 1 minimal repro probe in at most 4 tool-call turns. When <cr_test_topology> lists >5 packages, run fast CGO_ENABLED=0 go test (omit repo-wide -race; apply -race only to 1-2 concurrency-critical packages) so commands finish in <15s. By turn 5 at the latest, call NO tools and output your final Markdown verification report immediately.\n")
+	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Reuse <cr_baseline_test_run> when present instead of re-running passing baseline tests. Complete test-authenticity audit and minimal adversarial repro probes in at most 5 tool-call turns. When <cr_test_topology> lists >5 packages, run fast CGO_ENABLED=0 go test (omit repo-wide -race; apply -race only to 1-2 concurrency-critical packages) so commands finish in <15s. By turn 6 at the latest, call NO tools and output your final Markdown verification report immediately.\n")
 	b.WriteString("- If external infrastructure (DB, Docker, network) prevents running tests, output:\n")
 	b.WriteString("  VERIFICATION_STATUS: env_unavailable (<reason>)\n")
 	b.WriteString("- Output free-form Markdown evidence (failing command, output/stack trace, expected vs actual). Do NOT wrap output in JSON.\n")
@@ -203,7 +263,6 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 			_, _ = fmt.Fprintf(&b, "  - id: %s | scope: [%s]\n", p.ID, strings.Join(p.Scope, ", "))
 		}
 	}
-	reviewer.WriteBatchScopeContext(&b, req.BatchPhase, req.BatchIndex, req.TotalBatches, req.BatchFiles, req.GlobalChangeOverview)
 	if len(req.DiffManifest.Files) > 0 {
 		b.WriteString("\n<cr_diff_manifest>\n")
 		for i := range req.DiffManifest.Files {
@@ -216,6 +275,11 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 	b.WriteString("</cr_context>\n\n")
 	b.WriteString(FormatTopologyBlock(topo))
 	b.WriteByte('\n')
+	if trimmed := strings.TrimSpace(baselineBlock); trimmed != "" {
+		b.WriteByte('\n')
+		b.WriteString(trimmed)
+		b.WriteByte('\n')
+	}
 
 	if strings.TrimSpace(req.Lens.SkillContent) != "" {
 		b.WriteString("\n<cr_lens_instructions>\n")
@@ -229,7 +293,7 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 	b.WriteString("- Headless single-process verification: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")
 	b.WriteString("- Do NOT spawn nested subagents or workflows (invoke_subagent, define_subagent, run_workflow).\n")
 	b.WriteString("- Do NOT call exit_plan_mode or enter_plan_mode; deliver your complete Markdown verification report directly in this turn.\n")
-	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete baseline tests, test-authenticity check, and at most 1 minimal repro probe in at most 4 tool-call turns. When <cr_test_topology> lists >5 packages, run fast CGO_ENABLED=0 go test (omit repo-wide -race; apply -race only to 1-2 concurrency-critical packages) so commands finish in <15s. By turn 5 at the latest, call NO tools and output your final Markdown verification report immediately.\n")
+	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Reuse <cr_baseline_test_run> when present instead of re-running passing baseline tests. Complete test-authenticity audit and minimal adversarial repro probes in at most 5 tool-call turns. When <cr_test_topology> lists >5 packages, run fast CGO_ENABLED=0 go test (omit repo-wide -race; apply -race only to 1-2 concurrency-critical packages) so commands finish in <15s. By turn 6 at the latest, call NO tools and output your final Markdown verification report immediately.\n")
 	b.WriteString("</cr_execution_override>\n")
 	return b.String()
 }

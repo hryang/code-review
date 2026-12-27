@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/reviewer"
+	"github.com/hryang/code-review/internal/runner"
 	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/testutil"
 )
@@ -357,6 +359,31 @@ func TestExecutorEnvUnavailableAndErrorCleanup(t *testing.T) {
 	}
 	if _, statErr := os.Stat(errWorkDir); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected sandbox cleaned up on error, stat err=%v", statErr)
+	}
+
+	// Ensure runner.ErrSandboxUnavailable maps cleanly to EnvUnavailable without returning an error.
+	var unavailWorkDir string
+	srSandbox := testutil.NewScriptedRunner()
+	srSandbox.OnRoleFunc("verification", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
+		unavailWorkDir = req.WorkDir
+		return protocol.RunResult{}, fmt.Errorf("qoder run: %w: no OS sandbox", runner.ErrSandboxUnavailable)
+	})
+	sbOut, sbErr := exec.RunVerification(t.Context(), &reviewer.VerificationRequest{
+		RepoRoot:     f.RepoDir,
+		SessionID:    "sess_sb_unavail",
+		TreeSHA:      snap.TreeSHA,
+		ChangedFiles: []string{"pkg/a.go"},
+		Lens:         lens.ResolvedLens{ID: "verification"},
+		Runner:       srSandbox,
+	})
+	if sbErr != nil {
+		t.Fatalf("expected nil error for ErrSandboxUnavailable, got %v", sbErr)
+	}
+	if !sbOut.EnvUnavailable || !strings.Contains(sbOut.Reason, "sandbox unavailable") {
+		t.Fatalf("expected EnvUnavailable with sandbox reason, got %+v", sbOut)
+	}
+	if _, statErr := os.Stat(unavailWorkDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected sandbox cleaned up on ErrSandboxUnavailable, stat err=%v", statErr)
 	}
 }
 

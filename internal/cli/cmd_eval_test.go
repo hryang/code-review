@@ -166,3 +166,89 @@ func TestEvalCLIDefaultDirSubsetLearnBaselineAndExitCodes(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalQoderRunnerEndToEnd(t *testing.T) {
+	moduleRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs module root: %v", err)
+	}
+	goldenDir := filepath.Join(moduleRoot, "testdata", "eval")
+
+	var helpOut, helpErr bytes.Buffer
+	if code := Execute(t.Context(), []string{"eval", "--help"}, nil, &helpOut, &helpErr, Dependencies{}); code != protocol.ExitApproved {
+		t.Fatalf("eval --help exit=%d stderr=%s", code, helpErr.String())
+	}
+	if !strings.Contains(helpOut.String(), "agy|codex|qoder") {
+		t.Fatalf("eval --help missing qoder runner option:\n%s", helpOut.String())
+	}
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "eval-qoder.log")
+	fakeQoder := filepath.Join(binDir, "qodercli")
+	script := `#!/bin/sh
+set -eu
+prompt="$(cat)"
+printf '%s\n' "$*" >> ` + logFile + `
+case "$*" in
+  *"--strict-mcp-config"*) ;;
+  *) echo "missing --strict-mcp-config" >&2; exit 2 ;;
+esac
+case "$prompt" in
+  *"[JSON_SCHEMA_CONTRACT]"*)
+    printf '%s\n' '{"session_id":"eval-lead-1","is_error":false,"result":"{\"new_findings\":[],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":10,"output_tokens":5}}'
+    ;;
+  *)
+    case "$*" in
+      *"--no-session-persistence"*) ;;
+      *) echo "missing --no-session-persistence on lens" >&2; exit 3 ;;
+    esac
+    printf '%s\n' '{"is_error":false,"result":"## Lens\nNo issues found.","usage":{"input_tokens":5,"output_tokens":3}}'
+    ;;
+esac
+`
+	if writeErr := os.WriteFile(fakeQoder, []byte(script), 0o700); writeErr != nil { //nolint:gosec // G306: fake qodercli executable for test
+		t.Fatalf("write fake qodercli: %v", writeErr)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	fx := testutil.NewRepoFixture(t)
+	snap := fx.SnapshotRealGitState()
+
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{
+		"eval",
+		"--dir", goldenDir,
+		"--subset", "negative",
+		"--case", "neg-01-clean-go-refactor",
+		"--runner", "qoder",
+		"--json",
+	}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: fx.RepoDir,
+		HomeDir: fx.HomeDir,
+		CRHome:  fx.CRHome,
+	})
+	if code != protocol.ExitApproved {
+		t.Fatalf("eval --runner qoder exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	var report eval.SuiteReport
+	if unmarshalErr := json.Unmarshal(stdout.Bytes(), &report); unmarshalErr != nil {
+		t.Fatalf("unmarshal report: %v\nraw=%s", unmarshalErr, stdout.String())
+	}
+	if !report.Passed || report.TotalCases != 1 {
+		t.Fatalf("unexpected eval report: %+v", report)
+	}
+
+	rawLog, readErr := os.ReadFile(filepath.Clean(logFile))
+	if readErr != nil {
+		t.Fatalf("read eval qoder log: %v", readErr)
+	}
+	logText := string(rawLog)
+	if logText == "" {
+		t.Fatalf("expected fake qodercli to be invoked")
+	}
+	if strings.Contains(logText, "gemini-") {
+		t.Fatalf("expected agy default models cleared for eval --runner qoder, log:\n%s", logText)
+	}
+	fx.AssertWorkspaceUntouched(snap)
+}

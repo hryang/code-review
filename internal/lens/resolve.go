@@ -12,17 +12,20 @@ import (
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/pathglob"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/runner"
 )
 
 const (
 	globalLensesSubdir = "lenses"
 	agentsSkillsSubdir = ".agents/skills"
+	claudeSkillsSubdir = ".claude/skills"
+	qoderSkillsSubdir  = ".qoder/skills"
 )
 
 var canonicalLensOrder = []string{
 	"spec",
 	"standards",
-	"architecture",
+	config.LensIDArchitecture,
 	"correctness",
 	"simplification",
 	"verification",
@@ -30,9 +33,9 @@ var canonicalLensOrder = []string{
 }
 
 var companionSkillMap = map[string][]string{
-	"ponytail-review": {"ponytail"},
-	"interrogate":     {"principle-prove-it-works"},
-	"architecture":    {"principle-four-plane-falsification"},
+	"ponytail-review":         {"ponytail"},
+	"interrogate":             {"principle-prove-it-works"},
+	config.LensIDArchitecture: {"principle-four-plane-falsification"},
 }
 
 // ResolvedLens represents a single Review Lens after three-tier resolution,
@@ -46,6 +49,9 @@ type ResolvedLens struct {
 	OriginPath            string
 	Runner                string
 	Model                 string
+	Tier                  string
+	ModelExplicit         bool
+	ConfigModelExplicit   bool
 	SandboxMode           protocol.SandboxMode
 	AxisFocus             string
 	Command               []string
@@ -76,12 +82,14 @@ func ResolveAll(repoRoot, homeDir, crHome string, cfg *config.Config) ([]Resolve
 	for _, id := range ids {
 		lensCfg, hasCfg := cfg.Lenses[id]
 		if !hasCfg {
+			runnerName, modelName, configExplicit := fallbackLensModelRouting(cfg, id)
 			lensCfg = config.LensConfig{
-				Enabled:     true,
-				Always:      true,
-				SandboxMode: protocol.SandboxRepoReadOnly,
-				Runner:      config.DefaultRunner,
-				Model:       config.DefaultModelForRunner(config.DefaultRunner, config.DefaultLensModelForID(id), false),
+				Enabled:             true,
+				Always:              true,
+				SandboxMode:         protocol.SandboxRepoReadOnly,
+				Runner:              runnerName,
+				Model:               modelName,
+				ConfigModelExplicit: configExplicit,
 			}
 		}
 
@@ -90,10 +98,43 @@ func ResolveAll(repoRoot, homeDir, crHome string, cfg *config.Config) ([]Resolve
 		if err != nil {
 			return nil, err
 		}
+		if err := validateHeavyResolvedLens(&item); err != nil {
+			return nil, err
+		}
 		resolved = append(resolved, item)
 	}
 
 	return resolved, nil
+}
+
+func fallbackLensModelRouting(cfg *config.Config, id string) (runnerName, modelName string, configModelExplicit bool) {
+	tier := cfg.Models.Light
+	if id == config.LensIDArchitecture {
+		tier = cfg.Models.Heavy
+	}
+	runnerName = strings.TrimSpace(tier.Runner)
+	if runnerName == "" {
+		runnerName = config.DefaultRunner
+	}
+	modelName = tier.Model
+	if strings.TrimSpace(modelName) == "" && config.CanonicalRunnerName(runnerName) == config.CanonicalRunnerName(config.DefaultRunner) {
+		modelName = config.DefaultLensModelForID(id)
+	}
+	return runnerName, modelName, tier.ModelExplicit
+}
+
+func validateHeavyResolvedLens(item *ResolvedLens) error {
+	if item == nil || !item.Enabled || len(item.Command) > 0 {
+		return nil
+	}
+	if config.LensTier(item.ID, item.Tier) != "heavy" {
+		return nil
+	}
+	window := runner.ResolveModelContextWindow(item.Runner, item.Model)
+	if window < runner.ContextWindow64K {
+		return fmt.Errorf("lens %q resolves to model %q with context window %d tokens (< 64k); heavy roles require at least %d tokens", item.ID, item.Model, window, runner.ContextWindow64K)
+	}
+	return nil
 }
 
 // ToListEnvelope converts resolved lenses into the cr lens list --json wire payload.
@@ -266,6 +307,9 @@ func newBaseResolvedLens(id string, lensCfg *config.LensConfig) ResolvedLens {
 		Paths:                 paths,
 		Runner:                lensCfg.Runner,
 		Model:                 lensCfg.Model,
+		Tier:                  lensCfg.Tier,
+		ModelExplicit:         lensCfg.ModelExplicit,
+		ConfigModelExplicit:   lensCfg.ModelExplicit || lensCfg.ConfigModelExplicit,
 		SandboxMode:           sandbox,
 		AxisFocus:             lensCfg.AxisFocus,
 		CompatibilityWarnings: make([]protocol.CompatibilityWarning, 0),
@@ -339,9 +383,10 @@ func applyFrontmatter(item *ResolvedLens, fm *Frontmatter) {
 	if fm.Runner != "" {
 		runnerPtr = &fm.Runner
 	}
+	prevRunner := item.Runner
 	hasCmd := len(item.Command) > 0
 	item.Model = config.ReconcileRunnerModel(config.ModelPatchInput{
-		PrevRunner: item.Runner,
+		PrevRunner: prevRunner,
 		PrevModel:  item.Model,
 		NewRunner:  runnerPtr,
 		NewModel:   fm.Model,
@@ -349,26 +394,43 @@ func applyFrontmatter(item *ResolvedLens, fm *Frontmatter) {
 		HadCommand: hasCmd,
 		HasCommand: hasCmd,
 	})
+	if fm.Model != nil {
+		item.ModelExplicit = true
+	} else if runnerPtr != nil && config.CanonicalRunnerName(*runnerPtr) != config.CanonicalRunnerName(prevRunner) {
+		item.ModelExplicit = false
+	}
 	if fm.Runner != "" {
 		item.Runner = fm.Runner
 	}
+}
+
+type skillSearchRoot struct {
+	baseDir string
+	subdir  string
+	source  protocol.LensResolvedSource
 }
 
 func resolveExternalSkill(item *ResolvedLens, repoRoot, homeDir, skillSpec string) (ResolvedLens, error) {
 	if isSkillPathSpec(skillSpec) {
 		return resolveExternalSkillPath(item, repoRoot, skillSpec)
 	}
-	if repoRoot != "" {
-		if found, ok, err := trySkillDir(item, filepath.Join(repoRoot, agentsSkillsSubdir, skillSpec), skillSpec, protocol.LensResolvedRepo); err != nil {
-			return ResolvedLens{}, err
-		} else if ok {
-			return found, nil
-		}
+	roots := []skillSearchRoot{
+		{baseDir: repoRoot, subdir: agentsSkillsSubdir, source: protocol.LensResolvedRepo},
+		{baseDir: repoRoot, subdir: claudeSkillsSubdir, source: protocol.LensResolvedRepo},
+		{baseDir: repoRoot, subdir: qoderSkillsSubdir, source: protocol.LensResolvedRepo},
+		{baseDir: homeDir, subdir: agentsSkillsSubdir, source: protocol.LensResolvedExternal},
+		{baseDir: homeDir, subdir: claudeSkillsSubdir, source: protocol.LensResolvedExternal},
+		{baseDir: homeDir, subdir: qoderSkillsSubdir, source: protocol.LensResolvedExternal},
 	}
-	if homeDir != "" {
-		if found, ok, err := trySkillDir(item, filepath.Join(homeDir, agentsSkillsSubdir, skillSpec), skillSpec, protocol.LensResolvedExternal); err != nil {
+	for _, root := range roots {
+		if root.baseDir == "" {
+			continue
+		}
+		found, ok, err := trySkillDir(item, filepath.Join(root.baseDir, root.subdir, skillSpec), skillSpec, root.source)
+		if err != nil {
 			return ResolvedLens{}, err
-		} else if ok {
+		}
+		if ok {
 			return found, nil
 		}
 	}
@@ -498,6 +560,6 @@ func loadExternalCompanionSkills(companionDirs []string) ([]CompanionSkill, erro
 }
 
 func missingExternalSkillError(id, skillName string) error {
-	return fmt.Errorf("lens %q: configured skill %q was not found in .agents/skills/%s/SKILL.md or ~/.agents/skills/%s/SKILL.md (install via npx skills add or remove \"skill:\" from config.yaml to use the built-in vendored baseline)",
-		id, skillName, skillName, skillName)
+	return fmt.Errorf("lens %q: configured skill %q was not found in .agents/skills/%s/SKILL.md, .claude/skills/%s/SKILL.md, .qoder/skills/%s/SKILL.md, ~/.agents/skills/%s/SKILL.md, ~/.claude/skills/%s/SKILL.md, or ~/.qoder/skills/%s/SKILL.md (install via npx skills add or remove \"skill:\" from config.yaml to use the built-in vendored baseline)",
+		id, skillName, skillName, skillName, skillName, skillName, skillName, skillName)
 }

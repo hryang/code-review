@@ -114,8 +114,8 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	}
 
 	leadRound2 := sr.RequestsForRole("lead_reviewer")[1]
-	if leadRound2.ResumeToken != "tok_cli_1" {
-		t.Fatalf("expected resume token tok_cli_1 forwarded on reply, got %q", leadRound2.ResumeToken)
+	if leadRound2.ResumeToken != "" || !leadRound2.Ephemeral {
+		t.Fatalf("expected stateless round 2 lead reviewer (empty ResumeToken, Ephemeral=true), got token=%q ephemeral=%t", leadRound2.ResumeToken, leadRound2.Ephemeral)
 	}
 	if !strings.Contains(leadRound2.Prompt, "F-001") {
 		t.Fatalf("expected F-001 in round 2 prompt")

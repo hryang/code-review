@@ -134,7 +134,7 @@ func executeNonInteractiveResolve(
 	stderr io.Writer,
 	deps *Dependencies,
 ) (session.ResolveResult, error) {
-	state, err := loadSessionForResolve(ctx, repoRoot, opts.sessionID, deps)
+	state, err := loadSessionForResolve(ctx, repoRoot, opts.sessionID, stderr, deps)
 	if err != nil {
 		return session.ResolveResult{}, err
 	}
@@ -143,7 +143,7 @@ func executeNonInteractiveResolve(
 	}
 
 	findingID := opts.findingID
-	if findingID == "" {
+	if findingID == "" && !isSessionLevelTokenBudgetEscalation(state) {
 		findingID, err = selectSingleEscalatedID(state)
 		if err != nil {
 			return session.ResolveResult{}, err
@@ -185,7 +185,7 @@ func executeInteractiveResolve(
 		return session.ResolveResult{}, errors.New("--action is required when stdin is not available")
 	}
 
-	state, err := loadSessionForResolve(ctx, repoRoot, opts.sessionID, deps)
+	state, err := loadSessionForResolve(ctx, repoRoot, opts.sessionID, stderr, deps)
 	if err != nil {
 		return session.ResolveResult{}, err
 	}
@@ -348,7 +348,7 @@ func readPromptLine(r *bufio.Reader) (string, error) {
 	return strings.TrimSpace(line), nil
 }
 
-func loadSessionForResolve(ctx context.Context, repoRoot, sessionID string, deps *Dependencies) (*session.State, error) {
+func loadSessionForResolve(ctx context.Context, repoRoot, sessionID string, stderr io.Writer, deps *Dependencies) (*session.State, error) {
 	crHome, err := crHomeFromDeps(deps)
 	if err != nil {
 		return nil, err
@@ -366,9 +366,21 @@ func loadSessionForResolve(ctx context.Context, repoRoot, sessionID string, deps
 	}
 	defer func() { _ = rr.Close() }()
 	if sessionID == "" {
-		return session.LoadLatest(rr)
+		return session.LoadLatestWithDiag(rr, stderr)
 	}
 	return session.Load(rr, sessionID)
+}
+
+func isSessionLevelTokenBudgetEscalation(state *session.State) bool {
+	if state == nil || state.EscalationReason == nil || *state.EscalationReason != protocol.EscalationReasonTokenBudgetExceeded {
+		return false
+	}
+	for i := range state.Findings {
+		if state.Findings[i].Status == protocol.FindingStatusEscalated {
+			return false
+		}
+	}
+	return true
 }
 
 func selectSingleEscalatedID(state *session.State) (string, error) {

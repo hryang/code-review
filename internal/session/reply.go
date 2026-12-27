@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -129,10 +128,6 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 		}
 	}()
 
-	if isBatchActive(state) && state.Batch.PendingAdvance && len(opts.Payload.Responses) == 0 {
-		return replyPendingBatchAdvance(ctx, stateRoot, root, rec, opts, state, &cfg.Session, nowFn, &abortClass)
-	}
-
 	findingByID := indexFindings(state.Findings)
 	if valErr := validateReplyCompleteness(findingByID, opts.Payload.Responses); valErr != nil {
 		return protocol.SessionEnvelope{}, valErr
@@ -162,56 +157,33 @@ func executeReplyRound(
 		return protocol.SessionEnvelope{}, err
 	}
 
-	bctx, bAbort, bErr := prepareBatchReplyContext(ctx, stateRoot, root, state, cfg, &captured, nextRound, nowFn)
-	if bErr != nil {
-		*abortClass = bAbort
-		return protocol.SessionEnvelope{}, bErr
-	}
-
 	escalateReasons := append([]string(nil), preflight.escalateReasons...)
+	budgetExceeded := false
 	if len(preflight.eligible) > 0 {
-		updateReasons, replyAbort, replyErr := runEligibleReplyRound(ctx, stateRoot, root, rec, opts, state, findingByID, &preflight, &captured)
+		updateReasons, exceeded, replyAbort, replyErr := runEligibleReplyRound(ctx, stateRoot, root, rec, opts, state, cfg, findingByID, &preflight, &captured)
 		if replyErr != nil {
 			*abortClass = replyAbort
 			return protocol.SessionEnvelope{}, replyErr
 		}
+		budgetExceeded = exceeded
 		escalateReasons = append(escalateReasons, updateReasons...)
 	}
 
-	if !isBatchActive(state) {
-		if err = maybeRunHeavyRewriteSweep(ctx, rec, opts, state, cfg, &captured.netDiff, &captured.deltaDiff); err != nil {
+	if !budgetExceeded {
+		var sweepExceeded bool
+		if sweepExceeded, err = maybeRunHeavyRewriteSweep(ctx, rec, opts, state, cfg, &captured.netDiff, &captured.deltaDiff, captured.netPath); err != nil {
 			*abortClass = "final_check_failed"
 			return protocol.SessionEnvelope{}, err
 		}
+		budgetExceeded = sweepExceeded
 	}
 
-	breakerRound := nextRound
-	if isBatchActive(state) {
-		state.Batch.RoundsWithoutBatchAdvance++
-		breakerRound = state.Batch.RoundsWithoutBatchAdvance
-	}
-	stallReasons := applyStallBreaker(rec, state, breakerRound, cfg)
+	stallReasons := applyStallBreaker(rec, state, nextRound, cfg)
 	escalateReasons = append(escalateReasons, stallReasons...)
 
 	finalizeReplyState(state, escalateReasons)
-
-	if isBatchActive(state) && state.SessionStatus == protocol.SessionStatusApproved {
-		out, bErr := finalizeClearedBatchReply(ctx, stateRoot, root, rec, opts, state, &bctx.cov, cfg, bctx.baseBlobs, bctx.curBlobs, bctx.spilloverPaths, bctx.spilloverLines, nowFn)
-		if bErr != nil {
-			*abortClass = "batch_advance_failed"
-			return protocol.SessionEnvelope{}, bErr
-		}
-		rec.RecordRoundLifecycle(state.SessionID, nextRound, &telemetry.RoundLifecyclePayload{
-			Phase:                     telemetry.PhaseReply,
-			SnapshotMs:                captured.snapshotMs,
-			ContextCompileMs:          0,
-			DiffFiles:                 len(captured.deltaDiff.Files),
-			DiffAddedLines:            captured.deltaDiff.TotalAdded,
-			DiffDeletedLines:          captured.deltaDiff.TotalDeleted,
-			SkippedLargeOrBinaryCount: len(captured.skipped),
-			ResolvedSpecFound:         state.ResolvedSpecPath != "",
-		})
-		return out, nil
+	if (budgetExceeded || (cfg.MaxInputTokens > 0 && state.CumulativeInputTokens > cfg.MaxInputTokens)) && state.SessionStatus != protocol.SessionStatusApproved {
+		applyTokenBudgetEscalation(state, cfg.MaxInputTokens)
 	}
 
 	endedAt := nowFn().UTC()
@@ -262,16 +234,12 @@ func persistReplyOutcome(
 }
 
 type replySnapshot struct {
-	treeSHA            string
-	netPath            string
-	netDiff            snapshot.DiffResult
-	deltaDiff          snapshot.DiffResult
-	spilloverDiff      snapshot.DiffResult
-	spilloverPatchPath string
-	batchOverview      string
-	batchDigest        string
-	skipped            []snapshot.SkippedFile
-	snapshotMs         int64
+	treeSHA    string
+	netPath    string
+	netDiff    snapshot.DiffResult
+	deltaDiff  snapshot.DiffResult
+	skipped    []snapshot.SkippedFile
+	snapshotMs int64
 }
 
 func captureReplySnapshot(
@@ -336,42 +304,37 @@ func runEligibleReplyRound(
 	rec *telemetry.Recorder,
 	opts *ReplyOptions,
 	state *State,
+	cfg *config.SessionConfig,
 	findingByID map[string]*protocol.Finding,
 	preflight *preflightResult,
 	captured *replySnapshot,
-) (reasons []string, abortCode string, err error) {
+) (reasons []string, budgetExceeded bool, abortCode string, err error) {
 	if opts.Orchestrator == nil {
-		return nil, "reply_orchestrator_missing", errors.New("review orchestrator not configured")
-	}
-	var batchPhase protocol.BatchPhase
-	if state.Batch != nil {
-		batchPhase = state.Batch.Phase
+		return nil, false, "reply_orchestrator_missing", errors.New("review orchestrator not configured")
 	}
 	findingTestTouched, testVerifyDiff := computeFindingTestTouched(ctx, root, state, findingByID, preflight.eligible, captured)
 	res, err := opts.Orchestrator.ReplyRound(ctx, protocol.ReplyRoundRequest{
-		RepoRoot:             root,
-		SessionID:            state.SessionID,
-		Round:                state.Round,
-		BaseRef:              state.BaseRef,
-		TreeSHA:              captured.treeSHA,
-		NetDiff:              captured.netDiff.Patch,
-		DeltaDiff:            captured.deltaDiff.Patch,
-		PatchPath:            captured.netPath,
-		SpilloverDiff:        captured.spilloverDiff.Patch,
-		SpilloverPatchPath:   captured.spilloverPatchPath,
-		Findings:             snapshotFindings(state.Findings),
-		Responses:            preflight.eligible,
-		ResumeToken:          state.ResumeToken,
-		IsFinalCheck:         false,
-		NoExecVerify:         state.NoExecVerify,
-		TestVerifyDiff:       testVerifyDiff,
-		FindingTestTouched:   findingTestTouched,
-		BatchPhase:           batchPhase,
-		GlobalChangeOverview: captured.batchOverview,
-		PriorBatchesDigest:   captured.batchDigest,
+		RepoRoot:           root,
+		SessionID:          state.SessionID,
+		Round:              state.Round,
+		BaseRef:            state.BaseRef,
+		TreeSHA:            captured.treeSHA,
+		NetDiff:            captured.netDiff.Patch,
+		DeltaDiff:          captured.deltaDiff.Patch,
+		PatchPath:          captured.netPath,
+		ResolvedSpecPath:   state.ResolvedSpecPath,
+		Findings:           snapshotFindings(state.Findings),
+		Responses:          preflight.eligible,
+		ResumeToken:        "",
+		IsFinalCheck:       false,
+		NoExecVerify:       state.NoExecVerify,
+		TestVerifyDiff:     testVerifyDiff,
+		FindingTestTouched: findingTestTouched,
+		PriorInputTokens:   state.CumulativeInputTokens,
+		MaxInputTokens:     cfg.MaxInputTokens,
 	})
 	if err != nil {
-		return nil, "reply_round_failed", fmt.Errorf("round %d review: %w", state.Round, err)
+		return nil, false, "reply_round_failed", fmt.Errorf("round %d review: %w", state.Round, err)
 	}
 
 	mergeReplyMetadata(state, &res)
@@ -384,12 +347,8 @@ func runEligibleReplyRound(
 		res.Output.FindingUpdates,
 		opts.DraftCandidateFn,
 	)
-	scopeDiff := captured.deltaDiff
-	if !captured.spilloverDiff.Empty {
-		scopeDiff = snapshot.UnionDiffRanges(captured.deltaDiff, captured.spilloverDiff)
-	}
-	applyDeltaNewFindings(rec, state, scopeDiff, res.Output.DeltaNewFindings, true)
-	return updateReasons, "", nil
+	applyDeltaNewFindings(rec, state, captured.deltaDiff, res.Output.DeltaNewFindings, true)
+	return updateReasons, res.BudgetExceeded, "", nil
 }
 
 type preflightResult struct {
@@ -476,6 +435,7 @@ func applyPreflightGates(
 				note = "author requested escalation: " + trimmed
 			}
 			f.LastReviewerNote = &note
+			appendFindingHistory(f, round, resp.Action, resp.Summary, note, f.Status)
 			out.blockedByPreflight[f.ID] = true
 			out.escalateReasons = append(out.escalateReasons, f.ID+": author requested escalation")
 		case protocol.ReplyActionFix:
@@ -484,6 +444,7 @@ func applyPreflightGates(
 				note := "missing verification evidence"
 				f.LastReviewerNote = &note
 				f.StalledFixCount++
+				appendFindingHistory(f, round, resp.Action, resp.Summary, note, f.Status)
 				out.blockedByPreflight[f.ID] = true
 				rec.RecordGuardrail(sessionID, round, telemetry.GuardrailPayload{
 					Guardrail: telemetry.GuardrailMissingVerificationEvidence,
@@ -499,6 +460,7 @@ func applyPreflightGates(
 				note := "empty rebuttal rejected: evidence_refs required"
 				f.LastReviewerNote = &note
 				f.RebuttalRejectCount++
+				appendFindingHistory(f, round, resp.Action, resp.Summary, note, f.Status)
 				out.blockedByPreflight[f.ID] = true
 				rec.RecordGuardrail(sessionID, round, telemetry.GuardrailPayload{
 					Guardrail: telemetry.GuardrailEmptyRebuttalRejected,
@@ -541,9 +503,6 @@ func computeFindingTestTouched(
 	captured *replySnapshot,
 ) (touched map[string]bool, verifyDiff string) {
 	baseDelta := captured.deltaDiff.Patch
-	if strings.TrimSpace(captured.spilloverDiff.Patch) != "" {
-		baseDelta += "\n" + captured.spilloverDiff.Patch
-	}
 	verifyDiff = baseDelta
 	touched = make(map[string]bool, len(eligible))
 	touchedByOpenRound := make(map[int]bool)
@@ -653,6 +612,7 @@ func applyFindingUpdates(
 		case protocol.ReplyActionEscalate:
 			// Already processed during pre-flight gating.
 		}
+		appendFindingHistory(f, state.Round, resp.Action, resp.Summary, upd.ReviewerNote, f.Status)
 	}
 	return escalateReasons
 }
@@ -721,6 +681,19 @@ func setReviewerNote(f *protocol.Finding, note string) {
 	}
 	copied := note
 	f.LastReviewerNote = &copied
+}
+
+func appendFindingHistory(f *protocol.Finding, round int, action protocol.ReplyAction, authorSummary, reviewerNote string, nextStatus protocol.FindingStatus) {
+	if f == nil {
+		return
+	}
+	f.History = append(f.History, protocol.FindingHistoryEntry{
+		Round:         round,
+		Action:        action,
+		AuthorSummary: authorSummary,
+		ReviewerNote:  reviewerNote,
+		NextStatus:    nextStatus,
+	})
 }
 
 func applyDeltaNewFindings(
@@ -796,17 +769,18 @@ func maybeRunHeavyRewriteSweep(
 	state *State,
 	cfg *config.SessionConfig,
 	netDiff, deltaDiff *snapshot.DiffResult,
-) error {
+	patchPath string,
+) (bool, error) {
 	counts := ComputeCounts(state.Findings)
 	if counts.BlockingOpen != 0 || counts.BlockingEscalated != 0 || state.FinalCheckDone {
-		return nil
+		return false, nil
 	}
 	if state.Round1NetLines <= 0 || cfg.HeavyRewriteRatio <= 0 {
-		return nil
+		return false, nil
 	}
 	ratio := float64(state.CumulativeDeltaLines) / float64(state.Round1NetLines)
 	if ratio <= cfg.HeavyRewriteRatio {
-		return nil
+		return false, nil
 	}
 
 	rec.RecordGuardrail(state.SessionID, state.Round, telemetry.GuardrailPayload{
@@ -816,32 +790,36 @@ func maybeRunHeavyRewriteSweep(
 	state.FinalCheckDone = true
 
 	if opts.Orchestrator == nil {
-		return errors.New("review orchestrator not configured for final sweep")
+		return false, errors.New("review orchestrator not configured for final sweep")
 	}
 
 	finalRes, err := opts.Orchestrator.ReplyRound(ctx, protocol.ReplyRoundRequest{
-		RepoRoot:       filepath.Clean(opts.RepoRoot),
-		SessionID:      state.SessionID,
-		Round:          state.Round,
-		BaseRef:        state.BaseRef,
-		TreeSHA:        state.TreeSHA,
-		NetDiff:        netDiff.Patch,
-		DeltaDiff:      deltaDiff.Patch,
-		Findings:       snapshotFindings(state.Findings),
-		Responses:      []protocol.FindingResponse{},
-		ResumeToken:    state.ResumeToken,
-		IsFinalCheck:   true,
-		NoExecVerify:   state.NoExecVerify,
-		TestVerifyDiff: netDiff.Patch,
+		RepoRoot:         filepath.Clean(opts.RepoRoot),
+		SessionID:        state.SessionID,
+		Round:            state.Round,
+		BaseRef:          state.BaseRef,
+		TreeSHA:          state.TreeSHA,
+		NetDiff:          netDiff.Patch,
+		DeltaDiff:        deltaDiff.Patch,
+		PatchPath:        patchPath,
+		ResolvedSpecPath: state.ResolvedSpecPath,
+		Findings:         snapshotFindings(state.Findings),
+		Responses:        []protocol.FindingResponse{},
+		ResumeToken:      "",
+		IsFinalCheck:     true,
+		NoExecVerify:     state.NoExecVerify,
+		TestVerifyDiff:   netDiff.Patch,
+		PriorInputTokens: state.CumulativeInputTokens,
+		MaxInputTokens:   cfg.MaxInputTokens,
 	})
 	if err != nil {
-		return fmt.Errorf("heavy-rewrite final sweep: %w", err)
+		return false, fmt.Errorf("heavy-rewrite final sweep: %w", err)
 	}
 
 	mergeReplyMetadata(state, &finalRes)
 	// Final sweep reviews the entire latest NetDiff, so skip Delta Scope Lock.
 	applyDeltaNewFindings(rec, state, *deltaDiff, finalRes.Output.DeltaNewFindings, false)
-	return nil
+	return finalRes.BudgetExceeded, nil
 }
 
 func applyStallBreaker(
@@ -927,7 +905,7 @@ func finalizeReplyState(state *State, escalateReasons []string) {
 }
 
 func mergeReplyMetadata(state *State, res *protocol.ReplyRoundResult) {
-	state.RecordResumeToken(res.ResumeToken)
+	state.CumulativeInputTokens += res.TotalInputTokens
 	state.LensRuns = append(state.LensRuns, res.LensRuns...)
 	state.Warnings = append(state.Warnings, res.Warnings...)
 	state.SuppressedByPrecedent = append(state.SuppressedByPrecedent, res.Output.SuppressedByPrecedent...)
@@ -976,246 +954,4 @@ func elapsedMs(d time.Duration) int64 {
 		return 0
 	}
 	return d.Milliseconds()
-}
-
-func replyPendingBatchAdvance(
-	ctx context.Context,
-	stateRoot *statefs.RepoRoot,
-	root string,
-	rec *telemetry.Recorder,
-	opts *ReplyOptions,
-	state *State,
-	cfg *config.SessionConfig,
-	nowFn func() time.Time,
-	abortClass *string,
-) (protocol.SessionEnvelope, error) {
-	now := nowFn().UTC()
-	cov, covWarns := LoadBatchCoverage(stateRoot, now)
-	state.Warnings = append(state.Warnings, covWarns...)
-	snap, baseBlobs, curBlobs, err := captureBatchBlobs(ctx, stateRoot, root, state.SessionID, state.BaseTreeSHA, cfg.MaxUntrackedFileBytes)
-	if err != nil {
-		*abortClass = abortSnapshotFailed
-		return protocol.SessionEnvelope{}, err
-	}
-	recCov, recWarns, err := ReconcileCoverage(ctx, root, &cov, baseBlobs, curBlobs)
-	if err != nil {
-		*abortClass = abortDiffFailed
-		return protocol.SessionEnvelope{}, err
-	}
-	state.Warnings = append(state.Warnings, recWarns...)
-
-	if state.Batch.Phase == protocol.BatchPhaseHolisticFinal && len(recCov.Pending) == 0 {
-		out, cErr := completeBatchSession(ctx, stateRoot, root, rec, opts.Orchestrator, state, &cov, cfg.KeepRunnerSessions, recCov.TotalChangedFiles, now)
-		if cErr != nil {
-			*abortClass = abortStateSaveFailed
-		}
-		return out, cErr
-	}
-
-	out, err := advanceBatchAndBuildEnvelope(ctx, stateRoot, root, rec, opts, state, &cov, cfg, nowFn, &snap, baseBlobs, curBlobs)
-	if err != nil {
-		*abortClass = "batch_advance_failed"
-	}
-	return out, err
-}
-
-func completeBatchSession(
-	ctx context.Context,
-	stateRoot *statefs.RepoRoot,
-	root string,
-	rec *telemetry.Recorder,
-	orch protocol.ReviewOrchestrator,
-	state *State,
-	cov *BatchCoverage,
-	keepRunnerSessions bool,
-	totalFiles int,
-	now time.Time,
-) (protocol.SessionEnvelope, error) {
-	if err := persistAndCleanBatchComplete(ctx, stateRoot, orch, state, cov, keepRunnerSessions, totalFiles, now, nil); err != nil {
-		return protocol.SessionEnvelope{}, err
-	}
-	rec.RecordOutcome(BuildOutcome(state, now))
-	out := ToEnvelope(state)
-	out.Warnings = withLiveUnpromotedWarning(stateRoot, root, out.Warnings)
-	return out, nil
-}
-
-func advanceBatchAndBuildEnvelope(
-	ctx context.Context,
-	stateRoot *statefs.RepoRoot,
-	root string,
-	rec *telemetry.Recorder,
-	opts *ReplyOptions,
-	state *State,
-	cov *BatchCoverage,
-	cfg *config.SessionConfig,
-	nowFn func() time.Time,
-	initialSnap *snapshot.Snapshot,
-	initialBase, initialCur map[string]string,
-) (protocol.SessionEnvelope, error) {
-	if err := runBatchAdvanceLoop(ctx, &batchLoopParams{
-		stateRoot:   stateRoot,
-		repoRoot:    root,
-		state:       state,
-		cov:         cov,
-		cfg:         cfg,
-		orch:        opts.Orchestrator,
-		stderr:      opts.Stderr,
-		nowFn:       nowFn,
-		initialSnap: initialSnap,
-		initialBase: initialBase,
-		initialCur:  initialCur,
-	}); err != nil {
-		return protocol.SessionEnvelope{}, err
-	}
-	if state.SessionStatus == protocol.SessionStatusApproved {
-		rec.RecordOutcome(BuildOutcome(state, nowFn().UTC()))
-	}
-	out := ToEnvelope(state)
-	out.Warnings = withLiveUnpromotedWarning(stateRoot, root, out.Warnings)
-	return out, nil
-}
-
-type batchReplyContext struct {
-	cov            BatchCoverage
-	baseBlobs      map[string]string
-	curBlobs       map[string]string
-	spilloverPaths []string
-	spilloverLines int
-}
-
-func prepareBatchReplyContext(
-	ctx context.Context,
-	stateRoot *statefs.RepoRoot,
-	root string,
-	state *State,
-	cfg *config.SessionConfig,
-	captured *replySnapshot,
-	nextRound int,
-	nowFn func() time.Time,
-) (bctx batchReplyContext, abortCode string, err error) {
-	if !isBatchActive(state) {
-		return bctx, "", nil
-	}
-	var covWarns []protocol.Warning
-	bctx.cov, covWarns = LoadBatchCoverage(stateRoot, nowFn())
-	state.Warnings = append(state.Warnings, covWarns...)
-	bctx.baseBlobs, err = snapshot.TreeBlobs(ctx, root, state.BaseTreeSHA)
-	if err != nil {
-		return bctx, abortDiffFailed, err
-	}
-	bctx.curBlobs, err = snapshot.TreeBlobs(ctx, root, captured.treeSHA)
-	if err != nil {
-		return bctx, abortDiffFailed, err
-	}
-	// Run ReconcileCoverage before computeSpillover so GC-pruned blobs reset gracefully.
-	recCov, recWarns, recErr := ReconcileCoverageWithTreeDiff(ctx, root, &bctx.cov, bctx.baseBlobs, bctx.curBlobs, &captured.netDiff)
-	if recErr != nil {
-		return bctx, abortDiffFailed, recErr
-	}
-	state.Warnings = append(state.Warnings, recWarns...)
-
-	var spilloverDiff snapshot.DiffResult
-	bctx.spilloverPaths, spilloverDiff, err = computeSpillover(ctx, root, state, &bctx.cov, bctx.curBlobs)
-	if err != nil {
-		return bctx, abortDiffFailed, err
-	}
-	bctx.spilloverLines = spilloverDiff.TotalChangedLines()
-	// Only expose spillover inline & to Delta Scope Lock when within the inline cap.
-	if len(bctx.spilloverPaths) > 0 && bctx.spilloverLines <= cfg.BatchSpilloverInlineMaxLines {
-		captured.spilloverDiff = spilloverDiff
-		captured.spilloverPatchPath, err = WriteBatchPatch(stateRoot, state.SessionID, nextRound, "spillover", spilloverDiff.Patch)
-		if err != nil {
-			return bctx, abortPatchWriteFailed, err
-		}
-	}
-
-	cleanPaths, pendingByPath := buildBatchSnapshotMaps(&recCov)
-	bfSet := make(map[string]bool, len(state.Batch.BatchFiles))
-	batchDirs := make([]string, 0, len(state.Batch.BatchFiles))
-	for _, p := range state.Batch.BatchFiles {
-		bfSet[p] = true
-		batchDirs = append(batchDirs, path.Dir(p))
-	}
-	var overviewPlan *BatchPlan
-	if len(cleanPaths)+len(pendingByPath) > 40 {
-		p := BuildFullPackageGraph(root, cleanPaths, pendingByPath)
-		overviewPlan = &p
-	}
-	captured.batchOverview = FormatGlobalChangeOverview(overviewPlan, bfSet, cleanPaths, pendingByPath)
-	captured.batchDigest = FormatPriorBatchesDigest(bctx.cov.PriorDigestItems, batchDirs)
-	return bctx, "", nil
-}
-
-func tryApproveHolisticFinal(
-	ctx context.Context,
-	stateRoot *statefs.RepoRoot,
-	root string,
-	rec *telemetry.Recorder,
-	orch protocol.ReviewOrchestrator,
-	state *State,
-	cov *BatchCoverage,
-	keepRunnerSessions bool,
-	baseBlobs, curBlobs map[string]string,
-	now time.Time,
-) (protocol.SessionEnvelope, bool, error) {
-	recCov, recWarns, err := ReconcileCoverage(ctx, root, cov, baseBlobs, curBlobs)
-	if err != nil {
-		return protocol.SessionEnvelope{}, false, err
-	}
-	state.Warnings = append(state.Warnings, recWarns...)
-	if len(recCov.Pending) > 0 {
-		return protocol.SessionEnvelope{}, false, nil
-	}
-	out, err := completeBatchSession(ctx, stateRoot, root, rec, orch, state, cov, keepRunnerSessions, recCov.TotalChangedFiles, now)
-	if err != nil {
-		return protocol.SessionEnvelope{}, false, err
-	}
-	return out, true, nil
-}
-
-func finalizeClearedBatchReply(
-	ctx context.Context,
-	stateRoot *statefs.RepoRoot,
-	root string,
-	rec *telemetry.Recorder,
-	opts *ReplyOptions,
-	state *State,
-	cov *BatchCoverage,
-	cfg *config.SessionConfig,
-	baseBlobs, curBlobs map[string]string,
-	spilloverPaths []string,
-	spilloverLines int,
-	nowFn func() time.Time,
-) (protocol.SessionEnvelope, error) {
-	now := nowFn().UTC()
-	advanceFilesToCurBlobs(cov, state.Batch.BatchFiles, baseBlobs, curBlobs, state.BatchArchBlobs)
-	inlineOK := spilloverLines <= cfg.BatchSpilloverInlineMaxLines
-	if inlineOK {
-		advanceFilesToCurBlobs(cov, spilloverPaths, baseBlobs, curBlobs, nil)
-	}
-	recordDigestFromFindings(cov, state, nil, baseBlobs)
-	if state.Batch.Phase == protocol.BatchPhasePackageBatch {
-		recordArchDigestFromFindings(cov, state, baseBlobs)
-	}
-
-	if state.Batch.Phase == protocol.BatchPhaseHolisticFinal && inlineOK {
-		if out, done, err := tryApproveHolisticFinal(ctx, stateRoot, root, rec, opts.Orchestrator, state, cov, cfg.KeepRunnerSessions, baseBlobs, curBlobs, now); err != nil || done {
-			return out, err
-		}
-	}
-
-	cov.HolisticFinalDone = false
-	retired := state.RetireResumeToken(cfg.KeepRunnerSessions)
-	state.Batch.PendingAdvance = true
-	state.Batch.RoundsWithoutBatchAdvance = 0
-	state.SessionStatus = protocol.SessionStatusActive
-	state.ExitCode = protocol.ExitChangesRequested
-	state.NextActionHint = pendingAdvanceHint(state.SessionID)
-	if err := persistBatchCheckpoint(stateRoot, state, cov, now, nil); err != nil {
-		return protocol.SessionEnvelope{}, err
-	}
-	cleanOrchestratorConversations(ctx, opts.Orchestrator, retired)
-	writeHeartbeat(opts.Stderr, fmt.Sprintf("[batch %d/%d approved; advancing]", state.Batch.BatchIndex, state.Batch.TotalBatchesEstimated))
-	return advanceBatchAndBuildEnvelope(ctx, stateRoot, root, rec, opts, state, cov, cfg, nowFn, nil, nil, nil)
 }

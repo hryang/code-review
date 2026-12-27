@@ -41,7 +41,7 @@ func runStatus(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 		return protocol.ExitRuntimeError
 	}
 
-	env, err := session.Status(ctx, repoRoot, crHome, sessionID)
+	env, err := session.StatusWithStderr(ctx, repoRoot, crHome, sessionID, stderr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "status: %v\n", err)
 		return protocol.ExitRuntimeError

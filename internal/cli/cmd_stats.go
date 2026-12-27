@@ -159,25 +159,15 @@ func printStatsText(w io.Writer, env *protocol.StatsEnvelope) {
 		env.Latency.SnapshotP50Ms,
 		env.Latency.ContextCompileP50Ms,
 	)
+	_, _ = fmt.Fprintf(w, "  Total Cost: $%.4f  Exact: $%.4f  Estimated: $%.4f\n",
+		env.Latency.TotalCostUSD,
+		env.Latency.ExactCostUSD,
+		env.Latency.EstimatedCostUSD,
+	)
 	if len(env.Latency.ByRole) == 0 {
 		_, _ = fmt.Fprintln(w, "  (no role invocations recorded)")
 	} else {
-		_, _ = fmt.Fprintf(w, "  %-22s %5s %5s %8s %8s %8s %8s %8s %8s %8s\n",
-			"ROLE", "RUNS", "SKIP", "P50(ms)", "P95(ms)", "TO%", "ENV%", "RETRY%", "IN_TOK", "OUT_TOK")
-		for _, r := range env.Latency.ByRole {
-			_, _ = fmt.Fprintf(w, "  %-22s %5d %5d %8d %8d %7.1f%% %7.1f%% %7.1f%% %8d %8d\n",
-				r.Role,
-				r.Runs,
-				r.Skipped,
-				r.P50Ms,
-				r.P95Ms,
-				r.TimeoutRate*100,
-				r.EnvUnavailableRate*100,
-				r.SchemaRetryRate*100,
-				r.InputTokens,
-				r.OutputTokens,
-			)
-		}
+		printRoleLatencyTable(w, env.Latency.ByRole)
 	}
 
 	_, _ = fmt.Fprintln(w, "\nPer-Lens Signal-to-Noise")
@@ -222,6 +212,33 @@ func printStatsText(w io.Writer, env *protocol.StatsEnvelope) {
 	}
 
 	printStatsWarnings(w, env.Warnings)
+}
+
+func printRoleLatencyTable(w io.Writer, roles []protocol.RoleLatency) {
+	_, _ = fmt.Fprintf(w, "  %-22s %5s %5s %8s %8s %7s %7s %7s %8s %10s %9s %8s %18s\n",
+		"ROLE", "RUNS", "SKIP", "P50(ms)", "P95(ms)", "TO%", "ENV%", "RETRY%", "IN_TOK", "UNCACHE_IN", "CACHE_TOK", "OUT_TOK", "COST($)")
+	for i := range roles {
+		r := &roles[i]
+		costText := fmt.Sprintf("%.4f", r.CostUSD)
+		if r.CostAccuracy != "" {
+			costText += "(" + string(r.CostAccuracy) + ")"
+		}
+		_, _ = fmt.Fprintf(w, "  %-22s %5d %5d %8d %8d %6.1f%% %6.1f%% %6.1f%% %8d %10d %9d %8d %18s\n",
+			r.Role,
+			r.Runs,
+			r.Skipped,
+			r.P50Ms,
+			r.P95Ms,
+			r.TimeoutRate*100,
+			r.EnvUnavailableRate*100,
+			r.SchemaRetryRate*100,
+			r.InputTokens,
+			r.UncachedInputTokens,
+			r.CachedTokens,
+			r.OutputTokens,
+			costText,
+		)
+	}
 }
 
 func printStatsWarnings(w io.Writer, warnings []protocol.Warning) {

@@ -39,7 +39,7 @@ func TreeBlobs(ctx context.Context, repoRoot, treeSHA string) (map[string]string
 			continue
 		}
 		fields := strings.Fields(string(meta))
-		if len(fields) < 3 || fields[1] != "blob" {
+		if len(fields) < 3 || fields[1] != gitObjectTypeBlob {
 			continue
 		}
 		norm := normalizeRelPath(string(relPath))

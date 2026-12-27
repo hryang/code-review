@@ -60,7 +60,7 @@ func buildGuideEnvelope() guideEnvelope {
 		Commands: []guideCommand{
 			{Name: "guide", Usage: "cr guide [--json]", Summary: "Print the current binary protocol, exit codes, and payload schema."},
 			{Name: "skill", Usage: "cr skill setup|remove [flags]", Summary: "Manage the thin version-decoupled /cr host skill stub."},
-			{Name: "start", Usage: "cr start [--base <ref>] [--spec <path>] [--no-exec-verify] [--batch|--no-batch] [--batch-reset] [--json]", Summary: "Snapshot the workspace non-destructively and run Round 1 review (auto-batches large diffs)."},
+			{Name: "start", Usage: "cr start [--base <ref>] [--spec <path>] [--no-exec-verify] [--no-cache] [--json]", Summary: "Snapshot the workspace non-destructively and run a single-round Wave Sweep review."},
 			{Name: "status", Usage: "cr status [<session-id>] [--json]", Summary: "Inspect the active or specified Review Session and its Findings."},
 			{Name: "reply", Usage: "cr reply <session-id> --input <file|-> [--json]", Summary: "Submit structured Author Agent responses for Round 2..N incremental review."},
 			{Name: "resolve", Usage: "cr resolve <session-id> --action uphold|overrule|exempt [--json]", Summary: "Human arbitration command for an escalated Review Session."},
@@ -77,7 +77,7 @@ func buildGuideEnvelope() guideEnvelope {
 			"5. For action=fix, follow each Finding's authoritative verification_level set by Lead Reviewer (requires_verification = verification_level != 'none'): 'new_regression_test' -> add or extend a regression test covering the exact bug trigger (prefer merging into existing table-driven/invariant suites) and run it (unmodified old tests do NOT prove the fix; provide verification.unverified_reason only if genuinely untestable); 'existing_checks' -> run existing tests/lint/build and report verification.command + output_summary without adding bloat tests; 'none' -> no runtime test execution required. Note: cr reply also executes narrow changed tests and impacted packages inside an ephemeral /tmp sandbox.",
 			"6. For action=rebut, include non-empty evidence_refs grounded in repo standards, specs, ADRs, or measured output.",
 			"7. Pipe the ReplyPayload JSON into `cr reply <session-id> --input - --json` and repeat based on the returned exit code.",
-			"8. Exit code 20 means ESCALATED; halt immediately and hand the session ID to a human for `cr resolve`. In batch mode (optional `envelope.batch`), once `cr resolve` clears all remaining blocking Findings for the current batch (`blocking_escalated == 0 && blocking_open == 0`), it sets `pending_advance: true` and exits 10; continue via `echo '{\"responses\":[]}' | cr reply <session-id> --input - --json`.",
+			"8. Exit code 20 means ESCALATED; halt immediately and hand the session ID to a human for `cr resolve`.",
 			"9. Note on unpromoted_precedents warnings: Author Agents code strictly against Git-tracked canonical docs (CODING_STANDARDS.md, GLOSSARY.md, docs/adr/) and linters, NOT local staging precedents under CR_HOME. Humans promote or clear staged precedents with `cr learn accept|reject|rm`.",
 		},
 		ReplySchemaExample: protocol.ReplyPayload{

@@ -24,13 +24,17 @@ import (
 )
 
 type helperCapture struct {
-	Args         []string `json:"args"`
-	StdinLen     int      `json:"stdin_len"`
-	StdinSHA256  string   `json:"stdin_sha256"`
-	Cwd          string   `json:"cwd"`
-	AddDirReads  []string `json:"add_dir_reads"`
-	SchemaExists bool     `json:"schema_exists"`
-	SchemaBody   string   `json:"schema_body"`
+	Args         []string          `json:"args"`
+	StdinLen     int               `json:"stdin_len"`
+	StdinSHA256  string            `json:"stdin_sha256"`
+	Cwd          string            `json:"cwd"`
+	AddDirReads  []string          `json:"add_dir_reads"`
+	SchemaExists bool              `json:"schema_exists"`
+	SchemaBody   string            `json:"schema_body"`
+	Env          map[string]string `json:"env,omitempty"`
+	SettingsPath string            `json:"settings_path,omitempty"`
+	SettingsBody string            `json:"settings_body,omitempty"`
+	SettingsMode uint32            `json:"settings_mode,omitempty"`
 }
 
 func TestHelperProcess(t *testing.T) {
@@ -69,6 +73,26 @@ func TestHelperProcess(t *testing.T) {
 				capture.SchemaBody = string(data)
 			}
 		}
+		if args[i] == "--settings" && i+1 < len(args) {
+			settingsPath := args[i+1]
+			data, readErr := os.ReadFile(settingsPath) //nolint:gosec // test helper inspects temp settings file
+			if readErr == nil {
+				capture.SettingsPath = settingsPath
+				capture.SettingsBody = string(data)
+				if info, statErr := os.Stat(settingsPath); statErr == nil { //nolint:gosec // G703: test helper reads test-controlled temp settings path
+					capture.SettingsMode = uint32(info.Mode().Perm())
+				}
+			}
+		}
+	}
+	if keys := os.Getenv("CR_HELPER_ENV_KEYS"); keys != "" {
+		capture.Env = make(map[string]string)
+		for key := range strings.SplitSeq(keys, ",") {
+			trimmed := strings.TrimSpace(key)
+			if trimmed != "" {
+				capture.Env[trimmed] = os.Getenv(trimmed)
+			}
+		}
 	}
 
 	if capturePath := os.Getenv("CR_HELPER_CAPTURE"); capturePath != "" {
@@ -96,6 +120,9 @@ func TestHelperProcess(t *testing.T) {
 				_ = os.WriteFile(args[i+1], []byte(os.Getenv("CR_HELPER_LAST_MSG")), 0o600) //nolint:gosec // test helper writes temp -o output file
 			}
 		}
+	case "claude_concurrency":
+		helperClaudeConcurrency()
+		os.Exit(0)
 	}
 
 	if stderrText := os.Getenv("CR_HELPER_STDERR"); stderrText != "" {
@@ -111,6 +138,49 @@ func TestHelperProcess(t *testing.T) {
 		}
 	}
 	os.Exit(exitCode)
+}
+
+func helperClaudeConcurrency() {
+	dir := os.Getenv("CR_HELPER_CONCURRENCY_DIR")
+	if dir == "" {
+		os.Exit(4)
+	}
+	lockDir := filepath.Join(dir, "lock")
+	acquire := func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if err := os.Mkdir(lockDir, 0o700); err == nil { //nolint:gosec // G703: test helper lock dir from test env
+				return
+			}
+			if time.Now().After(deadline) {
+				os.Exit(5)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	release := func() { _ = os.Remove(lockDir) } //nolint:gosec // G703: test helper lock dir from test env
+	readCount := func(name string) int {
+		data, _ := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // G703: test helper count file from test env
+		n, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		return n
+	}
+	writeCount := func(name string, n int) {
+		_ = os.WriteFile(filepath.Join(dir, name), []byte(strconv.Itoa(n)), 0o600) //nolint:gosec // G703: test helper count file from test env
+	}
+
+	acquire()
+	cur := readCount("count") + 1
+	writeCount("count", cur)
+	if cur > readCount("max") {
+		writeCount("max", cur)
+	}
+	release()
+
+	time.Sleep(150 * time.Millisecond)
+
+	acquire()
+	writeCount("count", max(readCount("count")-1, 0))
+	release()
 }
 
 func helperArgs(fullArgs []string) []string {
@@ -148,7 +218,8 @@ func readCapture(t *testing.T, path string) helperCapture {
 	return capData
 }
 
-func makeLargePrompt(size int) (prompt, shaHex string) {
+func makeLargePrompt() (prompt, shaHex string) {
+	const size = 600 * 1024
 	chunk := "LINE-OF-DIFF-AND-PROMPT-PAYLOAD-0123456789ABCDEF\n"
 	var b strings.Builder
 	b.Grow(size + len(chunk))
@@ -216,6 +287,19 @@ func TestNewByName(t *testing.T) {
 		t.Fatalf("expected *CodexRunner, got %T", r)
 	}
 
+	for _, name := range []string{"qoder", "QODER", "qodercli", "  QoderCLI "} {
+		r, err = NewByName(name)
+		if err != nil {
+			t.Fatalf("NewByName(%q): %v", name, err)
+		}
+		if _, ok := r.(*QoderRunner); !ok {
+			t.Fatalf("NewByName(%q): expected *QoderRunner, got %T", name, r)
+		}
+		if _, isCleaner := r.(protocol.ConversationCleaner); isCleaner {
+			t.Fatalf("QoderRunner must not implement protocol.ConversationCleaner")
+		}
+	}
+
 	if _, err := NewByName("unknown"); err == nil {
 		t.Fatal("expected error for unknown runner")
 	}
@@ -228,7 +312,7 @@ func TestAgyRunnerLargeStdinAddDirAndEnvelope(t *testing.T) {
 	refDir2 := writeSentinelDir(t, "ref-two")
 	workDir := t.TempDir()
 
-	prompt, _ := makeLargePrompt(600 * 1024)
+	prompt, _ := makeLargePrompt()
 	schema := `{"type":"object","required":["new_findings"]}`
 	streamOut := `{"event":"init","conversation_id":"conv-init"}` + "\n" +
 		`{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"` + "```json\\n{\\\"new_findings\\\":[]}\\n```" + `","usage":{"input_tokens":120,"output_tokens":45,"cache_read_tokens":30}}}`
@@ -396,7 +480,7 @@ func TestCodexRunnerLargeStdinSandboxResumeAndJSONL(t *testing.T) {
 	refDir := writeSentinelDir(t, "codex-ref")
 	workDir := t.TempDir()
 
-	prompt, wantSHA := makeLargePrompt(600 * 1024)
+	prompt, wantSHA := makeLargePrompt()
 	schema := `{"type":"object","required":["finding_updates"]}`
 	jsonl := strings.Join([]string{
 		`{"type":"thread.started","thread_id":"thr-456"}`,
@@ -1124,4 +1208,469 @@ exec sleep 5
 	if cErr := r.CleanConversations(cancelCtx, []string{"conv-queued"}); !errors.Is(cErr, context.Canceled) {
 		t.Fatalf("expected context.Canceled waiting on agyCleanSem, got %v", cErr)
 	}
+}
+
+func writeExecStub(t *testing.T, dir, name string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // test executable stub
+		t.Fatalf("write stub %s: %v", p, err)
+	}
+	return p
+}
+
+func TestQoderBinaryResolution(t *testing.T) {
+	if got := CanonicalName("  QoderCLI "); got != RunnerNameQoder {
+		t.Fatalf("CanonicalName(QoderCLI) = %q, want %q", got, RunnerNameQoder)
+	}
+
+	t.Run("prefers qodercli when both exist", func(t *testing.T) {
+		binDir := t.TempDir()
+		want := writeExecStub(t, binDir, DefaultQoderCLIBinary)
+		writeExecStub(t, binDir, FallbackQoderBinary)
+		t.Setenv("PATH", binDir)
+
+		got, err := ResolveQoderBinary()
+		if err != nil {
+			t.Fatalf("ResolveQoderBinary: %v", err)
+		}
+		if got != want {
+			t.Fatalf("ResolveQoderBinary = %q, want %q", got, want)
+		}
+		gotAlias, err := ResolveBinary("qodercli")
+		if err != nil || gotAlias != want {
+			t.Fatalf("ResolveBinary(qodercli) = (%q, %v), want %q", gotAlias, err, want)
+		}
+	})
+
+	t.Run("falls back to qoder when qodercli missing", func(t *testing.T) {
+		binDir := t.TempDir()
+		want := writeExecStub(t, binDir, FallbackQoderBinary)
+		t.Setenv("PATH", binDir)
+
+		got, err := ResolveQoderBinary()
+		if err != nil {
+			t.Fatalf("ResolveQoderBinary: %v", err)
+		}
+		if got != want {
+			t.Fatalf("ResolveQoderBinary = %q, want %q", got, want)
+		}
+		gotCanon, err := ResolveBinary("qoder")
+		if err != nil || gotCanon != want {
+			t.Fatalf("ResolveBinary(qoder) = (%q, %v), want %q", gotCanon, err, want)
+		}
+	})
+
+	t.Run("returns ErrRunnerUnavailable naming both binaries", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		_, err := ResolveQoderBinary()
+		if !errors.Is(err, ErrRunnerUnavailable) {
+			t.Fatalf("expected ErrRunnerUnavailable, got %v", err)
+		}
+		if !strings.Contains(err.Error(), DefaultQoderCLIBinary) || !strings.Contains(err.Error(), FallbackQoderBinary) {
+			t.Fatalf("error %q must mention both %q and %q", err.Error(), DefaultQoderCLIBinary, FallbackQoderBinary)
+		}
+	})
+}
+
+func TestQoderRunnerLargeStdinToolLockAndResume(t *testing.T) {
+	fake := newFakeCLI(t)
+	capturePath := filepath.Join(t.TempDir(), "capture.json")
+	refDir1 := writeSentinelDir(t, "qoder-ref-1")
+	refDir2 := writeSentinelDir(t, "qoder-ref-2")
+	workDir := t.TempDir()
+
+	basePrompt, _ := makeLargePrompt()
+	prompt := "/review " + basePrompt
+	schema := `{"type":"object","required":["new_findings"]}`
+	wantStdin := buildAgyPrompt(prompt, schema)
+	wantSum := sha256.Sum256([]byte(wantStdin))
+	wantSHA := hex.EncodeToString(wantSum[:])
+
+	envelope := `{"session_id":"qs-123","is_error":false,"result":"` + "```json\\n{\\\"new_findings\\\":[]}\\n```" + `","usage":{"input_tokens":210,"output_tokens":64}}`
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("CR_HELPER_CAPTURE", capturePath)
+	t.Setenv("CR_HELPER_STDOUT", envelope)
+
+	prevResume := "qs-prev" + "_01.a"
+	r := NewQoderRunner(fake)
+	res, err := r.Run(t.Context(), protocol.RunRequest{
+		WorkDir:      workDir,
+		SandboxMode:  protocol.SandboxRepoReadOnly,
+		ReadOnlyDirs: []string{refDir1, refDir2},
+		Prompt:       prompt,
+		JSONSchema:   schema,
+		ResumeToken:  prevResume,
+		Model:        "qoder-pro",
+		Ephemeral:    true,
+		Timeout:      10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("QoderRunner.Run: %v", err)
+	}
+
+	capData := readCapture(t, capturePath)
+	if capData.StdinLen != len(wantStdin) || capData.StdinSHA256 != wantSHA {
+		t.Fatalf("stdin mismatch: got len=%d sha=%s, want len=%d sha=%s",
+			capData.StdinLen, capData.StdinSHA256, len(wantStdin), wantSHA)
+	}
+	if strings.Contains(strings.Join(capData.Args, " "), "LINE-OF-DIFF-AND-PROMPT-PAYLOAD") {
+		t.Fatalf("prompt leaked into qoder argv: %v", capData.Args)
+	}
+	wantArgs := []string{
+		"--strict-mcp-config",
+		"--permission-mode", "dont_ask",
+		"-w", workDir,
+		"--tools", qoderReadOnlyTools,
+		"--allowed-tools", qoderReadOnlyTools,
+		"--disallowed-tools", qoderReadOnlyDisallowed,
+		"--add-dir", refDir1,
+		"--add-dir", refDir2,
+		"--resume", "qs-prev_01.a",
+		"-m", "qoder-pro",
+		"--output-format", "json",
+		"-p",
+	}
+	if !slices.Equal(capData.Args, wantArgs) {
+		t.Fatalf("args mismatch:\n got: %v\nwant: %v", capData.Args, wantArgs)
+	}
+	if slices.Contains(capData.Args, "--no-session-persistence") {
+		t.Fatalf("resumed run must not pass --no-session-persistence: %v", capData.Args)
+	}
+	if !slices.Equal(capData.AddDirReads, []string{"qoder-ref-1", "qoder-ref-2"}) {
+		t.Errorf("unexpected --add-dir reads: %v", capData.AddDirReads)
+	}
+	if res.ResumeToken != "qs-123" {
+		t.Errorf("ResumeToken = %q, want qs-123", res.ResumeToken)
+	}
+	if res.Tokens.InputTokens != 210 || res.Tokens.OutputTokens != 64 {
+		t.Errorf("Tokens = %+v, want {210 64}", res.Tokens)
+	}
+	if string(bytes.TrimSpace(res.JSON)) != `{"new_findings":[]}` {
+		t.Errorf("JSON = %q, want stripped JSON object", string(res.JSON))
+	}
+}
+
+func TestQoderRunnerVerifyModeFailsClosedAndEphemeralStructuredOutput(t *testing.T) {
+	fake := newFakeCLI(t)
+	capturePath := filepath.Join(t.TempDir(), "capture.json")
+	workDir := t.TempDir()
+
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("CR_HELPER_CAPTURE", capturePath)
+	t.Setenv("CR_HELPER_STDOUT", `{"session_id":"qs-eph-99","structured_output":{"verdict":"ok"},"usage":{"input_tokens":15,"output_tokens":9}}`)
+
+	r := NewQoderRunner(fake)
+	if _, err := r.Run(t.Context(), protocol.RunRequest{
+		WorkDir:     workDir,
+		SandboxMode: protocol.SandboxEphemeralWorktreeExec,
+		Prompt:      "run checks",
+		Ephemeral:   true,
+		Timeout:     10 * time.Second,
+	}); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("expected ErrSandboxUnavailable for ephemeral-worktree-exec, got %v", err)
+	}
+	if _, err := os.Stat(capturePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ephemeral-worktree-exec must fail closed before exec, stat err=%v", err)
+	}
+
+	res, err := r.Run(t.Context(), protocol.RunRequest{
+		WorkDir:     workDir,
+		SandboxMode: protocol.SandboxRepoReadOnly,
+		Prompt:      "run checks",
+		JSONSchema:  `{"type":"object","required":["verdict"]}`,
+		Ephemeral:   true,
+		Timeout:     10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("QoderRunner.Run: %v", err)
+	}
+
+	capData := readCapture(t, capturePath)
+	if !slices.Contains(capData.Args, "--no-session-persistence") {
+		t.Fatalf("expected --no-session-persistence, got %v", capData.Args)
+	}
+	wantToolPairs := [][2]string{
+		{"--tools", qoderReadOnlyTools},
+		{"--allowed-tools", qoderReadOnlyTools},
+		{"--disallowed-tools", qoderReadOnlyDisallowed},
+	}
+	for _, pair := range wantToolPairs {
+		idx := slices.Index(capData.Args, pair[0])
+		if idx < 0 || idx+1 >= len(capData.Args) || capData.Args[idx+1] != pair[1] {
+			t.Errorf("expected %s %s in %v", pair[0], pair[1], capData.Args)
+		}
+	}
+	if res.ResumeToken != "" {
+		t.Errorf("expected empty ResumeToken for ephemeral run, got %q", res.ResumeToken)
+	}
+	if string(bytes.TrimSpace(res.JSON)) != `{"verdict":"ok"}` {
+		t.Errorf("JSON = %q, want structured_output object", string(res.JSON))
+	}
+}
+
+func TestQoderRunnerRejectsInvalidResumeTokenAndSandboxBeforeExec(t *testing.T) {
+	fake := newFakeCLI(t)
+	capturePath := filepath.Join(t.TempDir(), "should-not-exist.json")
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("CR_HELPER_CAPTURE", capturePath)
+
+	r := NewQoderRunner(fake)
+	badTokens := []string{
+		"--dangerously-skip-permissions",
+		"-flag",
+		"../escape",
+		"has space",
+		"bad/slash",
+		strings.Repeat("a", 129),
+	}
+	for _, tok := range badTokens {
+		_, err := r.Run(t.Context(), protocol.RunRequest{
+			WorkDir:     t.TempDir(),
+			Prompt:      "hi",
+			ResumeToken: tok,
+			Timeout:     5 * time.Second,
+		})
+		if err == nil {
+			t.Fatalf("expected error for invalid resume token %q", tok)
+		}
+	}
+	if _, err := r.Run(t.Context(), protocol.RunRequest{
+		WorkDir:     t.TempDir(),
+		SandboxMode: protocol.SandboxMode("bogus"),
+		Prompt:      "hi",
+		Timeout:     5 * time.Second,
+	}); err == nil {
+		t.Fatal("expected error for invalid sandbox mode")
+	}
+	if _, err := os.Stat(capturePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("subprocess should never have launched, stat err=%v", err)
+	}
+}
+
+func TestQoderRunnerStreamJSONLargeLine(t *testing.T) {
+	fake := newFakeCLI(t)
+	largeText := strings.Repeat("x", 128*1024)
+	stream := strings.Join([]string{
+		`{"type":"system","session_id":"qs-stream-1"}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"interim"}]}}`,
+		fmt.Sprintf(`{"type":"result","result":%q,"usage":{"input_tokens":88,"output_tokens":44}}`, largeText),
+	}, "\n")
+
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("CR_HELPER_STDOUT", stream)
+
+	r := NewQoderRunner(fake)
+	res, err := r.Run(t.Context(), protocol.RunRequest{
+		WorkDir: t.TempDir(),
+		Prompt:  "big output",
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("QoderRunner.Run stream-json: %v", err)
+	}
+	if res.ResumeToken != "qs-stream-1" {
+		t.Errorf("ResumeToken = %q, want qs-stream-1", res.ResumeToken)
+	}
+	if len(res.Output) != len(largeText) {
+		t.Errorf("Output len = %d, want %d", len(res.Output), len(largeText))
+	}
+	if res.Tokens.InputTokens != 88 || res.Tokens.OutputTokens != 44 {
+		t.Errorf("Tokens = %+v, want {88 44}", res.Tokens)
+	}
+}
+
+func TestQoderRunnerRawJSONAndMetadataResultAndOverlongStreamLine(t *testing.T) {
+	// Raw domain JSON objects containing status/type or null error/structured_output must not be wiped as envelopes.
+	rawCases := []string{
+		`{"status":"pass","findings":[]}`,
+		`{"type":"report","verdict":"ok"}`,
+		`{"error":null,"findings":[]}`,
+		`{"structured_output":null,"findings":[]}`,
+	}
+	for _, raw := range rawCases {
+		parsed := parseQoderOutput([]byte(raw), true)
+		if parsed.isEnvelope || parsed.isError {
+			t.Fatalf("raw JSON %s misclassified as envelope=%v isError=%v", raw, parsed.isEnvelope, parsed.isError)
+		}
+		if parsed.result.Output != raw || string(bytes.TrimSpace(parsed.result.JSON)) != raw {
+			t.Fatalf("raw JSON %s altered: output=%q json=%q", raw, parsed.result.Output, string(parsed.result.JSON))
+		}
+	}
+
+	// Metadata-only terminal result event preserves prior assistant text.
+	metaStream := strings.Join([]string{
+		`{"type":"system","session_id":"qs-meta-1"}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"{\"verdict\":\"ok\"}"}]}}`,
+		`{"type":"result","session_id":"qs-meta-1","usage":{"input_tokens":11,"output_tokens":7}}`,
+	}, "\n")
+	metaParsed := parseQoderOutput([]byte(metaStream), true)
+	if metaParsed.isError || metaParsed.result.Output != `{"verdict":"ok"}` || string(bytes.TrimSpace(metaParsed.result.JSON)) != `{"verdict":"ok"}` {
+		t.Fatalf("metadata-only result dropped assistant text: %+v", metaParsed)
+	}
+
+	// Stream line exceeding 4 MiB scanner buffer fails closed instead of silently dropping trailing errors.
+	overlong := strings.Join([]string{
+		`{"type":"system","session_id":"qs-over"}`,
+		fmt.Sprintf(`{"type":"assistant","result":%q}`, strings.Repeat("a", qoderMaxStreamLineBytes+1024)),
+		`{"type":"result","is_error":true,"result":"tail error"}`,
+	}, "\n")
+	overParsed := parseQoderOutput([]byte(overlong), false)
+	if !overParsed.isError || !strings.Contains(overParsed.errDetail, "stream-json scan failed") {
+		t.Fatalf("expected fail-closed scan error for >4 MiB stream line, got %+v", overParsed)
+	}
+}
+
+func TestQoderRunnerIsErrorCircuitBreakerAndStdoutErrors(t *testing.T) {
+	fake := newFakeCLI(t)
+	r := NewQoderRunner(fake)
+
+	tests := []struct {
+		name      string
+		exitCode  string
+		stdout    string
+		stderr    string
+		wantParts []string
+		denyParts []string
+	}{
+		{
+			name:      "exit 0 single JSON is_error fails closed",
+			exitCode:  "0",
+			stdout:    `{"session_id":"qs-err","is_error":true,"result":"API rate limit exceeded"}`,
+			wantParts: []string{"API rate limit exceeded"},
+		},
+		{
+			name:      "exit 0 single type error object fails closed",
+			exitCode:  "0",
+			stdout:    `{"type":"error","error":{"message":"Not logged in"}}`,
+			wantParts: []string{"Not logged in"},
+		},
+		{
+			name:      "exit 0 single bare error object fails closed",
+			exitCode:  "0",
+			stdout:    `{"error":{"message":"rate limit exceeded"}}`,
+			wantParts: []string{"rate limit exceeded"},
+		},
+		{
+			name:      "exit 0 status error object fails closed",
+			exitCode:  "0",
+			stdout:    `{"status":"error","error":{"message":"Quota exceeded"}}`,
+			wantParts: []string{"Quota exceeded"},
+		},
+		{
+			name:     "exit 0 stream-json result is_error fails closed",
+			exitCode: "0",
+			stdout: `{"type":"system","session_id":"qs-s-err"}` + "\n" +
+				`{"type":"result","is_error":true,"result":"Session corrupted"}`,
+			wantParts: []string{"Session corrupted"},
+		},
+		{
+			name:     "exit 0 stream-json result preserves prior error detail",
+			exitCode: "0",
+			stdout: `{"type":"system","session_id":"qs-s-err2"}` + "\n" +
+				`{"type":"error","error":{"message":"Upstream auth failed"}}` + "\n" +
+				`{"type":"result","is_error":true}`,
+			wantParts: []string{"Upstream auth failed"},
+		},
+		{
+			name:     "exit 0 stream-json prior error fails closed even if result omits is_error",
+			exitCode: "0",
+			stdout: `{"type":"system","session_id":"qs-s-err3"}` + "\n" +
+				`{"type":"error","error":{"message":"Token expired"}}` + "\n" +
+				`{"type":"result","session_id":"qs-s-err3"}`,
+			wantParts: []string{"Token expired"},
+		},
+		{
+			name:      "exit 1 empty stderr extracts plain stdout login hint",
+			exitCode:  "1",
+			stdout:    "Not logged in · Please run /login\n",
+			wantParts: []string{"Not logged in", "Please run /login"},
+		},
+		{
+			name:     "exit 1 empty stderr extracts plain line after system event",
+			exitCode: "1",
+			stdout: `{"type":"system","session_id":"qs-sys"}` + "\n" +
+				"Not logged in · Please run /login\n",
+			wantParts: []string{"Not logged in", "Please run /login"},
+		},
+		{
+			name:      "exit 1 empty stderr extracts envelope result text without is_error",
+			exitCode:  "1",
+			stdout:    `{"type":"result","session_id":"qs-sys","result":"Fatal auth failure"}`,
+			wantParts: []string{"Fatal auth failure"},
+		},
+		{
+			name:      "exit 1 empty stderr extracts json error",
+			exitCode:  "1",
+			stdout:    `{"is_error":true,"error":"Unauthorized token"}`,
+			wantParts: []string{"Unauthorized token"},
+		},
+		{
+			name:      "exit 1 non-empty stderr takes precedence",
+			exitCode:  "1",
+			stdout:    "Not logged in · Please run /login",
+			stderr:    "fatal: invalid flag",
+			wantParts: []string{"fatal: invalid flag"},
+			denyParts: []string{"Not logged in"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+			t.Setenv("CR_HELPER_EXIT", tc.exitCode)
+			t.Setenv("CR_HELPER_STDOUT", tc.stdout)
+			t.Setenv("CR_HELPER_STDERR", tc.stderr)
+
+			_, err := r.Run(t.Context(), protocol.RunRequest{
+				WorkDir: t.TempDir(),
+				Prompt:  "review",
+				Timeout: 5 * time.Second,
+			})
+			if !errors.Is(err, ErrNonZeroExit) {
+				t.Fatalf("expected ErrNonZeroExit, got %v", err)
+			}
+			msg := err.Error()
+			if strings.ContainsAny(msg, "\r\n") {
+				t.Fatalf("expected single-line error, got %q", msg)
+			}
+			for _, want := range tc.wantParts {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error %q missing %q", msg, want)
+				}
+			}
+			for _, deny := range tc.denyParts {
+				if strings.Contains(msg, deny) {
+					t.Errorf("error %q unexpectedly contains %q", msg, deny)
+				}
+			}
+		})
+	}
+}
+
+func TestQoderRunnerTimeoutKillsGrandchildProcessGroup(t *testing.T) {
+	fake := newFakeCLI(t)
+	pidFile := filepath.Join(t.TempDir(), "qoder-grandchild.pid")
+
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("CR_HELPER_MODE", "spawn_grandchild")
+	t.Setenv("CR_HELPER_PID_FILE", pidFile)
+
+	r := NewQoderRunner(fake)
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Run(t.Context(), protocol.RunRequest{
+			WorkDir: t.TempDir(),
+			Prompt:  "hang",
+			Timeout: 1500 * time.Millisecond,
+		})
+		done <- err
+	}()
+
+	grandchildPID := waitForPIDFile(t, pidFile, 5*time.Second)
+	err := <-done
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("expected ErrTimeout, got %v", err)
+	}
+	waitForPIDDead(t, grandchildPID, 5*time.Second)
 }

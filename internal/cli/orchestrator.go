@@ -1,13 +1,14 @@
 package cli
 
 import (
+	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/reviewer"
-	"github.com/hryang/code-review/internal/runner"
 	"github.com/hryang/code-review/internal/verify"
 )
 
@@ -37,8 +38,11 @@ func defaultOrchestrator(_ string, deps *Dependencies, stderr io.Writer) (protoc
 	if err != nil {
 		return nil, err
 	}
+	if errs := cfg.Validate(); len(errs) > 0 {
+		return nil, fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
+	}
 
-	factory := runner.NewByName
+	var factory func(string) (protocol.Runner, error)
 	switch {
 	case injectedRunner != nil:
 		factory = func(string) (protocol.Runner, error) {

@@ -24,14 +24,15 @@ import (
 )
 
 const (
-	defaultCRDirName = ".cr"
-	metaFileName     = "meta.json"
-	reposDirName     = "repos"
-	worktreesDirName = "worktrees"
-	lensesDirName    = "lenses"
-	cacheDirName     = "cache"
-	configFileName   = "config.yaml"
-	hashPrefixLen    = 8
+	defaultCRDirName    = ".cr"
+	metaFileName        = "meta.json"
+	reposDirName        = "repos"
+	worktreesDirName    = "worktrees"
+	lensesDirName       = "lenses"
+	cacheDirName        = "cache"
+	configFileName      = "config.yaml"
+	hashPrefixLen       = 8
+	worktreeListTimeout = 5 * time.Second
 )
 
 // Layout describes all resolved CR_HOME paths for a repository and worktree.
@@ -338,6 +339,33 @@ func (r *RepoRoot) OpenLockFile(rel string, perm os.FileMode) (*os.File, error) 
 	return r.root.OpenFile(filepath.FromSlash(clean), os.O_CREATE|os.O_RDWR, perm)
 }
 
+// OpenExistingLockFile opens or creates a single lock file inside an existing
+// directory under RepoStateDir without creating missing directories.
+func (r *RepoRoot) OpenExistingLockFile(dirRel, fileName string, perm os.FileMode) (*os.File, error) {
+	cleanDir, err := sanitizeRelPath(dirRel)
+	if err != nil {
+		return nil, err
+	}
+	if strings.ContainsAny(fileName, `/\`) || strings.Contains(fileName, "..") {
+		return nil, fmt.Errorf("lock file name %q must be a single base name", fileName)
+	}
+	cleanFile, err := sanitizeRelPath(fileName)
+	if err != nil {
+		return nil, err
+	}
+	if cleanFile == "." || strings.Contains(cleanFile, "/") {
+		return nil, fmt.Errorf("lock file name %q must be a single base name", fileName)
+	}
+	info, err := r.root.Stat(filepath.FromSlash(cleanDir))
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("lock directory %s is not a directory", cleanDir)
+	}
+	return r.root.OpenFile(filepath.FromSlash(path.Join(cleanDir, cleanFile)), os.O_CREATE|os.O_RDWR, perm)
+}
+
 // Rename atomically renames oldRel to newRel within RepoStateDir.
 func (r *RepoRoot) Rename(oldRel, newRel string) error {
 	cleanOld, err := sanitizeRelPath(oldRel)
@@ -546,6 +574,65 @@ func findExistingAncestor(dir string) (string, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
+	}
+}
+
+// LiveWorktreeKeys returns the set of short worktree hashes for all existing
+// Git worktrees registered under repoRoot, always including currentKey when non-empty.
+// Worktrees deleted on disk (os.ErrNotExist) are omitted even if unpruned in Git metadata;
+// other stat errors are treated fail-safely as live.
+func LiveWorktreeKeys(ctx context.Context, repoRoot, currentKey string) (map[string]bool, error) {
+	if strings.TrimSpace(repoRoot) == "" {
+		return nil, errors.New("repo root is required")
+	}
+	listCtx, cancel := context.WithTimeout(ctx, worktreeListTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(listCtx, "git", "-C", repoRoot, "worktree", "list", "--porcelain")
+	procgroup.Configure(cmd, 0)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			return nil, fmt.Errorf("list git worktrees for %s: %w", repoRoot, err)
+		}
+		return nil, fmt.Errorf("list git worktrees for %s: %w: %s", repoRoot, err, msg)
+	}
+
+	live := make(map[string]bool)
+	for line := range strings.SplitSeq(stdout.String(), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if !strings.HasPrefix(line, "worktree ") {
+			continue
+		}
+		wtPath := strings.TrimPrefix(line, "worktree ")
+		if wtPath == "" {
+			continue
+		}
+		if !filepath.IsAbs(wtPath) {
+			wtPath = filepath.Join(repoRoot, wtPath)
+		}
+		addWorktreeKeyHashes(live, wtPath)
+	}
+	if currentKey != "" {
+		live[currentKey] = true
+	}
+	return live, nil
+}
+
+func addWorktreeKeyHashes(live map[string]bool, wtPath string) {
+	_, statErr := os.Stat(wtPath)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return
+	}
+	live[shortHash(filepath.Clean(wtPath))] = true
+	if absPath, err := cleanAbsPath(wtPath); err == nil {
+		live[shortHash(absPath)] = true
+	}
+	if canonPath, err := canonicalPath(wtPath); err == nil {
+		live[shortHash(canonPath)] = true
 	}
 }
 

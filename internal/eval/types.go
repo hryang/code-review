@@ -223,6 +223,9 @@ type CaseResult struct {
 	SessionStatus           protocol.SessionStatus `json:"session_status"`
 	Rounds                  int                    `json:"rounds"`
 	DurationMs              int64                  `json:"duration_ms"`
+	InputTokens             *int64                 `json:"input_tokens,omitempty"`
+	NumTurns                *int                   `json:"num_turns,omitempty"`
+	CostUSD                 *float64               `json:"cost_usd,omitempty"`
 	BlockingFindings        int                    `json:"blocking_findings"`
 	MustCatchTotal          int                    `json:"must_catch_total"`
 	MustCatchHit            int                    `json:"must_catch_hit"`
@@ -300,6 +303,9 @@ type SuiteReport struct {
 	LearnClosedLoopLift          float64             `json:"learn_closed_loop_lift"`
 	AvgRounds                    float64             `json:"avg_rounds"`
 	TotalDurationMs              int64               `json:"total_duration_ms"`
+	TotalInputTokens             *int64              `json:"total_input_tokens,omitempty"`
+	TotalCostUSD                 *float64            `json:"total_cost_usd,omitempty"`
+	AvgTurns                     *float64            `json:"avg_turns,omitempty"`
 	Thresholds                   Thresholds          `json:"thresholds"`
 	Baseline                     *BaselineComparison `json:"baseline,omitempty"`
 	Results                      []CaseResult        `json:"results"`

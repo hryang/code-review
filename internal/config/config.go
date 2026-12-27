@@ -2,8 +2,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -13,7 +15,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/hryang/code-review/internal/pricing"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/runner"
 )
 
 const (
@@ -23,18 +27,18 @@ const (
 	DefaultHeavyRewriteRatio = 0.40
 	// DefaultMaxUntrackedFileBytes skips untracked files larger than 1 MiB during snapshotting.
 	DefaultMaxUntrackedFileBytes = 1048576
-	// DefaultBatchMaxFiles enables tracked batch review when unreviewed files exceed this count.
-	DefaultBatchMaxFiles = 20
-	// DefaultBatchMaxLines enables tracked batch review when unreviewed lines exceed this count.
-	DefaultBatchMaxLines = 1200
-	// DefaultBatchSpilloverInlineMaxLines allows inline cross-batch verification up to this aggregate line delta.
-	DefaultBatchSpilloverInlineMaxLines = 200
+	// DefaultShardMaxDiffBytes caps each Round 1 Review Shard at 64 KiB effective bytes.
+	DefaultShardMaxDiffBytes = 65536
+	// DefaultShardMaxFiles caps each Round 1 Review Shard at 45 files.
+	DefaultShardMaxFiles = 45
+	// DefaultMaxInputTokens disables hard input-token escalation when set to 0.
+	DefaultMaxInputTokens int64 = 0
 	// DefaultRebuttalRejectLimit escalates a Finding after this many rejected Rebuttals.
 	DefaultRebuttalRejectLimit = 2
 	// DefaultStalledFixLimit escalates a Finding after this many stalled fix attempts.
 	DefaultStalledFixLimit = 3
-	// DefaultConcurrency limits concurrent Review Lens executions (matches the 7 built-in Review Lenses).
-	DefaultConcurrency = 7
+	// DefaultConcurrency limits concurrent Review Lens shard executions across a Wave Sweep.
+	DefaultConcurrency = 10
 	// DefaultLeadTimeout is the default timeout for Lead Reviewer invocations.
 	DefaultLeadTimeout = 600 * time.Second
 	// DefaultLensTimeout is the default timeout for Review Lens invocations.
@@ -45,14 +49,28 @@ const (
 	DefaultVerificationTimeout = 300 * time.Second
 	// DefaultRunner is the default external Agent CLI runner.
 	DefaultRunner = "agy"
-	// DefaultLeadModel is the default model for Lead Reviewer when using DefaultRunner ("agy").
-	DefaultLeadModel = "gemini-4-carbon-high"
+	// RunnerQoder is the canonical configured runner name for Qoder CLI.
+	RunnerQoder = "qoder"
+	// RunnerQoderCLI is the official Qoder CLI executable alias normalized to RunnerQoder.
+	RunnerQoderCLI = "qodercli"
+	// LensIDArchitecture is the built-in architecture Review Lens identifier.
+	LensIDArchitecture = "architecture"
+	// DefaultLeadModel is the default model for Lead Reviewer Round 1 when using DefaultRunner ("agy").
+	DefaultLeadModel = "gemini-4-carbon-medium"
+	// LeadModelCarbonHigh is the escalated Lead Reviewer model for rebuttals and final checks on DefaultRunner ("agy").
+	LeadModelCarbonHigh = "gemini-4-carbon-high"
 	// DefaultLensModel is the default model for skill Review Lenses when using DefaultRunner ("agy").
 	DefaultLensModel = "gemini-helium-high"
 	// DefaultArchitectureModel is the default model for the architecture Review Lens when using DefaultRunner ("agy").
 	DefaultArchitectureModel = "gemini-4-carbon-high"
 	// DefaultTelemetryMaxFileBytes rotates telemetry JSONL files at 20 MiB.
 	DefaultTelemetryMaxFileBytes = 20971520
+	// DefaultMaxKeptSessions caps retained review sessions per worktree (0 disables count pruning).
+	DefaultMaxKeptSessions = 20
+	// DefaultMaxSessionsBytes caps total retained review session bytes per worktree (0 disables size pruning).
+	DefaultMaxSessionsBytes int64 = 64 * 1024 * 1024
+	// DefaultOrphanWorktreeGrace retains orphaned worktree state dirs for 7 days before GC (0s disables grace).
+	DefaultOrphanWorktreeGrace = 168 * time.Hour
 )
 
 const configFileName = "config.yaml"
@@ -89,44 +107,96 @@ type Config struct {
 	Session      SessionConfig         `yaml:"session"`
 	SpecPaths    []string              `yaml:"spec_paths"`
 	Concurrency  int                   `yaml:"concurrency"`
+	Models       ModelsConfig          `yaml:"models"`
+	Runners      RunnersConfig         `yaml:"runners"`
 	LeadReviewer LeadReviewerConfig    `yaml:"lead_reviewer"`
 	Lenses       map[string]LensConfig `yaml:"lenses"`
 	Verification VerificationConfig    `yaml:"verification"`
 	Telemetry    TelemetryConfig       `yaml:"telemetry"`
 }
 
+// RunnersConfig groups runner-specific endpoint and concurrency settings.
+type RunnersConfig struct {
+	Claude ClaudeRunnerConfig `yaml:"claude"`
+}
+
+// ClaudeRunnerConfig configures endpoint isolation and concurrency for the claude runner.
+type ClaudeRunnerConfig struct {
+	Settings       string            `yaml:"settings"`
+	APIKeyEnv      string            `yaml:"api_key_env"`
+	Env            map[string]string `yaml:"env"`
+	Bare           bool              `yaml:"bare"`
+	MaxConcurrency int               `yaml:"max_concurrency"`
+}
+
+// ClaudeOptions converts c into runner-level ClaudeOptions.
+func (c ClaudeRunnerConfig) ClaudeOptions() runner.ClaudeOptions {
+	return runner.ClaudeOptions{
+		Settings:       c.Settings,
+		APIKeyEnv:      c.APIKeyEnv,
+		Env:            maps.Clone(c.Env),
+		Bare:           c.Bare,
+		MaxConcurrency: c.MaxConcurrency,
+	}
+}
+
+// ModelsConfig groups the heavy and light model tiers that provide default
+// runner/model routing for Lead Reviewer, architecture, and Review Lenses.
+type ModelsConfig struct {
+	Heavy ModelTierConfig `yaml:"heavy"`
+	Light ModelTierConfig `yaml:"light"`
+}
+
+// ModelTierConfig configures the runner, model, and optional price override for a model tier.
+type ModelTierConfig struct {
+	Runner         string         `yaml:"runner"`
+	Model          string         `yaml:"model"`
+	Pricing        *pricing.Rates `yaml:"pricing"`
+	RunnerExplicit bool           `json:"-" yaml:"-"`
+	ModelExplicit  bool           `json:"-" yaml:"-"`
+}
+
 // SessionConfig configures Review Session guardrails and snapshot thresholds.
 type SessionConfig struct {
-	MaxRounds                    int     `yaml:"max_rounds"`
-	HeavyRewriteRatio            float64 `yaml:"heavy_rewrite_ratio"`
-	MaxUntrackedFileBytes        int64   `yaml:"max_untracked_file_bytes"`
-	RebuttalRejectLimit          int     `yaml:"rebuttal_reject_limit"`
-	StalledFixLimit              int     `yaml:"stalled_fix_limit"`
-	BatchMaxFiles                int     `yaml:"batch_max_files"`
-	BatchMaxLines                int     `yaml:"batch_max_lines"`
-	BatchSpilloverInlineMaxLines int     `yaml:"batch_spillover_inline_max_lines"`
-	KeepRunnerSessions           bool    `yaml:"keep_runner_sessions"`
+	MaxRounds             int      `yaml:"max_rounds"`
+	HeavyRewriteRatio     float64  `yaml:"heavy_rewrite_ratio"`
+	MaxUntrackedFileBytes int64    `yaml:"max_untracked_file_bytes"`
+	RebuttalRejectLimit   int      `yaml:"rebuttal_reject_limit"`
+	StalledFixLimit       int      `yaml:"stalled_fix_limit"`
+	ShardMaxDiffBytes     int      `yaml:"shard_max_diff_bytes"`
+	ShardMaxFiles         int      `yaml:"shard_max_files"`
+	MaxInputTokens        int64    `yaml:"max_input_tokens"`
+	KeepRunnerSessions    bool     `yaml:"keep_runner_sessions"`
+	MaxKeptSessions       int      `yaml:"max_kept_sessions"`
+	MaxSessionsBytes      int64    `yaml:"max_sessions_bytes"`
+	OrphanWorktreeGrace   Duration `yaml:"orphan_worktree_grace"`
 }
 
 // LeadReviewerConfig configures the Lead Reviewer Runner, model, and timeout.
 type LeadReviewerConfig struct {
-	Runner  string   `yaml:"runner"`
-	Model   string   `yaml:"model"`
-	Timeout Duration `yaml:"timeout"`
+	Runner         string   `yaml:"runner"`
+	Model          string   `yaml:"model"`
+	RunnerExplicit bool     `json:"-" yaml:"-"`
+	ModelExplicit  bool     `json:"-" yaml:"-"`
+	Timeout        Duration `yaml:"timeout"`
 }
 
 // LensConfig configures a single Review Lens or custom command executor.
 type LensConfig struct {
-	Enabled     bool                 `yaml:"enabled"`
-	Always      bool                 `yaml:"always"`
-	Paths       []string             `yaml:"paths"`
-	Skill       string               `yaml:"skill"`
-	AxisFocus   string               `yaml:"axis_focus"`
-	SandboxMode protocol.SandboxMode `yaml:"sandbox_mode"`
-	Runner      string               `yaml:"runner"`
-	Model       string               `json:"model"        yaml:"model"`
-	Timeout     Duration             `yaml:"timeout"`
-	Command     []string             `yaml:"command"`
+	Enabled             bool                 `yaml:"enabled"`
+	Always              bool                 `yaml:"always"`
+	Paths               []string             `yaml:"paths"`
+	Tier                string               `yaml:"tier"`
+	Skill               string               `yaml:"skill"`
+	AxisFocus           string               `yaml:"axis_focus"`
+	SandboxMode         protocol.SandboxMode `yaml:"sandbox_mode"`
+	Runner              string               `yaml:"runner"`
+	RunnerExplicit      bool                 `json:"-" yaml:"-"`
+	Model               string               `json:"model"        yaml:"model"`
+	ModelExplicit       bool                 `json:"-"            yaml:"-"`
+	ConfigModelExplicit bool                 `json:"-"            yaml:"-"`
+	Timeout             Duration             `yaml:"timeout"`
+	Command             []string             `yaml:"command"`
 }
 
 // VerificationConfig configures optional test command overrides for verification.
@@ -147,22 +217,50 @@ type configPatch struct {
 	Session      *sessionConfigPatch         `yaml:"session"`
 	SpecPaths    *[]string                   `yaml:"spec_paths"`
 	Concurrency  *int                        `yaml:"concurrency"`
+	Models       *modelsConfigPatch          `yaml:"models"`
+	Runners      *runnersConfigPatch         `yaml:"runners"`
 	LeadReviewer *leadReviewerConfigPatch    `yaml:"lead_reviewer"`
 	Lenses       map[string]*lensConfigPatch `yaml:"lenses"`
 	Verification *verificationConfigPatch    `yaml:"verification"`
 	Telemetry    *telemetryConfigPatch       `yaml:"telemetry"`
 }
 
+type modelsConfigPatch struct {
+	Heavy *modelTierPatch `yaml:"heavy"`
+	Light *modelTierPatch `yaml:"light"`
+}
+
+type modelTierPatch struct {
+	Runner  *string        `yaml:"runner"`
+	Model   *string        `yaml:"model"`
+	Pricing *pricing.Rates `yaml:"pricing"`
+}
+
+type runnersConfigPatch struct {
+	Claude *claudeRunnerConfigPatch `yaml:"claude"`
+}
+
+type claudeRunnerConfigPatch struct {
+	Settings       *string           `yaml:"settings"`
+	APIKeyEnv      *string           `yaml:"api_key_env"`
+	Env            map[string]string `yaml:"env"`
+	Bare           *bool             `yaml:"bare"`
+	MaxConcurrency *int              `yaml:"max_concurrency"`
+}
+
 type sessionConfigPatch struct {
-	MaxRounds                    *int     `yaml:"max_rounds"`
-	HeavyRewriteRatio            *float64 `yaml:"heavy_rewrite_ratio"`
-	MaxUntrackedFileBytes        *int64   `yaml:"max_untracked_file_bytes"`
-	RebuttalRejectLimit          *int     `yaml:"rebuttal_reject_limit"`
-	StalledFixLimit              *int     `yaml:"stalled_fix_limit"`
-	BatchMaxFiles                *int     `yaml:"batch_max_files"`
-	BatchMaxLines                *int     `yaml:"batch_max_lines"`
-	BatchSpilloverInlineMaxLines *int     `yaml:"batch_spillover_inline_max_lines"`
-	KeepRunnerSessions           *bool    `yaml:"keep_runner_sessions"`
+	MaxRounds             *int      `yaml:"max_rounds"`
+	HeavyRewriteRatio     *float64  `yaml:"heavy_rewrite_ratio"`
+	MaxUntrackedFileBytes *int64    `yaml:"max_untracked_file_bytes"`
+	RebuttalRejectLimit   *int      `yaml:"rebuttal_reject_limit"`
+	StalledFixLimit       *int      `yaml:"stalled_fix_limit"`
+	ShardMaxDiffBytes     *int      `yaml:"shard_max_diff_bytes"`
+	ShardMaxFiles         *int      `yaml:"shard_max_files"`
+	MaxInputTokens        *int64    `yaml:"max_input_tokens"`
+	KeepRunnerSessions    *bool     `yaml:"keep_runner_sessions"`
+	MaxKeptSessions       *int      `yaml:"max_kept_sessions"`
+	MaxSessionsBytes      *int64    `yaml:"max_sessions_bytes"`
+	OrphanWorktreeGrace   *Duration `yaml:"orphan_worktree_grace"`
 }
 
 type leadReviewerConfigPatch struct {
@@ -175,6 +273,7 @@ type lensConfigPatch struct {
 	Enabled     *bool                 `yaml:"enabled"`
 	Always      *bool                 `yaml:"always"`
 	Paths       *[]string             `yaml:"paths"`
+	Tier        *string               `yaml:"tier"`
 	Skill       *string               `yaml:"skill"`
 	AxisFocus   *string               `yaml:"axis_focus"`
 	SandboxMode *protocol.SandboxMode `yaml:"sandbox_mode"`
@@ -200,17 +299,36 @@ func Default() Config {
 	return Config{
 		Version: protocol.SchemaVersion,
 		Session: SessionConfig{
-			MaxRounds:                    DefaultMaxRounds,
-			HeavyRewriteRatio:            DefaultHeavyRewriteRatio,
-			MaxUntrackedFileBytes:        DefaultMaxUntrackedFileBytes,
-			RebuttalRejectLimit:          DefaultRebuttalRejectLimit,
-			StalledFixLimit:              DefaultStalledFixLimit,
-			BatchMaxFiles:                DefaultBatchMaxFiles,
-			BatchMaxLines:                DefaultBatchMaxLines,
-			BatchSpilloverInlineMaxLines: DefaultBatchSpilloverInlineMaxLines,
+			MaxRounds:             DefaultMaxRounds,
+			HeavyRewriteRatio:     DefaultHeavyRewriteRatio,
+			MaxUntrackedFileBytes: DefaultMaxUntrackedFileBytes,
+			RebuttalRejectLimit:   DefaultRebuttalRejectLimit,
+			StalledFixLimit:       DefaultStalledFixLimit,
+			ShardMaxDiffBytes:     DefaultShardMaxDiffBytes,
+			ShardMaxFiles:         DefaultShardMaxFiles,
+			MaxInputTokens:        DefaultMaxInputTokens,
+			MaxKeptSessions:       DefaultMaxKeptSessions,
+			MaxSessionsBytes:      DefaultMaxSessionsBytes,
+			OrphanWorktreeGrace:   Duration(DefaultOrphanWorktreeGrace),
 		},
 		SpecPaths:   []string{},
 		Concurrency: DefaultConcurrency,
+		Models: ModelsConfig{
+			Heavy: ModelTierConfig{
+				Runner: DefaultRunner,
+				Model:  DefaultArchitectureModel,
+			},
+			Light: ModelTierConfig{
+				Runner: DefaultRunner,
+				Model:  DefaultLensModel,
+			},
+		},
+		Runners: RunnersConfig{
+			Claude: ClaudeRunnerConfig{
+				Env:            map[string]string{},
+				MaxConcurrency: runner.DefaultClaudeMaxConcurrency,
+			},
+		},
 		LeadReviewer: LeadReviewerConfig{
 			Runner:  DefaultRunner,
 			Model:   DefaultLeadModel,
@@ -235,7 +353,7 @@ func Default() Config {
 				Model:       DefaultLensModel,
 				Timeout:     Duration(DefaultLensTimeout),
 			},
-			"architecture": {
+			LensIDArchitecture: {
 				Enabled:     true,
 				Always:      false,
 				SandboxMode: protocol.SandboxRepoReadOnly,
@@ -313,6 +431,7 @@ func Load(opts LoadOptions) (Config, error) {
 		if err := applyFile(&cfg, explicit, true); err != nil {
 			return Config{}, err
 		}
+		applyModelRouting(&cfg)
 		return cfg, nil
 	}
 
@@ -320,6 +439,7 @@ func Load(opts LoadOptions) (Config, error) {
 		if err := applyFile(&cfg, envPath, true); err != nil {
 			return Config{}, err
 		}
+		applyModelRouting(&cfg)
 		return cfg, nil
 	}
 
@@ -329,6 +449,7 @@ func Load(opts LoadOptions) (Config, error) {
 		}
 	}
 
+	applyModelRouting(&cfg)
 	return cfg, nil
 }
 
@@ -358,6 +479,9 @@ func (c *Config) Validate() []string {
 	if c.Telemetry.MaxFileBytes <= 0 {
 		errs = append(errs, fmt.Sprintf("telemetry.max_file_bytes must be > 0, got %d", c.Telemetry.MaxFileBytes))
 	}
+	if c.Runners.Claude.MaxConcurrency < 0 {
+		errs = append(errs, fmt.Sprintf("runners.claude.max_concurrency must be >= 0, got %d", c.Runners.Claude.MaxConcurrency))
+	}
 
 	lensIDs := make([]string, 0, len(c.Lenses))
 	for id := range c.Lenses {
@@ -369,8 +493,40 @@ func (c *Config) Validate() []string {
 		l := c.Lenses[id]
 		errs = append(errs, validateLensConfig(id, &l)...)
 	}
+	errs = append(errs, validateHeavyModelContextWindows(c, lensIDs)...)
 
 	return errs
+}
+
+func validateHeavyModelContextWindows(c *Config, lensIDs []string) []string {
+	var errs []string
+	if err := heavyModelWindowError("models.heavy", c.Models.Heavy.Runner, c.Models.Heavy.Model); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if err := heavyModelWindowError("lead_reviewer", c.LeadReviewer.Runner, c.LeadReviewer.Model); err != nil {
+		errs = append(errs, err.Error())
+	}
+	for _, id := range lensIDs {
+		l := c.Lenses[id]
+		if !l.Enabled || len(l.Command) > 0 {
+			continue
+		}
+		if id != LensIDArchitecture && !strings.EqualFold(strings.TrimSpace(l.Tier), pricing.TierHeavy) {
+			continue
+		}
+		if err := heavyModelWindowError("lenses."+id, l.Runner, l.Model); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	return errs
+}
+
+func heavyModelWindowError(role, runnerName, model string) error {
+	window := runner.ResolveModelContextWindow(runnerName, model)
+	if window >= runner.ContextWindow64K {
+		return nil
+	}
+	return fmt.Errorf("%s resolves to model %q with context window %d tokens (< 64k); heavy roles require at least %d tokens", role, model, window, runner.ContextWindow64K)
 }
 
 func validateSessionConfig(s *SessionConfig) []string {
@@ -390,14 +546,23 @@ func validateSessionConfig(s *SessionConfig) []string {
 	if s.StalledFixLimit <= 0 {
 		errs = append(errs, fmt.Sprintf("session.stalled_fix_limit must be > 0, got %d", s.StalledFixLimit))
 	}
-	if s.BatchMaxFiles < 1 {
-		errs = append(errs, fmt.Sprintf("session.batch_max_files must be >= 1, got %d", s.BatchMaxFiles))
+	if s.ShardMaxDiffBytes <= 0 {
+		errs = append(errs, fmt.Sprintf("session.shard_max_diff_bytes must be > 0, got %d", s.ShardMaxDiffBytes))
 	}
-	if s.BatchMaxLines < 1 {
-		errs = append(errs, fmt.Sprintf("session.batch_max_lines must be >= 1, got %d", s.BatchMaxLines))
+	if s.ShardMaxFiles <= 0 {
+		errs = append(errs, fmt.Sprintf("session.shard_max_files must be > 0, got %d", s.ShardMaxFiles))
 	}
-	if s.BatchSpilloverInlineMaxLines < 0 {
-		errs = append(errs, fmt.Sprintf("session.batch_spillover_inline_max_lines must be >= 0, got %d", s.BatchSpilloverInlineMaxLines))
+	if s.MaxInputTokens < 0 {
+		errs = append(errs, fmt.Sprintf("session.max_input_tokens must be >= 0, got %d", s.MaxInputTokens))
+	}
+	if s.MaxKeptSessions < 0 {
+		errs = append(errs, fmt.Sprintf("session.max_kept_sessions must be >= 0, got %d", s.MaxKeptSessions))
+	}
+	if s.MaxSessionsBytes < 0 {
+		errs = append(errs, fmt.Sprintf("session.max_sessions_bytes must be >= 0, got %d", s.MaxSessionsBytes))
+	}
+	if s.OrphanWorktreeGrace.Std() < 0 {
+		errs = append(errs, fmt.Sprintf("session.orphan_worktree_grace must be >= 0s, got %s", s.OrphanWorktreeGrace.Std()))
 	}
 	return errs
 }
@@ -409,6 +574,9 @@ func validateLensConfig(id string, l *LensConfig) []string {
 	}
 	if !l.SandboxMode.Valid() {
 		errs = append(errs, fmt.Sprintf("lenses.%s.sandbox_mode invalid: %q", id, l.SandboxMode))
+	}
+	if tier := strings.ToLower(strings.TrimSpace(l.Tier)); tier != "" && tier != pricing.TierHeavy && tier != pricing.TierLight {
+		errs = append(errs, fmt.Sprintf("lenses.%s.tier invalid: %q (expected %q or %q)", id, l.Tier, pricing.TierHeavy, pricing.TierLight))
 	}
 	if l.Timeout.Std() <= 0 {
 		errs = append(errs, fmt.Sprintf("lenses.%s.timeout must be > 0, got %s", id, l.Timeout.Std()))
@@ -434,7 +602,9 @@ func applyFile(cfg *Config, filePath string, required bool) error {
 	}
 
 	var patch configPatch
-	if err := yaml.Unmarshal(data, &patch); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&patch); err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("parse config %s: %w", cleanPath, err)
 	}
 
@@ -453,10 +623,140 @@ func mergePatch(cfg *Config, patch *configPatch) {
 		cfg.Concurrency = *patch.Concurrency
 	}
 	mergeSession(&cfg.Session, patch.Session)
+	mergeModels(&cfg.Models, patch.Models)
+	mergeRunners(&cfg.Runners, patch.Runners)
 	mergeLeadReviewer(&cfg.LeadReviewer, patch.LeadReviewer)
 	mergeLenses(cfg.Lenses, patch.Lenses)
 	mergeVerification(&cfg.Verification, patch.Verification)
 	mergeTelemetry(&cfg.Telemetry, patch.Telemetry)
+}
+
+func mergeModels(dst *ModelsConfig, src *modelsConfigPatch) {
+	if src == nil {
+		return
+	}
+	mergeModelTier(&dst.Heavy, src.Heavy, DefaultArchitectureModel)
+	mergeModelTier(&dst.Light, src.Light, DefaultLensModel)
+}
+
+func mergeModelTier(dst *ModelTierConfig, src *modelTierPatch, defaultModel string) {
+	if src == nil {
+		return
+	}
+	prevRunner := dst.Runner
+	dst.Model = ReconcileRunnerModel(ModelPatchInput{
+		PrevRunner: prevRunner,
+		PrevModel:  dst.Model,
+		NewRunner:  src.Runner,
+		NewModel:   src.Model,
+		DefaultFor: defaultModel,
+	})
+	if src.Model != nil {
+		dst.ModelExplicit = true
+	} else if src.Runner != nil && CanonicalRunnerName(*src.Runner) != CanonicalRunnerName(prevRunner) {
+		dst.ModelExplicit = false
+	}
+	if src.Runner != nil {
+		dst.Runner = *src.Runner
+		dst.RunnerExplicit = true
+	}
+	if src.Pricing != nil {
+		pricingCopy := *src.Pricing
+		dst.Pricing = &pricingCopy
+	}
+}
+
+func mergeRunners(dst *RunnersConfig, src *runnersConfigPatch) {
+	if src == nil || src.Claude == nil {
+		return
+	}
+	c := src.Claude
+	if c.Settings != nil {
+		dst.Claude.Settings = *c.Settings
+	}
+	if c.APIKeyEnv != nil {
+		dst.Claude.APIKeyEnv = *c.APIKeyEnv
+	}
+	if c.Env != nil {
+		if dst.Claude.Env == nil {
+			dst.Claude.Env = make(map[string]string, len(c.Env))
+		}
+		maps.Copy(dst.Claude.Env, c.Env)
+	}
+	if c.Bare != nil {
+		dst.Claude.Bare = *c.Bare
+	}
+	if c.MaxConcurrency != nil {
+		dst.Claude.MaxConcurrency = *c.MaxConcurrency
+	}
+}
+
+func applyModelRouting(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+
+	applyLeadModelRouting(cfg)
+	for id := range cfg.Lenses {
+		l := cfg.Lenses[id]
+		routeLensModel(id, &l, &cfg.Models)
+		cfg.Lenses[id] = l
+	}
+}
+
+func applyLeadModelRouting(cfg *Config) {
+	if cfg.LeadReviewer.RunnerExplicit {
+		return
+	}
+	if cfg.LeadReviewer.ModelExplicit {
+		cfg.LeadReviewer.Runner = cfg.Models.Heavy.Runner
+		return
+	}
+	if !cfg.Models.Heavy.RunnerExplicit && !cfg.Models.Heavy.ModelExplicit {
+		return
+	}
+	cfg.LeadReviewer.Runner = cfg.Models.Heavy.Runner
+	cfg.LeadReviewer.Model = cfg.Models.Heavy.Model
+}
+
+func routeLensModel(id string, l *LensConfig, models *ModelsConfig) {
+	if len(l.Command) > 0 && !l.RunnerExplicit && !l.ModelExplicit {
+		// Native command lenses execute their own command and keep no runner model.
+		return
+	}
+	tierName := LensTier(id, l.Tier)
+	tierCfg := models.Light
+	if tierName == pricing.TierHeavy {
+		tierCfg = models.Heavy
+	}
+	explicitTierHeavy := strings.EqualFold(strings.TrimSpace(l.Tier), pricing.TierHeavy)
+	if l.RunnerExplicit {
+		if len(l.Command) == 0 && !l.ModelExplicit && CanonicalRunnerName(l.Runner) == CanonicalRunnerName(tierCfg.Runner) {
+			l.Model = tierCfg.Model
+			l.ConfigModelExplicit = l.ConfigModelExplicit || tierCfg.ModelExplicit
+		}
+		if explicitTierHeavy {
+			l.ConfigModelExplicit = true
+		}
+		return
+	}
+	l.Runner = tierCfg.Runner
+	if !l.ModelExplicit {
+		l.Model = tierCfg.Model
+	}
+	l.ConfigModelExplicit = l.ModelExplicit || tierCfg.ModelExplicit || explicitTierHeavy
+}
+
+// LensTier returns the effective model tier for lens id, honoring an explicit
+// tier override and defaulting architecture to heavy and all others to light.
+func LensTier(id, tier string) string {
+	if normalized := strings.ToLower(strings.TrimSpace(tier)); normalized != "" {
+		return normalized
+	}
+	if id == LensIDArchitecture {
+		return pricing.TierHeavy
+	}
+	return pricing.TierLight
 }
 
 func mergeSession(dst *SessionConfig, src *sessionConfigPatch) {
@@ -478,17 +778,26 @@ func mergeSession(dst *SessionConfig, src *sessionConfigPatch) {
 	if src.StalledFixLimit != nil {
 		dst.StalledFixLimit = *src.StalledFixLimit
 	}
-	if src.BatchMaxFiles != nil {
-		dst.BatchMaxFiles = *src.BatchMaxFiles
+	if src.ShardMaxDiffBytes != nil {
+		dst.ShardMaxDiffBytes = *src.ShardMaxDiffBytes
 	}
-	if src.BatchMaxLines != nil {
-		dst.BatchMaxLines = *src.BatchMaxLines
+	if src.ShardMaxFiles != nil {
+		dst.ShardMaxFiles = *src.ShardMaxFiles
 	}
-	if src.BatchSpilloverInlineMaxLines != nil {
-		dst.BatchSpilloverInlineMaxLines = *src.BatchSpilloverInlineMaxLines
+	if src.MaxInputTokens != nil {
+		dst.MaxInputTokens = *src.MaxInputTokens
 	}
 	if src.KeepRunnerSessions != nil {
 		dst.KeepRunnerSessions = *src.KeepRunnerSessions
+	}
+	if src.MaxKeptSessions != nil {
+		dst.MaxKeptSessions = *src.MaxKeptSessions
+	}
+	if src.MaxSessionsBytes != nil {
+		dst.MaxSessionsBytes = *src.MaxSessionsBytes
+	}
+	if src.OrphanWorktreeGrace != nil {
+		dst.OrphanWorktreeGrace = *src.OrphanWorktreeGrace
 	}
 }
 
@@ -503,18 +812,28 @@ type ModelPatchInput struct {
 	HasCommand bool
 }
 
+// CanonicalRunnerName trims and lowercases name and normalizes RunnerQoderCLI
+// ("qodercli") to RunnerQoder ("qoder").
+func CanonicalRunnerName(name string) string {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	if normalized == RunnerQoderCLI {
+		return RunnerQoder
+	}
+	return normalized
+}
+
 // DefaultLensModelForID returns the built-in DefaultRunner ("agy") model for lens id.
 func DefaultLensModelForID(id string) string {
-	if id == "architecture" {
+	if id == LensIDArchitecture {
 		return DefaultArchitectureModel
 	}
 	return DefaultLensModel
 }
 
-// DefaultModelForRunner returns fallbackModel when runnerName equals DefaultRunner
-// and hasCommand is false, or "" otherwise.
+// DefaultModelForRunner returns fallbackModel when runnerName matches DefaultRunner
+// after canonicalization and hasCommand is false, or "" otherwise.
 func DefaultModelForRunner(runnerName, fallbackModel string, hasCommand bool) string {
-	if !hasCommand && strings.TrimSpace(runnerName) == DefaultRunner {
+	if !hasCommand && CanonicalRunnerName(runnerName) == CanonicalRunnerName(DefaultRunner) {
 		return fallbackModel
 	}
 	return ""
@@ -535,8 +854,8 @@ func ReconcileRunnerModel(in ModelPatchInput) string {
 	if in.HasCommand {
 		return ""
 	}
-	nextRunner := strings.TrimSpace(*in.NewRunner)
-	if nextRunner == strings.TrimSpace(in.PrevRunner) {
+	nextRunner := CanonicalRunnerName(*in.NewRunner)
+	if nextRunner == CanonicalRunnerName(in.PrevRunner) {
 		return in.PrevModel
 	}
 	return DefaultModelForRunner(nextRunner, in.DefaultFor, false)
@@ -546,15 +865,22 @@ func mergeLeadReviewer(dst *LeadReviewerConfig, src *leadReviewerConfigPatch) {
 	if src == nil {
 		return
 	}
+	prevRunner := dst.Runner
 	dst.Model = ReconcileRunnerModel(ModelPatchInput{
-		PrevRunner: dst.Runner,
+		PrevRunner: prevRunner,
 		PrevModel:  dst.Model,
 		NewRunner:  src.Runner,
 		NewModel:   src.Model,
 		DefaultFor: DefaultLeadModel,
 	})
+	if src.Model != nil {
+		dst.ModelExplicit = true
+	} else if src.Runner != nil && CanonicalRunnerName(*src.Runner) != CanonicalRunnerName(prevRunner) {
+		dst.ModelExplicit = false
+	}
 	if src.Runner != nil {
 		dst.Runner = *src.Runner
+		dst.RunnerExplicit = true
 	}
 	if src.Timeout != nil {
 		dst.Timeout = *src.Timeout
@@ -590,6 +916,9 @@ func applyLensPatch(id string, dst *LensConfig, src *lensConfigPatch) {
 	if src.Paths != nil {
 		dst.Paths = append([]string{}, (*src.Paths)...)
 	}
+	if src.Tier != nil {
+		dst.Tier = *src.Tier
+	}
 	if src.Skill != nil {
 		dst.Skill = *src.Skill
 	}
@@ -611,8 +940,9 @@ func applyLensExecutionPatch(id string, dst *LensConfig, src *lensConfigPatch) {
 		dst.Command = append([]string{}, (*src.Command)...)
 	}
 	hasCmd := len(dst.Command) > 0
+	prevRunner := dst.Runner
 	dst.Model = ReconcileRunnerModel(ModelPatchInput{
-		PrevRunner: dst.Runner,
+		PrevRunner: prevRunner,
 		PrevModel:  dst.Model,
 		NewRunner:  src.Runner,
 		NewModel:   src.Model,
@@ -620,8 +950,14 @@ func applyLensExecutionPatch(id string, dst *LensConfig, src *lensConfigPatch) {
 		HadCommand: hadCmd,
 		HasCommand: hasCmd,
 	})
+	if src.Model != nil {
+		dst.ModelExplicit = true
+	} else if (src.Runner != nil && CanonicalRunnerName(*src.Runner) != CanonicalRunnerName(prevRunner)) || (!hadCmd && hasCmd) {
+		dst.ModelExplicit = false
+	}
 	if src.Runner != nil {
 		dst.Runner = *src.Runner
+		dst.RunnerExplicit = true
 	}
 }
 

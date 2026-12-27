@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **载体与命名** | 最新稳定版 **Go 1.27**（`CGO_ENABLED=0` 纯静态单二进制 **`cr`**）+ 版本解耦薄 Stub Skill **`/cr`**（默认与现有 `/code-review` 并存） | [ADR-0001](./adr/0001-cli-engine-with-thin-skill-adapters.md)、[ADR-0006](./adr/0006-go-static-binary-with-decoupled-skill-stub.md) |
 | **进程驱动拓扑** | 本地 Pre-PR 闭环中由当前交互的 **Author Agent** 调用有状态 CLI（`cr start` / `cr reply`）主控循环；评审侧在严格只读的独立子进程中运行 | [ADR-0001](./adr/0001-cli-engine-with-thin-skill-adapters.md)、[ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
-| **多视角组合模型** | 首轮并行隔离运行多个只读 **Review Lens**（默认使用构建期静态去壳锁定的内置 `vendored` 快照；支持 `<CR_HOME>/lenses/<id>.md` 以及正交的显式 `skill` / `command` 挂载外部 Skill 或原生/自定义 CLI 命令）；透镜原生产出 Markdown 报告，由有状态 **Lead Reviewer** 按“本仓优先”归一化仲裁并主导第 2..N 轮复核 | [ADR-0002](./adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)、[ADR-0007](./adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md) |
+| **多视角组合模型** | 首轮按内部 `64 KiB` **Review Shard** 并发隔离运行只读 **Review Lens**（严格保持 `1 Review Lens = 1 Skill`，默认使用内置 `vendored` 快照；纯文档分片跳过纯代码透镜；全局单实例运行 `spec`、单沙箱 `verification` 与按 `160 KiB` 自适应并发切分的 Carbon `architecture`）；透镜原生产出 Markdown 报告，由**账本驱动的无状态 Lead Reviewer**（Round 1 `gemini-4-carbon-medium`；Round 2..N 按结构化风险在 `gemini-helium-high / gemini-4-carbon-medium / gemini-4-carbon-high` 间动态路由）归一化仲裁并主导第 2..N 轮复核 | [ADR-0009](./adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md)、[ADR-0007](./adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md) |
 | **执行后端与异构互审** | 统一 `Runner` 接口优先封装本机无头只读 Agent CLI（首期原生支持 `agy` 与 `codex`，预留 `claude` 与 HTTP API），支持按角色配置异构模型对抗互审 | [ADR-0005](./adr/0005-agent-cli-runners-over-direct-llm-sdks.md) |
 | **5+ 轮渐进收敛控制** | 私有临时索引（`git write-tree`）无侵入轮次快照；第 2..N 轮执行**增量复核锁定**防“挤牙膏”；以**单点停滞**（而非低总轮数）触发 **Escalation**，辅以 12 轮全局兜底 | [ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
 | **双层领域知识与沉淀** | 正式 Git 追踪文档与确定性检查为唯一真相源；对被审仓库 **100% 物理零写入**，全部运行态与本地判例缓冲池收口至 `~/.cr/`（`CR_HOME`，经 Go 1.27 `*os.Root` + `go/ast` 硬锁）；`unpromoted_precedents` 告警推动固化进正式文档/Linter 后经 `cr learn rm` 清理 | [ADR-0003](./adr/0003-git-tracked-canonical-docs-and-scoped-precedents.md)、[ADR-0008](./adr/0008-strict-repo-read-only-and-user-home-state-dir.md) |
@@ -49,9 +49,9 @@
 │    ├─ 单点停滞检测器 (Per-Finding Stall ──▶ Escalation)                     │
 │    └─ 终态归因记录器 (Finding / Lens / Precedent 命中与采纳账本)            │
 │                                                                             │
-│  [4. 可插拔只读执行池 Runner Pool (agy / codex / claude / api)]             │
-│    ├─ Round 1 并行隔离进程: [spec][standards][correctness][simplify][verify*]│
-│    └─ Round 1..N 有状态进程: [Lead Reviewer] (冲突仲裁 + 增量复核)          │
+│  [4. 可插拔只读执行池 Runner Pool (agy / codex / qoder / api)]             │
+│    ├─ Round 1 并发分片透镜 + 全局 spec/arch/verify (Wave Sweep, 并发度 10)  │
+│    └─ Round 1..N 账本驱动无状态 [Lead Reviewer] (零 --resume 历史重放)      │
 └─────────────────────────────────────┬───────────────────────────────────────┘
                                       │ 仅在 Escalation 裁决或确认候选 Precedent 时介入
                                       ▼
@@ -114,7 +114,7 @@
 
 #### 支撑 5+ 轮健康迭代的三道护栏
 
-1. **增量复核锁定（Delta Scope Lock，防“挤牙膏”）**：第 2..N 轮由有状态的 **Lead Reviewer** 复核存量未关闭 **Finding**；**仅允许针对 `Round Delta Diff` 新引入或新暴露的改动行（或 `is_downstream_breakage: true` 的直接下游调用点）新增 `blocking` 或符合高价值准入标准的 `advisory` Finding**，严禁在第一轮已存在且后续未触碰的旧代码行上马后炮追加任何新 **Finding**。
+1. **增量复核锁定（Delta Scope Lock，防“挤牙膏”）**：第 2..N 轮由基于持久化 `Finding` 账本的**无状态 Lead Reviewer**（折叠已 `fixed` 项为单行回归锚点、无损保留未闭环项原文与 `Round Delta Diff`）复核存量未关闭 **Finding**；**仅允许针对 `Round Delta Diff` 新引入或新暴露的改动行（或 `is_downstream_breakage: true` 的直接下游调用点）新增 `blocking` 或符合高价值准入标准的 `advisory` Finding**，严禁在第一轮已存在且后续未触碰的旧代码行上马后炮追加任何新 **Finding**。
 2. **重度改写终审校验**：若多轮累计增量修改行数相对首轮 `Net Diff` 超过显著比例（如 `> 40%`），在所有存量 `Blocking` 项清零准备返回 `APPROVED` 前，自动对最终 `Net Diff` 补跑一次轻量终审校验，防止后期大改漏网。
 3. **单点停滞熔断（Per-Finding Stall Breaker）**：只要每轮未关闭 `Blocking` 项在减少或修复有实质推进，会话可持续运行 5～10 轮以上；一旦**同一条 `Finding`** 满足以下任一条件，立即触发 **Escalation** 移交人类：
    - 连续 **2 次** **Rebuttal** 被 **Lead Reviewer** 驳回；
@@ -142,7 +142,8 @@
     ├── stats/                      # 本地零外发 events.jsonl 与 outcomes.jsonl (+ .1 备份)
     └── worktrees/<wt-hash8>/       # 按 worktree 隔离并发会话与互斥锁
         ├── workspace.lock
-        └── sessions/<session-id>/  # session.json、round-<k>.patch、delta.patch 与 tmp.index
+        ├── wave_checkpoint/        # 单一 TreeSHA 绑定检查点（仅救同快照超时/中断重跑）
+        └── sessions/<session-id>/  # session.json、round-<k>.patch、delta.patch、shard patch 与 tmp.index
 ```
 
 #### `Precedent` 文件契约示例（`~/.cr/repos/<repo-slug>-<hash8>/precedents/hot-path-manual-sql.md`）
@@ -172,15 +173,19 @@ type RunRequest struct {
     ReadOnlyDirs []string        // 通过 --add-dir 只读挂载的透镜 references/ 资产目录、伴生原则目录与会话补丁目录
     Prompt       string          // 组装完毕的 <cr_context> / 评审上下文与指令（经 stdin 传递）
     JSONSchema   json.RawMessage // 可选：Lead Reviewer 强制结构化 Schema；Review Lens 允许原生 Markdown 输出
-    ResumeToken  string          // 可选：Lead Reviewer 跨轮会话恢复标识
+    ResumeToken  string          // 可选：Runner 通用会话恢复标识（按 ADR-0009 Lead Reviewer 恒为空）
     Model        string          // 可选：覆盖指定模型
+    MaxTurns     int             // 可选：防失控轮次硬上限（0 = 不限；当前仅 claude 映射为 --max-turns，其余 Runner 忽略）
     Timeout      time.Duration
 }
 ```
 
-- **`agy` Runner**：调用 `agy -p --mode plan --sandbox --disable-slash-commands --output-format json --json-schema <file>`，并通过 `--conversation <id>` 原生支撑 **Lead Reviewer** 跨轮状态保持与 `--model` 模型切换。
+- **`agy` Runner**：调用 `agy -p= --input-format stream-json --output-format stream-json --mode plan --sandbox --model <model>`（`ephemeral-worktree-exec` 实证沙箱使用 `--mode auto --sandbox`）；在 [ADR-0009](./adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md) 下 **Lead Reviewer** 采用无状态单轮 `Ephemeral: true` 调用（`ResumeToken: ""`，零 `--conversation` / `--resume` 历史重放），`RunRequest.ResumeToken` 字段仅保留为通用 `Runner` 接口可选能力。
 - **`codex` Runner**：调用 `codex exec` 无头只读沙箱与结构化 Schema 输出。
-- **异构对抗配置**：默认支持在宿主用一种工具/模型编码时，在 `~/.cr/config.yaml`（或通过 `cr --config <path>` / `CR_CONFIG` 显式指定的配置文件）中指定另一工具或模型承担 **Review Lens** 与 **Lead Reviewer**，打破同源模型盲区。
+- **`qoder` Runner**：调用 `qodercli`（回退 `qoder`）无头只读工具硬锁与 `--strict-mcp-config` 隔离执行；`ephemeral-worktree-exec` 因缺乏原生 OS 沙箱 Fail-Closed 返回 `ErrSandboxUnavailable`。
+- **`claude` Runner**：调用 `claude -p --output-format json`（使用 `cmd.Dir`、`--model`、`--permission-mode dontAsk`、`--permission-prompts none`、`--strict-mcp-config`、`--disable-slash-commands`、`--no-chrome`）；`repo-read-only` 锁定 `Read,Grep,Glob`，`ephemeral-worktree-exec` 禁用进程内 `Write`/`Edit` 并通过 `--settings` 强制开启子命令 `Bash` OS 内核沙箱（Seatbelt/`bwrap`，`failIfUnavailable: true`、`allowUnsandboxedCommands: false`、禁外网放回环）。
+- **`models: { heavy, light }` 异构路由与内部推理调度**：遵循 [ADR-0010](./adr/0010-heavy-light-model-tiers-and-prefix-aligned-shard-inlining.md)，`models.heavy` 默认承载 `architecture` 与 **Lead Reviewer**（`< 64k` 上下文窗口直接 Fail-Fast 报错拒跑），`models.light` 默认承载其余 `6` 路 **Review Lens**；支持在 `~/.cr/config.yaml`（或通过 `cr --config <path>` / `CR_CONFIG` 显式指定的配置文件）与 `runners.claude` 端点隔离中自由组合异构后端打破同源盲区，推理等级与单向窗口下钳均由程序内部决策。
+- **Shard Context Pack 与分类轮次上限**：遵循 [ADR-0011](./adr/0011-deterministic-shard-context-pack-over-runtime-exploration.md)，每个 **Review Shard** 在调用模型前由 `internal/ctxpack` 从本轮 `TreeSHA` 确定性预编译带 `-`/`+` 标记的外围作用域（R0）、契约类变更的 1-hop 调用点（R1）与删除文件骨架，在单一共享预算内按“保底 + 共享池 + 轮转升级”分配，未展开项以 `<cr_unexpanded>` 显式告知；同分片全部透镜共享同一前缀。`claude` 按“透镜类别 × Pack 是否完整”施加 `--max-turns` 防失控上限，触顶后走零工具单轮收尾重试（Spec 20，设计论证见 [token-and-cost-optimization.md](./token-and-cost-optimization.md)）。
 
 ---
 
@@ -193,7 +198,7 @@ type RunRequest struct {
 ├── GLOSSARY.md
 ├── docs/
 │   ├── architecture-blueprint.md
-│   └── adr/0001..0008.md
+│   └── adr/0001..0010.md           # 0002 已由 0009 替代
 ├── cmd/cr/                         # CLI 入口
 ├── internal/
 │   ├── cli/                        # 子命令参数解析与终端/JSON 输出渲染
@@ -203,7 +208,7 @@ type RunRequest struct {
 │   ├── memory/                     # 规范层文档发现、Precedent 路径匹配与候选/缓冲管理
 │   ├── lens/                       # 原版 SKILL.md 三级挂载器、非交互信封、构建期 Vendored 快照与并行调度器
 │   ├── reviewer/                   # Lead Reviewer 冲突消解、分级门禁与增量复核编排
-│   ├── runner/                     # Runner 接口及 agy / codex (/ claude) 驱动实现
+│   ├── runner/                     # Runner 接口及 agy / codex / qoder / claude 驱动实现
 │   ├── telemetry/                  # 本地零外发遥测事件流、终态归因与 cr stats 聚合
 │   ├── upgrade/                    # 纯 stdlib SHA-256 校验原子自升级
 │   └── eval/                       # 黄金样本与多轮对抗剧本评测跑分器

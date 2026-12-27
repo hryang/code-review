@@ -31,12 +31,12 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Session.StalledFixLimit != 3 {
 		t.Fatalf("StalledFixLimit = %d, want 3", cfg.Session.StalledFixLimit)
 	}
-	if cfg.Session.BatchMaxFiles != 20 || cfg.Session.BatchMaxLines != 1200 || cfg.Session.BatchSpilloverInlineMaxLines != 200 {
-		t.Fatalf("unexpected batch defaults: files=%d lines=%d spillover=%d",
-			cfg.Session.BatchMaxFiles, cfg.Session.BatchMaxLines, cfg.Session.BatchSpilloverInlineMaxLines)
+	if cfg.Session.ShardMaxDiffBytes != 65536 || cfg.Session.ShardMaxFiles != 45 || cfg.Session.MaxInputTokens != 0 {
+		t.Fatalf("unexpected shard defaults: bytes=%d files=%d max_tokens=%d",
+			cfg.Session.ShardMaxDiffBytes, cfg.Session.ShardMaxFiles, cfg.Session.MaxInputTokens)
 	}
-	if cfg.Concurrency != len(cfg.Lenses) || cfg.Concurrency != 7 {
-		t.Fatalf("Concurrency = %d, want len(cfg.Lenses) = %d (7)", cfg.Concurrency, len(cfg.Lenses))
+	if cfg.Concurrency != DefaultConcurrency || DefaultConcurrency != 10 {
+		t.Fatalf("Concurrency = %d, want DefaultConcurrency (10)", cfg.Concurrency)
 	}
 	if cfg.LeadReviewer.Runner != "agy" || cfg.LeadReviewer.Model != DefaultLeadModel || cfg.LeadReviewer.Timeout.Std() != 600*time.Second {
 		t.Fatalf("unexpected LeadReviewer defaults: %+v", cfg.LeadReviewer)
@@ -247,9 +247,9 @@ func TestConfigValidate(t *testing.T) {
 		cfg.Session.MaxUntrackedFileBytes = 0
 		cfg.Session.RebuttalRejectLimit = 0
 		cfg.Session.StalledFixLimit = 0
-		cfg.Session.BatchMaxFiles = 0
-		cfg.Session.BatchMaxLines = -1
-		cfg.Session.BatchSpilloverInlineMaxLines = -1
+		cfg.Session.ShardMaxDiffBytes = 0
+		cfg.Session.ShardMaxFiles = -1
+		cfg.Session.MaxInputTokens = -1
 		cfg.LeadReviewer.Runner = "  "
 		cfg.LeadReviewer.Timeout = 0
 		cfg.Verification.Timeout = 0
@@ -276,9 +276,9 @@ func TestConfigValidate(t *testing.T) {
 			"session.max_untracked_file_bytes must be > 0",
 			"session.rebuttal_reject_limit must be > 0",
 			"session.stalled_fix_limit must be > 0",
-			"session.batch_max_files must be >= 1",
-			"session.batch_max_lines must be >= 1",
-			"session.batch_spillover_inline_max_lines must be >= 0",
+			"session.shard_max_diff_bytes must be > 0",
+			"session.shard_max_files must be > 0",
+			"session.max_input_tokens must be >= 0",
 			"concurrency must be > 0",
 			"lead_reviewer.runner must not be empty",
 			"lead_reviewer.timeout must be > 0",
@@ -323,6 +323,86 @@ func TestKeepRunnerSessionsDefaultAndOverride(t *testing.T) {
 	}
 	if !loaded.Session.KeepRunnerSessions {
 		t.Fatal("expected Session.KeepRunnerSessions true when overridden in config.yaml")
+	}
+}
+
+func TestSessionRetentionConfigDefaultsOverridesAndValidation(t *testing.T) {
+	t.Setenv("CR_CONFIG", "")
+
+	def := Default()
+	if def.Session.MaxKeptSessions != 20 {
+		t.Fatalf("MaxKeptSessions = %d, want 20", def.Session.MaxKeptSessions)
+	}
+	if def.Session.MaxSessionsBytes != 64*1024*1024 {
+		t.Fatalf("MaxSessionsBytes = %d, want %d", def.Session.MaxSessionsBytes, int64(64*1024*1024))
+	}
+	if def.Session.OrphanWorktreeGrace.Std() != 168*time.Hour {
+		t.Fatalf("OrphanWorktreeGrace = %s, want 168h0m0s", def.Session.OrphanWorktreeGrace.Std())
+	}
+
+	crHome := t.TempDir()
+	writeTestFile(t, filepath.Join(crHome, "config.yaml"), `
+session:
+  max_kept_sessions: 0
+  max_sessions_bytes: 0
+  orphan_worktree_grace: 0s
+`)
+	loaded, err := Load(LoadOptions{CRHome: crHome})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Session.MaxKeptSessions != 0 {
+		t.Errorf("MaxKeptSessions = %d, want 0", loaded.Session.MaxKeptSessions)
+	}
+	if loaded.Session.MaxSessionsBytes != 0 {
+		t.Errorf("MaxSessionsBytes = %d, want 0", loaded.Session.MaxSessionsBytes)
+	}
+	if loaded.Session.OrphanWorktreeGrace.Std() != 0 {
+		t.Errorf("OrphanWorktreeGrace = %s, want 0s", loaded.Session.OrphanWorktreeGrace.Std())
+	}
+	if loaded.Session.KeepRunnerSessions {
+		t.Errorf("KeepRunnerSessions changed unexpectedly to true")
+	}
+	if errs := loaded.Validate(); len(errs) != 0 {
+		t.Fatalf("expected 0 validation errors for explicit zero overrides, got %v", errs)
+	}
+
+	keepTrueHome := t.TempDir()
+	writeTestFile(t, filepath.Join(keepTrueHome, "config.yaml"), `
+session:
+  keep_runner_sessions: true
+  max_kept_sessions: 0
+  max_sessions_bytes: 0
+  orphan_worktree_grace: 0s
+`)
+	loadedKeep, err := Load(LoadOptions{CRHome: keepTrueHome})
+	if err != nil {
+		t.Fatalf("Load keepTrueHome: %v", err)
+	}
+	if !loadedKeep.Session.KeepRunnerSessions {
+		t.Errorf("KeepRunnerSessions = false, want true preserved")
+	}
+	if loadedKeep.Session.MaxKeptSessions != 0 || loadedKeep.Session.MaxSessionsBytes != 0 || loadedKeep.Session.OrphanWorktreeGrace.Std() != 0 {
+		t.Errorf("expected zero retention overrides with keep_runner_sessions=true, got %+v", loadedKeep.Session)
+	}
+
+	bad := Default()
+	bad.Session.MaxKeptSessions = -1
+	bad.Session.MaxSessionsBytes = -10
+	bad.Session.OrphanWorktreeGrace = Duration(-time.Minute)
+	errs := bad.Validate()
+	wantSubs := []string{
+		"session.max_kept_sessions must be >= 0, got -1",
+		"session.max_sessions_bytes must be >= 0, got -10",
+		"session.orphan_worktree_grace must be >= 0s, got -1m0s",
+	}
+	if len(errs) != len(wantSubs) {
+		t.Fatalf("got %d validation errors %v, want %d", len(errs), errs, len(wantSubs))
+	}
+	for i, want := range wantSubs {
+		if !strings.Contains(errs[i], want) {
+			t.Errorf("errs[%d] = %q, want substring %q", i, errs[i], want)
+		}
 	}
 }
 
@@ -447,4 +527,85 @@ func TestRunnerAwareModelDefaultsAndOverrides(t *testing.T) {
 			t.Fatalf("ReconcileRunnerModel() = %q, want gemini-helium-xhigh", got)
 		}
 	})
+}
+
+func TestCanonicalRunnerNameAndQoderModelReconciliation(t *testing.T) {
+	t.Setenv("CR_CONFIG", "")
+
+	canonCases := []struct {
+		in   string
+		want string
+	}{
+		{in: "qoder", want: RunnerQoder},
+		{in: "  QODER  ", want: RunnerQoder},
+		{in: "qodercli", want: RunnerQoder},
+		{in: " QoderCLI ", want: RunnerQoder},
+		{in: " AGY ", want: "agy"},
+		{in: "Codex", want: "codex"},
+	}
+	for _, tc := range canonCases {
+		if got := CanonicalRunnerName(tc.in); got != tc.want {
+			t.Errorf("CanonicalRunnerName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if got := DefaultModelForRunner("qoder", DefaultLeadModel, false); got != "" {
+		t.Errorf("DefaultModelForRunner(qoder) = %q, want empty", got)
+	}
+	if got := DefaultModelForRunner("qodercli", DefaultLensModel, false); got != "" {
+		t.Errorf("DefaultModelForRunner(qodercli) = %q, want empty", got)
+	}
+	if got := DefaultModelForRunner("  AGY ", DefaultLeadModel, false); got != DefaultLeadModel {
+		t.Errorf("DefaultModelForRunner(AGY) = %q, want %q", got, DefaultLeadModel)
+	}
+
+	aliasCLI := RunnerQoderCLI
+	if got := ReconcileRunnerModel(ModelPatchInput{
+		PrevRunner: RunnerQoder,
+		PrevModel:  "qoder-pro",
+		NewRunner:  &aliasCLI,
+		DefaultFor: DefaultLeadModel,
+	}); got != "qoder-pro" {
+		t.Errorf("qoder -> qodercli dropped explicit model: got %q", got)
+	}
+
+	aliasCanonical := RunnerQoder
+	if got := ReconcileRunnerModel(ModelPatchInput{
+		PrevRunner: RunnerQoderCLI,
+		PrevModel:  "qoder-fast",
+		NewRunner:  &aliasCanonical,
+		DefaultFor: DefaultLensModel,
+	}); got != "qoder-fast" {
+		t.Errorf("qodercli -> qoder dropped explicit model: got %q", got)
+	}
+
+	crHome := t.TempDir()
+	writeTestFile(t, filepath.Join(crHome, "config.yaml"), `
+lead_reviewer:
+  runner: qoder
+lenses:
+  spec:
+    runner: qodercli
+  architecture:
+    runner: qoder
+  security:
+    runner: qoder
+    model: qoder-security-v1
+`)
+	cfg, err := Load(LoadOptions{CRHome: crHome})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LeadReviewer.Runner != RunnerQoder || cfg.LeadReviewer.Model != "" {
+		t.Errorf("LeadReviewer = %+v, want qoder with cleared model", cfg.LeadReviewer)
+	}
+	if got := cfg.Lenses["spec"].Model; got != "" {
+		t.Errorf("spec.Model = %q, want empty", got)
+	}
+	if got := cfg.Lenses["architecture"].Model; got != "" {
+		t.Errorf("architecture.Model = %q, want empty", got)
+	}
+	if got := cfg.Lenses["security"].Model; got != "qoder-security-v1" {
+		t.Errorf("security.Model = %q, want qoder-security-v1", got)
+	}
 }

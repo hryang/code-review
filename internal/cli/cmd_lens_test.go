@@ -155,6 +155,114 @@ func TestLensListJSONAndText(t *testing.T) {
 		if !strings.Contains(stderr.String(), "missing-review") {
 			t.Errorf("expected missing skill error message, got %q", stderr.String())
 		}
+		for _, wantPath := range []string{
+			".agents/skills/missing-review/SKILL.md",
+			".qoder/skills/missing-review/SKILL.md",
+			"~/.agents/skills/missing-review/SKILL.md",
+			"~/.qoder/skills/missing-review/SKILL.md",
+		} {
+			if !strings.Contains(stderr.String(), wantPath) {
+				t.Errorf("expected missing skill error to list %q, got %q", wantPath, stderr.String())
+			}
+		}
+	})
+
+	t.Run("qoder skills discovery and precedence", func(t *testing.T) {
+		repoRoot := t.TempDir()
+		homeDir := t.TempDir()
+		crHome := t.TempDir()
+
+		writeSkill := func(path, content string) {
+			t.Helper()
+			if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+				t.Fatalf("mkdir %s: %v", path, err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatalf("write %s: %v", path, err)
+			}
+		}
+
+		// Home .qoder/skills resolves as external; repo .qoder/skills resolves as repo and loads companion.
+		homeQoderPath := filepath.Join(homeDir, ".qoder", "skills", "home-qoder-skill", "SKILL.md")
+		writeSkill(homeQoderPath, "---\nname: home-qoder-skill\n---\nHome Qoder Review.\n")
+
+		repoQoderPath := filepath.Join(repoRoot, ".qoder", "skills", "interrogate", "SKILL.md")
+		repoQoderCompPath := filepath.Join(repoRoot, ".qoder", "skills", "principle-prove-it-works", "SKILL.md")
+		writeSkill(repoQoderPath, "---\nname: interrogate\n---\nSpawn each adversary as a general-purpose subagent.\n")
+		writeSkill(repoQoderCompPath, "---\nname: principle-prove-it-works\n---\nProve it.\n")
+
+		// Full precedence test for "layered-skill": populate all 4 tiers and verify winner.
+		tier4 := filepath.Join(homeDir, ".qoder", "skills", "layered-skill", "SKILL.md")
+		tier3 := filepath.Join(homeDir, ".agents", "skills", "layered-skill", "SKILL.md")
+		tier2 := filepath.Join(repoRoot, ".qoder", "skills", "layered-skill", "SKILL.md")
+		tier1 := filepath.Join(repoRoot, ".agents", "skills", "layered-skill", "SKILL.md")
+		writeSkill(tier4, "# tier 4\n")
+
+		cfgPath := filepath.Join(crHome, "config.yaml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+			t.Fatalf("mkdir config dir: %v", err)
+		}
+		cfgYAML := "lenses:\n" +
+			"  correctness:\n    skill: home-qoder-skill\n" +
+			"  verification:\n    skill: interrogate\n" +
+			"  standards:\n    skill: layered-skill\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+
+		deps := Dependencies{WorkDir: repoRoot, HomeDir: homeDir, CRHome: crHome}
+		listItem := func(id string) protocol.LensListItem {
+			t.Helper()
+			var stdout, stderr bytes.Buffer
+			code := Execute(ctx, []string{"lens", "list", "--json"}, nil, &stdout, &stderr, deps)
+			if code != protocol.ExitApproved {
+				t.Fatalf("lens list exit = %d, want 0; stderr=%s", code, stderr.String())
+			}
+			var env protocol.LensListEnvelope
+			if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+				t.Fatalf("invalid json: %v\nraw: %s", err, stdout.String())
+			}
+			for i := range env.Lenses {
+				if env.Lenses[i].ID == id {
+					return env.Lenses[i]
+				}
+			}
+			t.Fatalf("missing lens %q in envelope", id)
+			return protocol.LensListItem{}
+		}
+
+		corr := listItem("correctness")
+		if corr.ResolvedSource != protocol.LensResolvedExternal || corr.OriginPath != homeQoderPath {
+			t.Errorf("correctness got (%q, %q), want (external, %q)", corr.ResolvedSource, corr.OriginPath, homeQoderPath)
+		}
+		ver := listItem("verification")
+		if ver.ResolvedSource != protocol.LensResolvedRepo || ver.OriginPath != repoQoderPath {
+			t.Errorf("verification got (%q, %q), want (repo, %q)", ver.ResolvedSource, ver.OriginPath, repoQoderPath)
+		}
+		if len(ver.CompatibilityWarnings) == 0 || ver.CompatibilityWarnings[0].Code != lens.CompatNestedSubagentSpawn {
+			t.Errorf("verification warnings = %+v, want %s", ver.CompatibilityWarnings, lens.CompatNestedSubagentSpawn)
+		}
+
+		// Step through precedence: tier4 -> tier3 -> tier2 -> tier1.
+		std := listItem("standards")
+		if std.ResolvedSource != protocol.LensResolvedExternal || std.OriginPath != tier4 {
+			t.Errorf("tier4 got (%q, %q), want (external, %q)", std.ResolvedSource, std.OriginPath, tier4)
+		}
+		writeSkill(tier3, "# tier 3\n")
+		std = listItem("standards")
+		if std.ResolvedSource != protocol.LensResolvedExternal || std.OriginPath != tier3 {
+			t.Errorf("tier3 got (%q, %q), want (external, %q)", std.ResolvedSource, std.OriginPath, tier3)
+		}
+		writeSkill(tier2, "# tier 2\n")
+		std = listItem("standards")
+		if std.ResolvedSource != protocol.LensResolvedRepo || std.OriginPath != tier2 {
+			t.Errorf("tier2 got (%q, %q), want (repo, %q)", std.ResolvedSource, std.OriginPath, tier2)
+		}
+		writeSkill(tier1, "# tier 1\n")
+		std = listItem("standards")
+		if std.ResolvedSource != protocol.LensResolvedRepo || std.OriginPath != tier1 {
+			t.Errorf("tier1 got (%q, %q), want (repo, %q)", std.ResolvedSource, std.OriginPath, tier1)
+		}
 	})
 
 	t.Run("help and error cases", func(t *testing.T) {

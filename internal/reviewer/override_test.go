@@ -234,8 +234,8 @@ func TestBuildLensPromptExposesAssetDirsAndCompanionPrinciples(t *testing.T) {
 			RepoRoot:     f.RepoDir,
 			SessionID:    "sess_asset_dirs",
 			BaseRef:      "HEAD~1",
-			NetDiff:      "diff --git a/docs/specs/new-design.md b/docs/specs/new-design.md\n@@ -1,4 +1,4 @@\n-Never drop writes.\n+Never drop committed writes.\n",
-			ChangedFiles: []string{"docs/specs/new-design.md"},
+			NetDiff:      "diff --git a/docs/specs/new-design.md b/docs/specs/new-design.md\n@@ -1,4 +1,4 @@\n-Never drop writes.\n+Never drop committed writes.\n" + "diff --git a/pkg/a/a.go b/pkg/a/a.go\n@@ -1 +1 @@\n+package a\n",
+			ChangedFiles: []string{"docs/specs/new-design.md", "pkg/a/a.go"},
 		})
 		if err != nil {
 			t.Fatalf("StartRound1 failed: %v", err)

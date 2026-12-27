@@ -11,7 +11,6 @@ import (
 
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
-	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
 )
@@ -66,12 +65,16 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 	}
 	defer senv.close()
 
-	state, err := loadTargetSession(senv.stateRoot, opts.SessionID)
+	state, err := loadTargetSession(senv.stateRoot, opts.SessionID, opts.Stderr)
 	if err != nil {
 		return ResolveResult{}, err
 	}
 	if state.SessionStatus != protocol.SessionStatusEscalated {
 		return ResolveResult{}, fmt.Errorf("session %s is %s; resolve requires ESCALATED session", state.SessionID, state.SessionStatus)
+	}
+	if strings.TrimSpace(opts.FindingID) == "" && state.EscalationReason != nil &&
+		*state.EscalationReason == protocol.EscalationReasonTokenBudgetExceeded {
+		return resolveSessionLevelTokenBudget(ctx, &senv, state, nowFn)
 	}
 
 	finding, err := findEscalatedFinding(state, opts.FindingID)
@@ -89,14 +92,6 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 	state.UpdatedAt = now
 
 	var retired []string
-	if isBatchActive(state) {
-		var batchRetired []string
-		batchRetired, err = persistResolveBatchCoverage(ctx, senv.stateRoot, root, state, senv.cfg.Session.KeepRunnerSessions, now)
-		if err != nil {
-			return ResolveResult{}, err
-		}
-		retired = append(retired, batchRetired...)
-	}
 	if state.SessionStatus == protocol.SessionStatusApproved {
 		retired = append(retired, state.DrainRunnerConversations(senv.cfg.Session.KeepRunnerSessions)...)
 	}
@@ -120,6 +115,25 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 		Envelope:       ToEnvelope(state),
 		PromotionHints: hints,
 	}, nil
+}
+
+func resolveSessionLevelTokenBudget(_ context.Context, senv *lockedSessionEnv, state *State, nowFn func() time.Time) (ResolveResult, error) {
+	now := nowFn().UTC()
+	state.CumulativeInputTokens = 0
+	state.EscalationReason = nil
+	finalizeResolveState(state)
+	state.UpdatedAt = now
+	if err := Save(senv.stateRoot, state); err != nil {
+		return ResolveResult{}, err
+	}
+	senv.rec.RecordRoundLifecycle(state.SessionID, state.Round, &telemetry.RoundLifecyclePayload{
+		Phase:             telemetry.PhaseResolve,
+		ResolvedSpecFound: state.ResolvedSpecPath != "",
+	})
+	if state.SessionStatus == protocol.SessionStatusApproved {
+		senv.rec.RecordOutcome(BuildOutcome(state, now))
+	}
+	return ResolveResult{Envelope: ToEnvelope(state)}, nil
 }
 
 // DraftCandidateFromNomination drafts a candidate Precedent under CR_HOME candidates/
@@ -155,41 +169,9 @@ func DraftCandidateFromNomination(stateRoot *statefs.RepoRoot, nom protocol.Lead
 	}, nil
 }
 
-func persistResolveBatchCoverage(ctx context.Context, stateRoot *statefs.RepoRoot, root string, state *State, keepRunnerSessions bool, now time.Time) ([]string, error) {
-	cov, covWarns := LoadBatchCoverage(stateRoot, now)
-	state.Warnings = append(state.Warnings, covWarns...)
-	baseBlobs, err := snapshot.TreeBlobs(ctx, root, state.BaseTreeSHA)
-	if err != nil {
-		return nil, err
-	}
-	counts := ComputeCounts(state.Findings)
-	cleared := counts.BlockingEscalated == 0 && counts.BlockingOpen == 0
-	if cleared && state.Batch.Phase == protocol.BatchPhasePackageBatch {
-		treeBlobs, tbErr := snapshot.TreeBlobs(ctx, root, state.TreeSHA)
-		if tbErr != nil {
-			return nil, tbErr
-		}
-		advanceFilesToCurBlobs(&cov, state.Batch.BatchFiles, baseBlobs, treeBlobs, state.BatchArchBlobs)
-	}
-	recordDigestFromFindings(&cov, state, nil, baseBlobs)
-	var retired []string
-	if cleared {
-		if state.Batch.Phase == protocol.BatchPhasePackageBatch {
-			recordArchDigestFromFindings(&cov, state, baseBlobs)
-		}
-		retired = state.RetireResumeToken(keepRunnerSessions)
-		state.Batch.PendingAdvance = true
-		state.SessionStatus = protocol.SessionStatusActive
-		state.ExitCode = protocol.ExitChangesRequested
-		state.EscalationReason = nil
-		state.NextActionHint = pendingAdvanceHint(state.SessionID)
-	}
-	return retired, persistBatchCheckpoint(stateRoot, state, &cov, now, nil)
-}
-
-func loadTargetSession(stateRoot *statefs.RepoRoot, sessionID string) (*State, error) {
+func loadTargetSession(stateRoot *statefs.RepoRoot, sessionID string, stderr io.Writer) (*State, error) {
 	if strings.TrimSpace(sessionID) == "" {
-		return LoadLatest(stateRoot)
+		return LoadLatestWithDiag(stateRoot, stderr)
 	}
 	return Load(stateRoot, strings.TrimSpace(sessionID))
 }

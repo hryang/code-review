@@ -99,5 +99,5 @@
 
 ## Further Notes
 
-- 本规格直接落实 [ADR-0002](../../adr/0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)、[ADR-0005](../../adr/0005-agent-cli-runners-over-direct-llm-sdks.md) 与 [ADR-0007](../../adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md)，并与 [Spec 05](../05-builtin-sota-lens-contracts/spec.md) 配套组成完整的多透镜执行层设计。
+- 本规格直接落实 [ADR-0009](../../adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md)、[ADR-0005](../../adr/0005-agent-cli-runners-over-direct-llm-sdks.md) 与 [ADR-0007](../../adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md)，并与 [Spec 05](../05-builtin-sota-lens-contracts/spec.md) 配套组成完整的多透镜执行层设计。
 - 随二进制内置的所有上游开源 `SKILL.md` 快照必须在仓库内置目录中完整保留各自上游项目的原始版权声明、许可证文件与来源 Commit 记录。

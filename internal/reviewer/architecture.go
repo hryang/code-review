@@ -15,7 +15,6 @@ import (
 const (
 	lensIDArchitecture         = "architecture"
 	archSubstantialRewriteMin  = 80
-	archDocLargeDeltaMin       = 25
 	archTopologyMinPackages    = 3
 	signalDesignDocChange      = "design_doc_change"
 	signalTopologyOrManifest   = "topology_or_manifest_change"
@@ -23,29 +22,6 @@ const (
 	signalSubstantialRewrite   = "substantial_code_rewrite"
 	archExplicitConfigFallback = "explicit_config"
 )
-
-var designDocMarkers = []string{
-	"problem statement",
-	"considered options",
-	"out of scope",
-	"implementation decisions",
-	"## decision",
-	"### decision",
-	"invariant",
-	"schema",
-	"adr-",
-	"```mermaid",
-	"status: accepted",
-	"status: proposed",
-}
-
-var governanceDocBasenames = map[string]bool{
-	"coding_standards.md": true,
-	"glossary.md":         true,
-	"contributing.md":     true,
-	"agents.md":           true,
-	"claude.md":           true,
-}
 
 var extraTopologyManifests = map[string]bool{
 	"dockerfile":          true,
@@ -88,6 +64,44 @@ var contractBoundaryTokens = []string{
 	"os.root",
 	"os.rename",
 	"flock",
+	// Rust contracts, serialization, concurrency, and process boundaries.
+	"pub trait ",
+	"#[serde(",
+	"derive(serialize",
+	"derive(deserialize",
+	"tokio::sync",
+	"std::sync",
+	"mutex<",
+	"rwlock<",
+	"command::new(",
+	// Python protocols, schemas, CLI, concurrency, and process boundaries.
+	"(protocol)",
+	"(basemodel)",
+	"@dataclass",
+	"typeddict",
+	"argparse.",
+	"threading.lock",
+	"threading.rlock",
+	"asyncio.lock",
+	"subprocess.",
+	"fcntl.flock",
+	// TypeScript / JavaScript contracts, concurrency, and process boundaries.
+	"export type ",
+	"z.object(",
+	"child_process",
+	"worker_threads",
+	"atomics.",
+	// JVM / C# / Swift contracts, serialization, concurrency, and process boundaries.
+	"@jsonproperty",
+	"[jsonproperty",
+	"@serializable",
+	"@serializedname",
+	"synchronized",
+	"reentrantlock",
+	"readwritelock",
+	"interlocked.",
+	"processbuilder",
+	"nslock",
 }
 
 // ExtractPackageImportSummary scans changed non-doc, non-test source directories
@@ -101,7 +115,7 @@ func ExtractPackageImportSummary(repoRoot string, files []DiffFileEntry) []strin
 	var dirs []string
 	for i := range files {
 		norm := normalizeRepoPath(files[i].Path)
-		if norm == "" || diffpack.ClassifyPath(norm, nil) != diffpack.TierT1Production || diffpack.IsNonDesignDocPath(norm) {
+		if norm == "" || diffpack.ClassifyPath(norm, nil) != diffpack.TierT1Production || diffpack.IsDocPath(norm) {
 			continue
 		}
 		dirs = append(dirs, path.Dir(norm))
@@ -204,19 +218,11 @@ func collectMarkerDocCandidates(
 ) map[string]bool {
 	var targets map[string]bool
 	for i := range files {
-		f := &files[i]
-		norm := normalizeRepoPath(f.Path)
-		if norm == "" || !isDocFile(norm) {
+		norm := normalizeRepoPath(files[i].Path)
+		if norm == "" || !isDocFile(norm) || diffpack.IsTestFixtureDocPath(norm) || diffpack.IsExemptNarrativeDocPath(norm) {
 			continue
 		}
-		base := strings.ToLower(path.Base(norm))
-		if base == changelogBasename || strings.HasPrefix(base, "license") || base == readmeBasename {
-			continue
-		}
-		if specSet[norm] || adrSet[norm] || isADRPath(norm) || (blueprintPath != "" && norm == blueprintPath) || governanceDocBasenames[base] {
-			continue
-		}
-		if f.AddedLines+f.DeletedLines >= archDocLargeDeltaMin {
+		if specSet[norm] || adrSet[norm] || diffpack.IsPathAuthoritativeDesignDoc(norm) || (blueprintPath != "" && norm == blueprintPath) {
 			continue
 		}
 		if targets == nil {
@@ -227,38 +233,27 @@ func collectMarkerDocCandidates(
 	return targets
 }
 
-func isExcludedNonDesignDoc(base string) bool {
-	return base == changelogBasename || strings.HasPrefix(base, "license")
-}
-
-func isUnconditionalDesignDoc(norm, base, blueprintPath string, specSet, adrSet map[string]bool) bool {
+func isUnconditionalDesignDoc(norm, blueprintPath string, specSet, adrSet map[string]bool) bool {
 	if specSet[norm] {
 		return true
 	}
-	if isExcludedNonDesignDoc(base) {
+	if diffpack.IsTestFixtureDocPath(norm) || diffpack.IsExemptNarrativeDocPath(norm) {
 		return false
 	}
-	return adrSet[norm] || isADRPath(norm) || (blueprintPath != "" && norm == blueprintPath) || governanceDocBasenames[base]
+	return adrSet[norm] || isADRPath(norm) || (blueprintPath != "" && norm == blueprintPath) || diffpack.IsPathAuthoritativeDesignDoc(norm)
 }
 
 func isModifiedDesignDocEntry(
 	repoRoot string,
 	f *DiffFileEntry,
-	norm, base, blueprintPath string,
+	norm, blueprintPath string,
 	specSet, adrSet map[string]bool,
 	docDiffs map[string]string,
 ) bool {
-	if isUnconditionalDesignDoc(norm, base, blueprintPath, specSet, adrSet) {
+	if isUnconditionalDesignDoc(norm, blueprintPath, specSet, adrSet) {
 		return true
 	}
-	if isExcludedNonDesignDoc(base) || !isDocFile(norm) {
-		return false
-	}
-	delta := f.AddedLines + f.DeletedLines
-	if delta >= archDocLargeDeltaMin {
-		return true
-	}
-	if base == readmeBasename {
+	if diffpack.IsTestFixtureDocPath(norm) || diffpack.IsExemptNarrativeDocPath(norm) || !isDocFile(norm) {
 		return false
 	}
 	var corpus strings.Builder
@@ -267,7 +262,7 @@ func isModifiedDesignDocEntry(
 		corpus.WriteByte('\n')
 	}
 	corpus.WriteString(docDiffs[norm])
-	return containsAny(strings.ToLower(corpus.String()), designDocMarkers...)
+	return diffpack.HasDesignDocMarkers(corpus.String())
 }
 
 func detectModifiedDesignDocs(
@@ -284,7 +279,7 @@ func detectModifiedDesignDocs(
 		if norm == "" {
 			continue
 		}
-		if isModifiedDesignDocEntry(repoRoot, f, norm, strings.ToLower(path.Base(norm)), blueprintPath, specSet, adrSet, docDiffs) {
+		if isModifiedDesignDocEntry(repoRoot, f, norm, blueprintPath, specSet, adrSet, docDiffs) {
 			modified = append(modified, norm)
 		}
 	}
@@ -308,10 +303,21 @@ func appendDocDiffLine(builders map[string]*strings.Builder, file, raw string) m
 
 func isContractLineMatch(raw string, activeContractExt bool) bool {
 	body := strings.TrimSpace(raw)
-	if body == "" || strings.HasPrefix(body, "//") || strings.HasPrefix(body, "#") {
+	if isIgnoredContractCommentLine(body) {
 		return false
 	}
 	return activeContractExt || containsAny(strings.ToLower(body), contractBoundaryTokens...)
+}
+
+func isIgnoredContractCommentLine(body string) bool {
+	if body == "" || body == "*" {
+		return true
+	}
+	if strings.HasPrefix(body, "//") || strings.HasPrefix(body, "--") ||
+		strings.HasPrefix(body, "/*") || strings.HasPrefix(body, "*/") || strings.HasPrefix(body, "* ") {
+		return true
+	}
+	return strings.HasPrefix(body, "#") && !strings.HasPrefix(body, "#[") && !strings.HasPrefix(body, "#![")
 }
 
 func scanArchitectureDiff(netDiff string, docTargets map[string]bool) (contractFiles []string, docDiffs map[string]string) {
@@ -332,7 +338,7 @@ func scanArchitectureDiff(netDiff string, docTargets map[string]bool) (contractF
 			_, newP := diffpack.ParseGitDiffPaths(line)
 			activeFile = newP
 			activeContractExt = isContractFile(newP)
-			activeIsDocOrTest = isDocFile(newP) || isTestFile(newP) || diffpack.IsLockfilePath(newP) || diffpack.IsNonDesignDocPath(newP)
+			activeIsDocOrTest = isDocFile(newP) || isTestFile(newP) || diffpack.IsTestFixtureDocPath(newP) || diffpack.IsLockfilePath(newP) || diffpack.IsNonDesignDocPath(newP)
 			activeCollectDoc = docTargets[newP]
 			inHunk = false
 			continue
@@ -415,7 +421,7 @@ func hasTopologyOrManifestChange(repoRoot string, files []DiffFileEntry) bool {
 		if IsDependencyManifest(norm) || extraTopologyManifests[strings.ToLower(path.Base(norm))] {
 			return true
 		}
-		if isDocFile(norm) || isTestFile(norm) || diffpack.IsNonDesignDocPath(norm) || diffpack.IsLockfilePath(norm) {
+		if isDocFile(norm) || isTestFile(norm) || diffpack.IsTestFixtureDocPath(norm) || diffpack.IsNonDesignDocPath(norm) || diffpack.IsLockfilePath(norm) {
 			continue
 		}
 		dir := path.Dir(norm)
@@ -460,8 +466,7 @@ func isBrandNewSourceDir(fullDir string, addedFiles map[string]bool) bool {
 			continue
 		}
 		name := entry.Name()
-		lower := strings.ToLower(name)
-		if isDocDomainPath(lower) || isTestDomainPath(lower) {
+		if isDocDomainPath(name) || isTestDomainPath(name) {
 			continue
 		}
 		sourceCount++
@@ -481,8 +486,8 @@ func isEmptyOrRemovedSourceDir(fullDir string) bool {
 		if entry.IsDir() {
 			continue
 		}
-		lower := strings.ToLower(entry.Name())
-		if !isDocDomainPath(lower) && !isTestDomainPath(lower) {
+		name := entry.Name()
+		if !isDocDomainPath(name) && !isTestDomainPath(name) {
 			return false
 		}
 	}
@@ -494,7 +499,7 @@ func hasSubstantialCodeRewrite(files []DiffFileEntry) bool {
 	for i := range files {
 		f := &files[i]
 		norm := normalizeRepoPath(f.Path)
-		if norm == "" || isDocFile(norm) || isTestFile(norm) || diffpack.IsNonDesignDocPath(norm) || diffpack.IsLockfilePath(norm) {
+		if norm == "" || isDocFile(norm) || isTestFile(norm) || diffpack.IsTestFixtureDocPath(norm) || diffpack.IsNonDesignDocPath(norm) || diffpack.IsLockfilePath(norm) {
 			continue
 		}
 		total += f.AddedLines + f.DeletedLines

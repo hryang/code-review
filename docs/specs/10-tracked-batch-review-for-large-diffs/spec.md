@@ -1,6 +1,8 @@
 # 10: 基于文件级 Blob 游标与依赖拓扑排序的大 Diff 受控分批评审
 
-**Status:** ready-for-agent
+**Status:** superseded by [Spec 18](../18-wave-sharded-execution-and-token-latency-optimization/spec.md)
+
+> **演进说明（已废止）**：`--batch` / `--no-batch` / `--batch-reset`、`batch_max_*` 配置键、`batch_coverage.json` 与 `Stop-Per-Batch` 串行分批状态机已由 Spec 18 的 `Wave Sweep` + 无状态 Lead Reviewer（[ADR-0009](../../adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md)）取代；当前代码与协议不再支持这些标志与键。
 
 ## Problem Statement
 

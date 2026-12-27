@@ -20,6 +20,7 @@ var (
 	supportedHosts   = []string{
 		".gemini/config",
 		".claude",
+		".qoder",
 	}
 )
 

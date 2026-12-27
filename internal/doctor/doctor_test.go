@@ -185,6 +185,84 @@ lenses:
 			t.Errorf("expected runner:codex warn, got %+v", report.Checks)
 		}
 	})
+
+	t.Run("qoder and qodercli deduplicate and resolve qodercli first", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig(`
+lead_reviewer:
+  runner: qoder
+lenses:
+  spec:
+    runner: qoder
+  standards:
+    runner: qodercli
+    model: qoder-std
+  correctness:
+    runner: QODERCLI
+    model: qoder-std
+`)
+		report := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{
+				"git":      "/usr/bin/git",
+				"agy":      "/usr/local/bin/agy",
+				"qodercli": "/opt/bin/qodercli",
+				"qoder":    "/opt/bin/qoder",
+			}),
+		})
+		if report.Summary.Errors != 0 {
+			t.Fatalf("expected 0 errors, got %d; checks=%+v", report.Summary.Errors, report.Checks)
+		}
+		qoderChecks := 0
+		for _, c := range report.Checks {
+			if c.Category == CategoryRunners && (c.Name == "runner:qoder" || c.Name == "runner:qodercli") {
+				qoderChecks++
+			}
+		}
+		if qoderChecks != 1 {
+			t.Fatalf("expected exactly 1 canonical runner:qoder check, got %d; checks=%+v", qoderChecks, report.Checks)
+		}
+		qCheck := findCheck(report.Checks, CategoryRunners, "runner:qoder")
+		if qCheck == nil || qCheck.Status != StatusOK || !strings.Contains(qCheck.Message, "/opt/bin/qodercli") {
+			t.Fatalf("expected runner:qoder OK pointing to qodercli, got %+v", qCheck)
+		}
+	})
+
+	t.Run("qoder resolves fallback qoder binary and reports both missing", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig("lead_reviewer:\n  runner: qodercli\n")
+
+		fallbackReport := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{
+				"git":   "/usr/bin/git",
+				"agy":   "/usr/local/bin/agy",
+				"qoder": "/usr/local/bin/qoder",
+			}),
+		})
+		qCheck := findCheck(fallbackReport.Checks, CategoryRunners, "runner:qoder")
+		if qCheck == nil || qCheck.Status != StatusOK || !strings.Contains(qCheck.Message, "/usr/local/bin/qoder") {
+			t.Fatalf("expected fallback runner:qoder OK, got %+v", qCheck)
+		}
+
+		missingReport := Run(t.Context(), &Options{
+			RepoRoot: fx.RepoDir,
+			HomeDir:  fx.HomeDir,
+			CRHome:   fx.CRHome,
+			LookPath: fakeLookPath(map[string]string{
+				"git": "/usr/bin/git",
+				"agy": "/usr/local/bin/agy",
+			}),
+		})
+		mCheck := findCheck(missingReport.Checks, CategoryRunners, "runner:qoder")
+		if mCheck == nil || mCheck.Status != StatusError || !strings.Contains(mCheck.Message, "qodercli") || !strings.Contains(mCheck.Message, "qoder") {
+			t.Fatalf("expected missing runner:qoder error mentioning both binaries, got %+v", mCheck)
+		}
+	})
 }
 
 func TestRunProbeRunners(t *testing.T) {
@@ -228,8 +306,8 @@ func TestRunProbeRunners(t *testing.T) {
 		if reqs[0].SandboxMode != protocol.SandboxRepoReadOnly {
 			t.Errorf("probe sandbox_mode = %q, want %q", reqs[0].SandboxMode, protocol.SandboxRepoReadOnly)
 		}
-		if reqs[0].Model != "gemini-4-carbon-high" || !reqs[0].Ephemeral {
-			t.Errorf("probe model/ephemeral = %q/%t, want gemini-4-carbon-high/true", reqs[0].Model, reqs[0].Ephemeral)
+		if reqs[0].Model != "gemini-4-carbon-medium" || !reqs[0].Ephemeral {
+			t.Errorf("probe model/ephemeral = %q/%t, want gemini-4-carbon-medium/true", reqs[0].Model, reqs[0].Ephemeral)
 		}
 	})
 
@@ -260,14 +338,14 @@ func TestRunProbeRunners(t *testing.T) {
 			t.Errorf("expected runner_probe:agy ok, got %+v", report.Checks)
 		}
 		reqs := runnerStub.Requests()
-		if len(reqs) != 2 {
-			t.Fatalf("expected 2 deduplicated model probes, got %d", len(reqs))
+		if len(reqs) != 3 {
+			t.Fatalf("expected 3 deduplicated model probes, got %d", len(reqs))
 		}
-		if reqs[0].Model != "gemini-4-carbon-high" || reqs[1].Model != "gemini-helium-high" {
-			t.Errorf("probe models = [%q, %q], want [gemini-4-carbon-high, gemini-helium-high]", reqs[0].Model, reqs[1].Model)
+		if reqs[0].Model != "gemini-4-carbon-medium" || reqs[1].Model != "gemini-helium-high" || reqs[2].Model != "gemini-4-carbon-high" {
+			t.Errorf("probe models = [%q, %q, %q], want [gemini-4-carbon-medium, gemini-helium-high, gemini-4-carbon-high]", reqs[0].Model, reqs[1].Model, reqs[2].Model)
 		}
-		if !reqs[0].Ephemeral || !reqs[1].Ephemeral {
-			t.Errorf("expected Ephemeral=true on all probes, got [%t, %t]", reqs[0].Ephemeral, reqs[1].Ephemeral)
+		if !reqs[0].Ephemeral || !reqs[1].Ephemeral || !reqs[2].Ephemeral {
+			t.Errorf("expected Ephemeral=true on all probes, got [%t, %t, %t]", reqs[0].Ephemeral, reqs[1].Ephemeral, reqs[2].Ephemeral)
 		}
 	})
 
@@ -300,6 +378,62 @@ func TestRunProbeRunners(t *testing.T) {
 		}
 		if !strings.Contains(c.Message, "gemini-helium-high") || !strings.Contains(c.Message, "model unavailable") {
 			t.Errorf("expected failing model slug and detail in message, got %q", c.Message)
+		}
+	})
+
+	t.Run("probe deduplicates qoder and qodercli into one runner_probe:qoder", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig(`
+lead_reviewer:
+  runner: qoder
+lenses:
+  spec:
+    runner: qoder
+    model: qoder-spec
+  standards:
+    runner: qodercli
+    model: qoder-std
+  correctness:
+    runner: qodercli
+    model: qoder-std
+`)
+		runnerStub := testutil.NewScriptedRunner()
+		runnerStub.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK"}})
+
+		var factoryNames []string
+		report := Run(t.Context(), &Options{
+			RepoRoot:     fx.RepoDir,
+			HomeDir:      fx.HomeDir,
+			CRHome:       fx.CRHome,
+			ProbeRunners: true,
+			LookPath: fakeLookPath(map[string]string{
+				"git":      "/usr/bin/git",
+				"agy":      "/usr/local/bin/agy",
+				"qodercli": "/opt/bin/qodercli",
+			}),
+			RunnerFactory: func(name string) (protocol.Runner, error) {
+				factoryNames = append(factoryNames, name)
+				return runnerStub, nil
+			},
+		})
+		if report.Summary.Errors != 0 {
+			t.Fatalf("expected 0 errors, got %d; checks=%+v", report.Summary.Errors, report.Checks)
+		}
+		if len(factoryNames) != 2 {
+			t.Fatalf("expected 2 factory calls (qoder, agy), got %v", factoryNames)
+		}
+		probeCount := 0
+		for _, c := range report.Checks {
+			if c.Category == CategoryRunners && strings.HasPrefix(c.Name, "runner_probe:qoder") {
+				probeCount++
+			}
+		}
+		if probeCount != 1 {
+			t.Fatalf("expected 1 runner_probe:qoder check, got %d; checks=%+v", probeCount, report.Checks)
+		}
+		pCheck := findCheck(report.Checks, CategoryRunners, "runner_probe:qoder")
+		if pCheck == nil || pCheck.Status != StatusOK || !strings.Contains(pCheck.Message, "qoder-spec") || !strings.Contains(pCheck.Message, "qoder-std") {
+			t.Fatalf("unexpected runner_probe:qoder check: %+v", pCheck)
 		}
 	})
 }

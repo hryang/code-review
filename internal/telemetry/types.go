@@ -173,20 +173,34 @@ type RoundLifecyclePayload struct {
 
 // RunnerInvocationPayload carries whitelist-only metadata for a runner_invocation event.
 type RunnerInvocationPayload struct {
-	Role                string               `json:"role"`
-	LensSource          LensSource           `json:"lens_source"`
-	SandboxMode         protocol.SandboxMode `json:"sandbox_mode"`
-	Runner              string               `json:"runner"`
-	Model               string               `json:"model"`
-	Status              RunnerStatus         `json:"status"`
-	SkipOrErrorCode     string               `json:"skip_or_error_code,omitempty"`
-	ArchitectureSignals []string             `json:"architecture_signals,omitempty"`
-	DurationMs          int64                `json:"duration_ms"`
-	PromptBytes         int64                `json:"prompt_bytes"`
-	OutputBytes         int64                `json:"output_bytes"`
-	InputTokens         *int64               `json:"input_tokens,omitempty"`
-	OutputTokens        *int64               `json:"output_tokens,omitempty"`
-	CachedTokens        *int64               `json:"cached_tokens,omitempty"`
+	Role                  string                `json:"role"`
+	LensSource            LensSource            `json:"lens_source"`
+	SandboxMode           protocol.SandboxMode  `json:"sandbox_mode"`
+	Runner                string                `json:"runner"`
+	Model                 string                `json:"model"`
+	Status                RunnerStatus          `json:"status"`
+	SkipOrErrorCode       string                `json:"skip_or_error_code,omitempty"`
+	ArchitectureSignals   []string              `json:"architecture_signals,omitempty"`
+	DurationMs            int64                 `json:"duration_ms"`
+	PromptBytes           int64                 `json:"prompt_bytes"`
+	OutputBytes           int64                 `json:"output_bytes"`
+	InputTokens           *int64                `json:"input_tokens,omitempty"`
+	UncachedInputTokens   *int64                `json:"uncached_input_tokens,omitempty"`
+	CacheWriteTokens      *int64                `json:"cache_write_tokens,omitempty"`
+	CachedTokens          *int64                `json:"cached_tokens,omitempty"`
+	OutputTokens          *int64                `json:"output_tokens,omitempty"`
+	NumTurns              *int                  `json:"num_turns,omitempty"`
+	MaxTurns              *int                  `json:"max_turns,omitempty"`
+	CostUSD               *float64              `json:"cost_usd,omitempty"`
+	CostAccuracy          protocol.CostAccuracy `json:"cost_accuracy,omitempty"`
+	CtxpackComplete       *bool                 `json:"ctxpack_complete,omitempty"`
+	CtxpackR0Bytes        *int                  `json:"ctxpack_r0_bytes,omitempty"`
+	CtxpackR1Bytes        *int                  `json:"ctxpack_r1_bytes,omitempty"`
+	CtxpackFolded         *int                  `json:"ctxpack_folded,omitempty"`
+	CtxpackUnexpanded     *int                  `json:"ctxpack_unexpanded,omitempty"`
+	CtxpackParseFallbacks *int                  `json:"ctxpack_parse_fallbacks,omitempty"`
+	SpecDocsBytes         *int                  `json:"spec_docs_bytes,omitempty"`
+	SpecDocsOmitted       *int                  `json:"spec_docs_omitted,omitempty"`
 }
 
 // GuardrailPayload carries whitelist-only fields for a guardrail_triggered event.

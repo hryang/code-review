@@ -486,23 +486,160 @@ func TestBranchModifiedADRAndHolisticSignalGate(t *testing.T) {
 	if slices.Contains(res.UnchangedADRs, "docs/adr/0001-mod.md") || !slices.Contains(res.UnchangedADRs, "docs/adr/0002-keep.md") || strings.Contains(lead, "0001-mod.md") || !strings.Contains(lead, "0002-keep.md") {
 		t.Fatalf("branch ADR leaked: adrs=%v lead=%s", res.UnchangedADRs, lead)
 	}
-	o, req, arch := &Orchestrator{}, &protocol.Round1Request{BatchPhase: protocol.BatchPhaseHolisticFinal, ChangedFiles: []string{"pkg/a/a.go"}}, &lens.ResolvedLens{ID: lensIDArchitecture, Enabled: true}
-	if got := o.skipReasonForLens(arch, req, false, false, nil); got != "no_architectural_signals" {
+	o, req, arch := &Orchestrator{}, &protocol.Round1Request{ChangedFiles: []string{"pkg/a/a.go"}}, &lens.ResolvedLens{ID: lensIDArchitecture, Enabled: true}
+	if got := o.globalLensSkipReason(arch, req, false, false); got != "no_architectural_signals" {
 		t.Fatalf("got %q, want no_architectural_signals", got)
 	}
 	arch.Paths = []string{"other/**"}
-	if got := o.skipReasonForLens(arch, req, false, true, []string{signalContractOrBoundary}); got != skipReasonPathFilter {
+	if got := o.globalLensSkipReason(arch, req, false, true); got != skipReasonPathFilter {
 		t.Fatalf("got %q, want path_filter", got)
 	}
-	// >160 KiB: uncovered T1 inlined, covered T1 + uncovered CHANGELOG.md omitted.
+	// >160 KiB: uncovered T1 inlined, covered T1 omitted, CHANGELOG.md hard-excluded.
 	largeDiff := "diff --git a/pkg/a/a.go b/pkg/a/a.go\n@@ -1 +1 @@\n+" + strings.Repeat("a", 100*1024) + "\n" +
 		"diff --git a/pkg/b/b.go b/pkg/b/b.go\n@@ -1 +1 @@\n+" + strings.Repeat("b", 100*1024) + "\n" +
 		"diff --git a/CHANGELOG.md b/CHANGELOG.md\n@@ -1 +1 @@\n+" + strings.Repeat("c", 70*1024) + "\n"
 	packed := diffpack.PackArchitectureDiff(largeDiff, &diffpack.PackOptions{ArchCoveredPaths: map[string]bool{"pkg/b/b.go": true}})
-	if packed.Complete || !strings.Contains(packed.InlineBody, "pkg/a/a.go") || len(packed.Omitted) != 2 {
-		t.Fatalf("unexpected large pack: complete=%v omitted=%+v", packed.Complete, packed.Omitted)
+	if packed.Complete || !strings.Contains(packed.InlineBody, "pkg/a/a.go") || len(packed.Omitted) != 1 || packed.ExcludedDocs != 1 {
+		t.Fatalf("unexpected large pack: complete=%v excludedDocs=%d omitted=%+v", packed.Complete, packed.ExcludedDocs, packed.Omitted)
 	}
-	if !allOmittedArchCovered(&packed, []string{"pkg/b/b.go"}) || allOmittedArchCovered(&packed, nil) {
-		t.Fatalf("allOmittedArchCovered mismatch for boilerplate + covered T1: %+v", packed.Omitted)
+}
+
+func TestSpec16DocSemanticsTier2AndCJKAuthorityDocs(t *testing.T) {
+	t.Run("ordinary Chinese guides, README variants, and test fixtures never trigger architecture or Tier 2 spec", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		f.WriteFile("README_zh.md", []byte("# \u9879\u76ee\u8bf4\u660e\n"+strings.Repeat("\u5b89\u88c5\u65b9\u6848\n", 120)))
+		f.WriteFile("docs/user-guide-zh.md", []byte("# \u4f7f\u7528\u6307\u5357\n"+strings.Repeat("\u5e38\u89c1\u95ee\u9898\n\u76ee\u5f55\u67b6\u6784\u6982\u89c8\n", 60)))
+		f.WriteFile("testdata/golden.txt", []byte("golden\n"))
+		f.WriteFile("fixtures/sample.md", []byte("# Sample\n## Problem Statement\nfixture\n"))
+		f.WriteFile("web/__snapshots__/card.snap", []byte(strings.Repeat("create table snap (id int);\n", 90)))
+		f.CommitAll("seed")
+
+		var diff strings.Builder
+		changed := []string{"README_zh.md", "docs/user-guide-zh.md", "testdata/golden.txt", "fixtures/sample.md", "web/__snapshots__/card.snap"}
+		diff.WriteString("diff --git a/README_zh.md b/README_zh.md\n@@ -1 +1,120 @@\n" + strings.Repeat("+\u5b89\u88c5\u65b9\u6848\n", 120))
+		diff.WriteString("diff --git a/docs/user-guide-zh.md b/docs/user-guide-zh.md\n@@ -1 +1,120 @@\n" + strings.Repeat("+\u5e38\u89c1\u95ee\u9898\n", 120))
+		diff.WriteString("diff --git a/testdata/golden.txt b/testdata/golden.txt\n@@ -1 +1 @@\n+golden\n")
+		diff.WriteString("diff --git a/fixtures/sample.md b/fixtures/sample.md\n@@ -1 +1 @@\n+## Problem Statement\n")
+		diff.WriteString("diff --git a/web/__snapshots__/card.snap b/web/__snapshots__/card.snap\n@@ -1 +1,90 @@\n" + strings.Repeat("+create table snap (id int);\n", 90))
+
+		manifest := BuildDiffManifest(diff.String(), changed)
+		res := AnalyzeArchitecture(f.RepoDir, diff.String(), &manifest, nil, nil)
+		if res.Active {
+			t.Fatalf("expected no_architectural_signals for ordinary docs and fixtures, got signals=%v designDocs=%v", res.Signals, res.ModifiedDesignDocs)
+		}
+		if len(res.PackageImports) != 0 {
+			t.Fatalf("expected empty package_imports for docs/fixtures, got %v", res.PackageImports)
+		}
+
+		disc := DiscoverSpecs(t.Context(), f.RepoDir, "HEAD~1", "", nil, changed)
+		if disc.Found {
+			t.Fatalf("expected DiscoverSpecs Tier 2 to ignore ordinary guides/README/fixtures, got %+v", disc)
+		}
+	})
+
+	t.Run("2-line Chinese marker doc and docs/test-plan.md trigger design_doc_change; explicit README spec wins", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		f.WriteFile("notes/sync-zh.md", []byte("# \u540c\u6b65\u8bbe\u8ba1\n\n## \u6838\u5fc3\u4e0d\u53d8\u91cf\n\u6e38\u6807\u5355\u8c03\u9012\u589e\u3002\n"))
+		f.WriteFile("docs/test-plan.md", []byte("# Test Plan\n\nSmoke checks.\n"))
+		f.WriteFile("README_zh.md", []byte("# README\n"))
+		f.WriteFile("docs/adr/0001-base.md", []byte("# ADR 1\n\nKeep simple.\n"))
+		f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\n"))
+		f.CommitAll("seed")
+
+		noteDiff := "diff --git a/notes/sync-zh.md b/notes/sync-zh.md\n@@ -1,4 +1,4 @@\n-\u6e38\u6807\u5355\u8c03\u9012\u589e\u3002\n+\u6e38\u6807\u4e25\u683c\u5355\u8c03\u9012\u589e\u3002\n"
+		noteManifest := BuildDiffManifest(noteDiff, []string{"notes/sync-zh.md"})
+		noteRes := AnalyzeArchitecture(f.RepoDir, noteDiff, &noteManifest, nil, nil)
+		if !noteRes.Active || !slices.Contains(noteRes.Signals, signalDesignDocChange) || !slices.Contains(noteRes.ModifiedDesignDocs, "notes/sync-zh.md") {
+			t.Fatalf("expected 2-line Chinese marker doc to trigger design_doc_change, got %+v", noteRes)
+		}
+		noteDisc := DiscoverSpecs(t.Context(), f.RepoDir, "HEAD~1", "", nil, []string{"notes/sync-zh.md"})
+		if !noteDisc.Found || noteDisc.Tier != 2 || noteDisc.ResolvedSpecPath != "notes/sync-zh.md" {
+			t.Fatalf("expected Chinese marker doc accepted in Tier 2, got %+v", noteDisc)
+		}
+
+		// ADR and governance docs must NOT be selected as Tier 2 requirement spec.
+		adrGovDisc := DiscoverSpecs(t.Context(), f.RepoDir, "HEAD~1", "", nil, []string{"docs/adr/0001-base.md", "CODING_STANDARDS.md"})
+		if adrGovDisc.Found {
+			t.Fatalf("expected ADR/governance docs excluded from Tier 2, got %+v", adrGovDisc)
+		}
+
+		// docs/test-plan.md remains authoritative T0 design doc.
+		tpDiff := "diff --git a/docs/test-plan.md b/docs/test-plan.md\n@@ -1,3 +1,3 @@\n-Smoke checks.\n+Full checks.\n"
+		tpManifest := BuildDiffManifest(tpDiff, []string{"docs/test-plan.md"})
+		tpRes := AnalyzeArchitecture(f.RepoDir, tpDiff, &tpManifest, nil, nil)
+		if !tpRes.Active || !slices.Contains(tpRes.ModifiedDesignDocs, "docs/test-plan.md") {
+			t.Fatalf("expected docs/test-plan.md to trigger design_doc_change, got %+v", tpRes)
+		}
+
+		// Explicit --spec README_zh.md overrides exemption.
+		rmDiff := "diff --git a/README_zh.md b/README_zh.md\n@@ -1 +1 @@\n-# README\n+# Spec\n"
+		rmManifest := BuildDiffManifest(rmDiff, []string{"README_zh.md"})
+		rmRes := AnalyzeArchitecture(f.RepoDir, rmDiff, &rmManifest, []string{"README_zh.md"}, nil)
+		if !rmRes.Active || !slices.Contains(rmRes.ModifiedDesignDocs, "README_zh.md") {
+			t.Fatalf("expected explicit --spec README_zh.md to trigger design_doc_change, got %+v", rmRes)
+		}
+	})
+
+	t.Run("~42 KiB raw UTF-8 Chinese authority docs inline 100% under 32 KiB eff / 48 KiB raw", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		// 14,000 Chinese chars = 42,000 raw bytes, 28,000 eff bytes (split across 3 docs).
+		f.WriteFile("GLOSSARY.md", []byte("# \u672f\u8bed\n"+strings.Repeat("\u8bcd", 4500)+"\n"))
+		f.WriteFile("CODING_STANDARDS.md", []byte("# \u89c4\u8303\n"+strings.Repeat("\u89c4", 5000)+"\n"))
+		f.WriteFile("docs/adr/0001-zh.md", []byte("# \u51b3\u7b56\n"+strings.Repeat("\u7b56", 4500)+"\n"))
+		f.CommitAll("seed")
+
+		docs := memory.CanonicalDocs{
+			Glossary:        "GLOSSARY.md",
+			CodingStandards: "CODING_STANDARDS.md",
+			ADRs:            []string{"docs/adr/0001-zh.md"},
+		}
+		block, omitted := BuildAuthorityDocsBlock(f.RepoDir, &docs, docs.All(), docs.ADRs, diffpack.MaxArchAuthorityDocsBytes)
+		if len(omitted) != 0 {
+			t.Fatalf("expected zero omitted Chinese authority docs (~42 KiB raw / ~28 KiB eff), got %v", omitted)
+		}
+		for _, want := range []string{"GLOSSARY.md", "CODING_STANDARDS.md", "docs/adr/0001-zh.md"} {
+			if !strings.Contains(block, want) {
+				t.Errorf("authority docs block missing %q", want)
+			}
+		}
+		if len(block) > diffpack.MaxArchAuthorityDocsRawBytes || diffpack.EffectivePromptBytes(block) > diffpack.MaxArchAuthorityDocsBytes {
+			t.Fatalf("authority docs block exceeded dual caps: raw=%d eff=%d", len(block), diffpack.EffectivePromptBytes(block))
+		}
+	})
+}
+
+func TestShouldActivateArchitecturePolyglotContractsAndComments(t *testing.T) {
+	cases := []struct {
+		name       string
+		file       string
+		line       string
+		wantActive bool
+	}{
+		{name: "rust serde attribute", file: "src/types.rs", line: `+#[serde(rename_all = "snake_case")]`, wantActive: true},
+		{name: "rust pub trait", file: "src/store.rs", line: "+pub trait Storage {", wantActive: true},
+		{name: "rust mutex", file: "src/state.rs", line: "+let guard = Mutex<State>::new();", wantActive: true},
+		{name: "python protocol", file: "pkg/port.py", line: "+class Store(Protocol):", wantActive: true},
+		{name: "python pydantic basemodel", file: "pkg/dto.py", line: "+class Req(BaseModel):", wantActive: true},
+		{name: "python threading lock", file: "pkg/lock.py", line: "+lock = threading.Lock()", wantActive: true},
+		{name: "kotlin serializable", file: "src/Dto.kt", line: "+@Serializable", wantActive: true},
+		{name: "java jsonproperty", file: "src/Dto.java", line: `+    @JsonProperty("id")`, wantActive: true},
+		{name: "java reentrantlock", file: "src/Lock.java", line: "+    private final ReentrantLock lock = new ReentrantLock();", wantActive: true},
+		{name: "lua sql comment ignored", file: "scripts/db.lua", line: "+-- CREATE TABLE users (id INT)", wantActive: false},
+		{name: "javadoc comment ignored", file: "src/Doc.java", line: "+ * interface Foo example", wantActive: false},
+		{name: "rust line comment ignored", file: "src/note.rs", line: "+// pub trait Ignored", wantActive: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diff := "diff --git a/" + tc.file + " b/" + tc.file + "\n@@ -1 +1 @@\n" + tc.line + "\n"
+			manifest := BuildDiffManifest(diff, []string{tc.file})
+			active, signals := ShouldActivateArchitecture(t.TempDir(), diff, &manifest, nil)
+			if active != tc.wantActive {
+				t.Fatalf("active=%v signals=%v, want active=%v", active, signals, tc.wantActive)
+			}
+			if tc.wantActive && !slices.Contains(signals, signalContractOrBoundary) {
+				t.Fatalf("expected %s signal, got %v", signalContractOrBoundary, signals)
+			}
+		})
 	}
 }

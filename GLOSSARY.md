@@ -20,6 +20,14 @@ _Avoid_: Review Agent, Orchestrator, 聚合器
 围绕一次代码变更从发起初审到最终通过或触发 **Escalation** 的完整多轮对齐生命周期。
 _Avoid_: Review Thread, Conversation, 评审任务
 
+**Review Round**:
+在 **Review Session** 内，**Author Agent** 提交当前代码变更快照并接收 **Lead Reviewer** 统一裁决反馈的一次完整对齐交互。
+_Avoid_: Batch Turn, Iteration, 单批轮次
+
+**Review Shard**:
+在单次 **Review Round** 内，为避免大规模变更稀释审查注意力而按模块内聚性切分出的独立并行审查范围，供各 **Review Lens** 分别审视后交由 **Lead Reviewer** 统一汇总。
+_Avoid_: Stop Batch, Chunk, 串行批次
+
 **Finding**:
 经 **Lead Reviewer** 确认的、指向具体代码变更位置与预期差距的评审问题单，按约束力区分为必须闭环的阻塞项与仅供参考的建议项。
 _Avoid_: Issue, Comment, Bug, 评审意见

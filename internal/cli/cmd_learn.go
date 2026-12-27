@@ -82,7 +82,7 @@ func runLearnMine(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	since := fs.String("since", "", "include PRs merged at or after date/duration (RFC3339, YYYY-MM-DD, 7d, 24h)")
 	repo := fs.String("repo", "", "GitHub repository slug (<owner>/<name>) for gh mode")
 	inputPath := fs.String("input", "", "offline JSON file containing merged PR records")
-	runnerName := fs.String("runner", "", "override distiller runner (agy|codex)")
+	runnerName := fs.String("runner", "", "override distiller runner (agy|codex|qoder|claude; accepts qodercli alias)")
 	model := fs.String("model", "", "override distiller model")
 	dryRun := fs.Bool("dry-run", false, "preview distilled candidates without writing to candidates/")
 	asJSON := fs.Bool("json", false, "output structured JSON")
@@ -467,6 +467,7 @@ func resolveLearnRunner(deps *Dependencies, cfg *config.Config, runnerOverride, 
 	if name == "" {
 		name = config.DefaultRunner
 	}
+	name = config.CanonicalRunnerName(name)
 
 	var modelPtr *string
 	if trimmedModel := strings.TrimSpace(modelOverride); trimmedModel != "" {
@@ -485,6 +486,10 @@ func resolveLearnRunner(deps *Dependencies, cfg *config.Config, runnerOverride, 
 	}
 	if deps != nil && deps.RunnerFactory != nil {
 		r, err = deps.RunnerFactory(name)
+		return r, model, err
+	}
+	if cfg != nil {
+		r, err = runner.NewFactory(cfg.Runners.Claude.ClaudeOptions())(name)
 		return r, model, err
 	}
 	r, err = runner.NewByName(name)
@@ -540,7 +545,7 @@ func printLearnListText(w io.Writer, env *learnListEnvelope, showActive, showCan
 
 func printLearnHelp(w io.Writer) {
 	_, _ = fmt.Fprintf(w, `Usage:
-  cr learn [--limit <N>] [--since <date|dur>] [--repo <owner/name>] [--input <prs.json>] [--runner <agy|codex>] [--model <name>] [--dry-run] [--json]
+  cr learn [--limit <N>] [--since <date|dur>] [--repo <owner/name>] [--input <prs.json>] [--runner <agy|codex|qoder|claude>] [--model <name>] [--dry-run] [--json]
   cr learn list [--candidates] [--active] [--json]
   cr learn accept <id> [--kind rule|exemption] [--scope <glob>]... [--json]
   cr learn reject <id> [--json]

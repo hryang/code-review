@@ -272,6 +272,137 @@ func TestRunDoctorProbeRunners(t *testing.T) {
 	})
 }
 
+func TestRunDoctorQoderCLIProbeAndAuthFailure(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git required for test: %v", err)
+	}
+
+	writeFakeQoder := func(t *testing.T, script string) string {
+		t.Helper()
+		binDir := t.TempDir()
+		p := filepath.Join(binDir, "qodercli")
+		if writeErr := os.WriteFile(p, []byte(script), 0o700); writeErr != nil { //nolint:gosec // G306: fake qodercli executable for test
+			t.Fatalf("write fake qodercli: %v", writeErr)
+		}
+		return binDir
+	}
+
+	cfgYAML := `
+lead_reviewer:
+  runner: qoder
+lenses:
+  spec:
+    runner: qoder
+  standards:
+    runner: qodercli
+    model: qoder-std
+  architecture:
+    runner: qoder
+  correctness:
+    runner: qoder
+  simplification:
+    runner: qoder
+  verification:
+    runner: qoder
+  security:
+    runner: qoder
+`
+
+	t.Run("deduplicates qoder and qodercli using only qodercli binary", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig(cfgYAML)
+		binDir := writeFakeQoder(t, `#!/bin/sh
+set -eu
+/bin/cat >/dev/null
+case "$*" in
+  *"--no-session-persistence"*) ;;
+  *) echo "missing --no-session-persistence" >&2; exit 2 ;;
+esac
+case "$*" in
+  *"--strict-mcp-config"*) ;;
+  *) echo "missing --strict-mcp-config" >&2; exit 3 ;;
+esac
+case "$*" in
+  *"--tools Read,Grep,Glob"*) ;;
+  *) echo "missing read-only tools lock" >&2; exit 4 ;;
+esac
+printf '%s\n' '{"is_error":false,"result":"OK"}'
+`)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(t.Context(), []string{"doctor", "--probe-runners", "--json"}, nil, &stdout, &stderr, Dependencies{
+			WorkDir: fx.RepoDir,
+			HomeDir: fx.HomeDir,
+			CRHome:  fx.CRHome,
+		})
+		if code != protocol.ExitApproved {
+			t.Fatalf("exit code = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		var report doctor.Report
+		if unmarshalErr := json.Unmarshal(stdout.Bytes(), &report); unmarshalErr != nil {
+			t.Fatalf("unmarshal report: %v", unmarshalErr)
+		}
+		runnerCount := 0
+		probeCount := 0
+		for _, c := range report.Checks {
+			if c.Category != doctor.CategoryRunners {
+				continue
+			}
+			if strings.HasPrefix(c.Name, "runner:qoder") {
+				runnerCount++
+			}
+			if strings.HasPrefix(c.Name, "runner_probe:qoder") {
+				probeCount++
+			}
+		}
+		if runnerCount != 1 || probeCount != 1 {
+			t.Fatalf("expected 1 runner:qoder and 1 runner_probe:qoder check, got runner=%d probe=%d; checks=%+v", runnerCount, probeCount, report.Checks)
+		}
+	})
+
+	t.Run("surfaces empty-stderr stdout login diagnostic on exit 1", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig(cfgYAML)
+		binDir := writeFakeQoder(t, "#!/bin/sh\nprintf '%s\\n' 'Not logged in \u00b7 Please run /login'\nexit 1\n")
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(t.Context(), []string{"doctor", "--probe-runners", "--json"}, nil, &stdout, &stderr, Dependencies{
+			WorkDir: fx.RepoDir,
+			HomeDir: fx.HomeDir,
+			CRHome:  fx.CRHome,
+		})
+		if code != protocol.ExitRuntimeError {
+			t.Fatalf("exit code = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Not logged in \u00b7 Please run /login") {
+			t.Fatalf("expected stdout auth diagnostic in report, got: %s", stdout.String())
+		}
+	})
+
+	t.Run("surfaces is_error true envelope even on exit 0", func(t *testing.T) {
+		fx := testutil.NewRepoFixture(t)
+		fx.WriteConfig(cfgYAML)
+		binDir := writeFakeQoder(t, "#!/bin/sh\nprintf '%s\\n' '{\"is_error\":true,\"result\":\"Not logged in \u00b7 Please run /login\"}'\nexit 0\n")
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+filepath.Dir(gitPath))
+
+		var stdout, stderr bytes.Buffer
+		code := Execute(t.Context(), []string{"doctor", "--probe-runners", "--json"}, nil, &stdout, &stderr, Dependencies{
+			WorkDir: fx.RepoDir,
+			HomeDir: fx.HomeDir,
+			CRHome:  fx.CRHome,
+		})
+		if code != protocol.ExitRuntimeError {
+			t.Fatalf("exit code = %d, want 1; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Not logged in \u00b7 Please run /login") {
+			t.Fatalf("expected is_error auth diagnostic in report, got: %s", stdout.String())
+		}
+	})
+}
+
 func TestRunDoctorHelpAndBadFlags(t *testing.T) {
 	deps := DefaultDependencies()
 	var stdout, stderr bytes.Buffer

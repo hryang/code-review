@@ -232,3 +232,155 @@ func TestRejectCRHomeInsideRepoRoot(t *testing.T) {
 		t.Fatal("expected OpenRepoRoot to reject RepoStateDir outside CR_HOME / inside repo root")
 	}
 }
+
+func TestLiveWorktreeKeys(t *testing.T) {
+	base := t.TempDir()
+	mainRepo := filepath.Join(base, "main-repo")
+	if err := os.MkdirAll(mainRepo, 0o750); err != nil {
+		t.Fatalf("mkdir main repo: %v", err)
+	}
+	initTestGitRepo(t, mainRepo)
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", mainRepo}, args...)...) //nolint:gosec // G204: test helper runs git in temp repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	crHome := filepath.Join(base, "cr-home")
+	mainLayout, err := ResolveLayout(t.Context(), crHome, mainRepo)
+	if err != nil {
+		t.Fatalf("ResolveLayout(main): %v", err)
+	}
+
+	// Linked worktree created via symlinked parent to verify canonical hash inclusion.
+	realLinkedDir := filepath.Join(base, "linked-real")
+	if err = os.MkdirAll(realLinkedDir, 0o750); err != nil {
+		t.Fatalf("mkdir realLinkedDir: %v", err)
+	}
+	linkParent := filepath.Join(base, "linked-sym")
+	if err = os.Symlink(realLinkedDir, linkParent); err != nil {
+		t.Fatalf("symlink linked-sym: %v", err)
+	}
+	symWT := filepath.Join(linkParent, "wt-sym")
+	runGit("worktree", "add", "-b", "feat-sym", symWT, "main")
+
+	removedWT := filepath.Join(base, "wt-removed")
+	runGit("worktree", "add", "-b", "feat-rm", removedWT, "main")
+
+	unprunedWT := filepath.Join(base, "wt-unpruned")
+	runGit("worktree", "add", "-b", "feat-unpruned", unprunedWT, "main")
+
+	symLayout, err := ResolveLayout(t.Context(), crHome, symWT)
+	if err != nil {
+		t.Fatalf("ResolveLayout(symWT): %v", err)
+	}
+	removedLayout, err := ResolveLayout(t.Context(), crHome, removedWT)
+	if err != nil {
+		t.Fatalf("ResolveLayout(removedWT): %v", err)
+	}
+	unprunedLayout, err := ResolveLayout(t.Context(), crHome, unprunedWT)
+	if err != nil {
+		t.Fatalf("ResolveLayout(unprunedWT): %v", err)
+	}
+
+	// Remove one cleanly with git worktree remove, delete another only on disk (unpruned).
+	runGit("worktree", "remove", removedWT)
+	if err = os.RemoveAll(unprunedWT); err != nil {
+		t.Fatalf("RemoveAll unprunedWT: %v", err)
+	}
+
+	live, err := LiveWorktreeKeys(t.Context(), mainRepo, "current-key")
+	if err != nil {
+		t.Fatalf("LiveWorktreeKeys: %v", err)
+	}
+	if !live["current-key"] {
+		t.Errorf("expected current-key in live set")
+	}
+	if !live[mainLayout.WorktreeKey] {
+		t.Errorf("expected main worktree key %q in live set", mainLayout.WorktreeKey)
+	}
+	if !live[symLayout.WorktreeKey] {
+		t.Errorf("expected canonical symlink worktree key %q in live set", symLayout.WorktreeKey)
+	}
+	if live[removedLayout.WorktreeKey] {
+		t.Errorf("did not expect removed worktree key %q in live set", removedLayout.WorktreeKey)
+	}
+	if live[unprunedLayout.WorktreeKey] {
+		t.Errorf("did not expect unpruned deleted worktree key %q in live set", unprunedLayout.WorktreeKey)
+	}
+
+	// Querying via symlinked worktree root also resolves canonical hashes cleanly.
+	symLive, err := LiveWorktreeKeys(t.Context(), symWT, "")
+	if err != nil {
+		t.Fatalf("LiveWorktreeKeys(symWT): %v", err)
+	}
+	if !symLive[symLayout.WorktreeKey] || !symLive[mainLayout.WorktreeKey] {
+		t.Errorf("expected symlinked query to include canonical symWT and main keys: %v", symLive)
+	}
+
+	// Invalid repo roots fail closed with an error.
+	notARepo := filepath.Join(base, "not-a-repo")
+	if err := os.MkdirAll(notARepo, 0o750); err != nil {
+		t.Fatalf("mkdir not-a-repo: %v", err)
+	}
+	if _, err := LiveWorktreeKeys(t.Context(), notARepo, ""); err == nil {
+		t.Errorf("expected error for non-git directory")
+	}
+	if _, err := LiveWorktreeKeys(t.Context(), "", ""); err == nil {
+		t.Errorf("expected error for empty repoRoot")
+	}
+}
+
+func TestOpenExistingLockFile(t *testing.T) {
+	base := t.TempDir()
+	repoDir := filepath.Join(base, "repo")
+	if err := os.MkdirAll(repoDir, 0o750); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	initTestGitRepo(t, repoDir)
+
+	crHome := filepath.Join(base, "cr-home")
+	layout, err := ResolveLayout(t.Context(), crHome, repoDir)
+	if err != nil {
+		t.Fatalf("ResolveLayout: %v", err)
+	}
+	rr, err := OpenRepoRoot(layout)
+	if err != nil {
+		t.Fatalf("OpenRepoRoot: %v", err)
+	}
+	defer func() { _ = rr.Close() }()
+
+	missingDir := rr.WorktreeRel("missing-sessions")
+	if f, openErr := rr.OpenExistingLockFile(missingDir, "state.lock", 0o600); openErr == nil {
+		_ = f.Close()
+		t.Fatal("expected error when lock directory does not exist")
+	}
+	if _, statErr := rr.Stat(missingDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected missing dir not to be created, stat err=%v", statErr)
+	}
+
+	existingDir := rr.WorktreeRel("sessions")
+	if err = rr.MkdirAll(existingDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	for _, badName := range []string{"sub/state.lock", `sub\state.lock`, "..", "a..b.lock", ".", ""} {
+		if f, openErr := rr.OpenExistingLockFile(existingDir, badName, 0o600); openErr == nil {
+			_ = f.Close()
+			t.Errorf("expected invalid lock file name %q to be rejected", badName)
+		}
+	}
+
+	lockFile, err := rr.OpenExistingLockFile(existingDir, "state.lock", 0o600)
+	if err != nil {
+		t.Fatalf("OpenExistingLockFile on existing dir: %v", err)
+	}
+	if err := lockFile.Close(); err != nil {
+		t.Fatalf("lockFile.Close: %v", err)
+	}
+	if _, err := rr.Stat(existingDir + "/state.lock"); err != nil {
+		t.Fatalf("expected lock file to exist inside %s: %v", existingDir, err)
+	}
+}

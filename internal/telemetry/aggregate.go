@@ -353,14 +353,19 @@ func computeSessions(outcomes []parsedOutcome, events []parsedEvent) protocol.St
 }
 
 type roleAcc struct {
-	runs           int
-	skipped        int
-	timeouts       int
-	envUnavailable int
-	schemaRetries  int
-	durations      []int64
-	inputTokens    int64
-	outputTokens   int64
+	runs                int
+	skipped             int
+	timeouts            int
+	envUnavailable      int
+	schemaRetries       int
+	durations           []int64
+	inputTokens         int64
+	uncachedInputTokens int64
+	cacheWriteTokens    int64
+	cachedTokens        int64
+	outputTokens        int64
+	costUSD             float64
+	costAccuracy        protocol.CostAccuracy
 }
 
 func computeLatency(events []parsedEvent, lensFilter string) protocol.StatsLatency {
@@ -401,13 +406,18 @@ func computeLatency(events []parsedEvent, lensFilter string) protocol.StatsLaten
 	for role, acc := range byRole {
 		slices.Sort(acc.durations)
 		rl := protocol.RoleLatency{
-			Role:         role,
-			Runs:         acc.runs,
-			Skipped:      acc.skipped,
-			P50Ms:        percentileInt64(acc.durations, 50),
-			P95Ms:        percentileInt64(acc.durations, 95),
-			InputTokens:  acc.inputTokens,
-			OutputTokens: acc.outputTokens,
+			Role:                role,
+			Runs:                acc.runs,
+			Skipped:             acc.skipped,
+			P50Ms:               percentileInt64(acc.durations, 50),
+			P95Ms:               percentileInt64(acc.durations, 95),
+			InputTokens:         acc.inputTokens,
+			UncachedInputTokens: acc.uncachedInputTokens,
+			CacheWriteTokens:    acc.cacheWriteTokens,
+			CachedTokens:        acc.cachedTokens,
+			OutputTokens:        acc.outputTokens,
+			CostUSD:             acc.costUSD,
+			CostAccuracy:        acc.costAccuracy,
 		}
 		if acc.runs > 0 {
 			denom := float64(acc.runs)
@@ -421,11 +431,33 @@ func computeLatency(events []parsedEvent, lensFilter string) protocol.StatsLaten
 		return cmp.Compare(a.Role, b.Role)
 	})
 
+	totalCost, exactCost, estimatedCost := aggregateRoleCosts(roles)
 	return protocol.StatsLatency{
 		SnapshotP50Ms:       percentileInt64(snapshotMs, 50),
 		ContextCompileP50Ms: percentileInt64(compileMs, 50),
+		TotalCostUSD:        totalCost,
+		ExactCostUSD:        exactCost,
+		EstimatedCostUSD:    estimatedCost,
 		ByRole:              roles,
 	}
+}
+
+func aggregateRoleCosts(roles []protocol.RoleLatency) (total, exact, estimated float64) {
+	for i := range roles {
+		cost := roles[i].CostUSD
+		total += cost
+		switch roles[i].CostAccuracy {
+		case protocol.CostAccuracyExact:
+			exact += cost
+		case protocol.CostAccuracyEstimated:
+			estimated += cost
+		default:
+			if cost != 0 {
+				estimated += cost
+			}
+		}
+	}
+	return total, exact, estimated
 }
 
 func accumulateRole(acc *roleAcc, p *RunnerInvocationPayload) {
@@ -438,9 +470,22 @@ func accumulateRole(acc *roleAcc, p *RunnerInvocationPayload) {
 	if p.InputTokens != nil {
 		acc.inputTokens += *p.InputTokens
 	}
+	if p.UncachedInputTokens != nil {
+		acc.uncachedInputTokens += *p.UncachedInputTokens
+	}
+	if p.CacheWriteTokens != nil {
+		acc.cacheWriteTokens += *p.CacheWriteTokens
+	}
+	if p.CachedTokens != nil {
+		acc.cachedTokens += *p.CachedTokens
+	}
 	if p.OutputTokens != nil {
 		acc.outputTokens += *p.OutputTokens
 	}
+	if p.CostUSD != nil {
+		acc.costUSD += *p.CostUSD
+	}
+	acc.costAccuracy = mergeCostAccuracy(acc.costAccuracy, p.CostAccuracy)
 	switch p.Status {
 	case RunnerStatusTimeout:
 		acc.timeouts++
@@ -453,6 +498,19 @@ func accumulateRole(acc *roleAcc, p *RunnerInvocationPayload) {
 	default:
 		// Unknown status ignored.
 	}
+}
+
+func mergeCostAccuracy(current, next protocol.CostAccuracy) protocol.CostAccuracy {
+	if next == "" {
+		return current
+	}
+	if current == "" {
+		return next
+	}
+	if current == next {
+		return current
+	}
+	return protocol.CostAccuracyEstimated
 }
 
 func matchesLensRole(role, lensFilter string) bool {

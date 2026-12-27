@@ -4,21 +4,28 @@
 package diffpack
 
 import (
+	"cmp"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 const (
-	// MaxArchInlineDiffBytes is the 160 KiB lossless first-turn inline diff budget for architecture.
+	// MaxArchInlineDiffBytes is the 160 KiB effective-byte lossless first-turn inline diff budget for architecture.
 	MaxArchInlineDiffBytes = 160 * 1024
-	// BatchDeferArchMaxBytes is the 128 KiB threshold (80% of 160 KiB) below which pure-code
+	// MaxArchInlineDiffRawBytes is the 240 KiB (1.5x) physical UTF-8 byte ceiling for inline architecture diffs.
+	MaxArchInlineDiffRawBytes = 240 * 1024
+	// BatchDeferArchMaxBytes is the 128 KiB effective-byte threshold (80% of 160 KiB) below which pure-code
 	// package batches defer architecture review to holistic_final.
 	BatchDeferArchMaxBytes = 128 * 1024
-	// MaxArchAuthorityDocsBytes is the 32 KiB inline budget for unchanged binding canonical docs and ADRs.
+	// BatchDeferArchMaxRawBytes is the 192 KiB physical UTF-8 byte threshold (80% of 240 KiB) paired with
+	// BatchDeferArchMaxBytes for defer_arch_to_holistic evaluation.
+	BatchDeferArchMaxRawBytes = 192 * 1024
+	// MaxArchAuthorityDocsBytes is the 32 KiB effective-byte inline budget for unchanged binding canonical docs and ADRs.
 	MaxArchAuthorityDocsBytes = 32 * 1024
+	// MaxArchAuthorityDocsRawBytes is the 48 KiB (1.5x) physical UTF-8 byte ceiling for unchanged authority docs.
+	MaxArchAuthorityDocsRawBytes = 48 * 1024
 )
 
 // Tier classifies a changed file solely from language-agnostic path conventions.
@@ -57,34 +64,68 @@ var lockfileBasenames = map[string]bool{
 	"flake.lock":          true,
 	"mix.lock":            true,
 	"pubspec.lock":        true,
+	"package.resolved":    true,
+	"module.bazel.lock":   true,
+	"conan.lock":          true,
+	"deno.lock":           true,
 }
 
 var manifestBasenames = map[string]bool{
-	"go.mod":              true,
-	"go.work":             true,
-	"package.json":        true,
-	"cargo.toml":          true,
-	"pyproject.toml":      true,
-	"setup.py":            true,
-	"setup.cfg":           true,
-	"gemfile":             true,
-	"composer.json":       true,
-	"pom.xml":             true,
-	"build.gradle":        true,
-	"build.gradle.kts":    true,
-	"settings.gradle":     true,
-	"settings.gradle.kts": true,
-	"cmakelists.txt":      true,
-	"makefile":            true,
-	"gnumakefile":         true,
-	"build.bazel":         true,
-	"workspace":           true,
-	"dockerfile":          true,
-	"docker-compose.yml":  true,
-	"docker-compose.yaml": true,
-	"turbo.json":          true,
-	"pnpm-workspace.yaml": true,
-	"tsconfig.json":       true,
+	"go.mod":                   true,
+	"go.work":                  true,
+	"package.json":             true,
+	"cargo.toml":               true,
+	"pyproject.toml":           true,
+	"setup.py":                 true,
+	"setup.cfg":                true,
+	"gemfile":                  true,
+	"composer.json":            true,
+	"pom.xml":                  true,
+	"build.gradle":             true,
+	"build.gradle.kts":         true,
+	"settings.gradle":          true,
+	"settings.gradle.kts":      true,
+	"build.sbt":                true,
+	"project.clj":              true,
+	"deps.edn":                 true,
+	"cmakelists.txt":           true,
+	"meson.build":              true,
+	"meson_options.txt":        true,
+	"conanfile.txt":            true,
+	"conanfile.py":             true,
+	"vcpkg.json":               true,
+	"makefile":                 true,
+	"gnumakefile":              true,
+	"justfile":                 true,
+	"taskfile.yml":             true,
+	"taskfile.yaml":            true,
+	"procfile":                 true,
+	"build.bazel":              true,
+	"workspace":                true,
+	"workspace.bazel":          true,
+	"module.bazel":             true,
+	"package.swift":            true,
+	"mix.exs":                  true,
+	"pubspec.yaml":             true,
+	"flake.nix":                true,
+	"dockerfile":               true,
+	"containerfile":            true,
+	"docker-compose.yml":       true,
+	"docker-compose.yaml":      true,
+	"jenkinsfile":              true,
+	"turbo.json":               true,
+	"nx.json":                  true,
+	"lerna.json":               true,
+	"deno.json":                true,
+	"deno.jsonc":               true,
+	"jsr.json":                 true,
+	"pnpm-workspace.yaml":      true,
+	"tsconfig.json":            true,
+	"directory.build.props":    true,
+	"directory.build.targets":  true,
+	"directory.packages.props": true,
+	"nuget.config":             true,
+	"global.json":              true,
 }
 
 var contractExts = map[string]bool{
@@ -130,10 +171,12 @@ type OmittedFile struct {
 // PackOptions configures lossless whole-file packing for architecture prompts.
 type PackOptions struct {
 	MaxBytes         int
+	MaxRawBytes      int
 	ExplicitT0       map[string]bool
 	PriorityDirs     map[string]bool
 	PriorityFiles    map[string]bool
 	ArchCoveredPaths map[string]bool
+	PinnedPaths      map[string]bool
 }
 
 // PackedDiff holds the packed inline body, completeness indicator, excluded counts,
@@ -143,6 +186,7 @@ type PackedDiff struct {
 	Complete          bool
 	ExcludedLockfiles int
 	ExcludedTests     int
+	ExcludedDocs      int
 	Omitted           []OmittedFile
 }
 
@@ -186,7 +230,19 @@ func IsManifestPath(relPath string) bool {
 	if manifestBasenames[base] {
 		return true
 	}
-	return strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt")
+	if (strings.HasPrefix(base, "requirements") || strings.HasPrefix(base, "constraints")) && strings.HasSuffix(base, ".txt") {
+		return true
+	}
+	return hasAnySuffix(base, ".csproj", ".fsproj", ".vbproj", ".sln", ".slnx")
+}
+
+func hasAnySuffix(s string, suffixes ...string) bool {
+	for _, suf := range suffixes {
+		if strings.HasSuffix(s, suf) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsNonDesignDocPath reports whether relPath names non-design boilerplate documentation
@@ -231,18 +287,76 @@ func IsTestCodePath(relPath string) bool {
 		strings.HasSuffix(base, "_spec.rb") {
 		return true
 	}
-	if strings.HasPrefix(lower, "test/") ||
-		strings.HasPrefix(lower, "tests/") ||
-		strings.HasPrefix(lower, "__tests__/") ||
-		strings.Contains(lower, "/test/") ||
-		strings.Contains(lower, "/tests/") ||
-		strings.Contains(lower, "/__tests__/") {
+	if hasCamelCaseTestSuffix(path.Base(norm)) {
+		return true
+	}
+	if hasTestDirSegment(lower) {
 		return true
 	}
 	if path.Ext(lower) == ".rb" {
 		return strings.HasPrefix(lower, "spec/") || strings.Contains(lower, "/spec/")
 	}
 	return false
+}
+
+func hasCamelCaseTestSuffix(rawBase string) bool {
+	ext := path.Ext(rawBase)
+	if ext == "" {
+		return false
+	}
+	stem := strings.TrimSuffix(rawBase, ext)
+	for _, suf := range []string{"Tests", "Test"} {
+		if strings.HasSuffix(stem, suf) && len(stem) > len(suf) {
+			prev := stem[len(stem)-len(suf)-1]
+			if isASCIIAlnum(prev) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func hasTestDirSegment(normLower string) bool {
+	dir := path.Dir(normLower)
+	if dir == "." {
+		return false
+	}
+	for seg := range strings.SplitSeq(dir, "/") {
+		if seg == "test" || seg == "tests" || seg == "__tests__" ||
+			strings.HasSuffix(seg, ".test") || strings.HasSuffix(seg, ".tests") ||
+			strings.HasSuffix(seg, "unittests") || strings.HasSuffix(seg, "integrationtests") {
+			return true
+		}
+	}
+	return false
+}
+
+// CohesiveStem returns a language-agnostic lowercase grouping stem that pairs
+// production source files with their companion test files in the same directory.
+func CohesiveStem(relPath string) string {
+	rawBase := path.Base(NormalizeRepoPath(relPath))
+	ext := path.Ext(rawBase)
+	stem := strings.TrimSuffix(rawBase, ext)
+	for _, suf := range []string{"Tests", "Test"} {
+		if strings.HasSuffix(stem, suf) && len(stem) > len(suf) && isASCIIAlnum(stem[len(stem)-len(suf)-1]) {
+			stem = strings.TrimSuffix(stem, suf)
+			break
+		}
+	}
+	lower := strings.ToLower(stem)
+	if strings.HasPrefix(lower, "test_") && len(lower) > len("test_") {
+		return strings.TrimPrefix(lower, "test_")
+	}
+	for _, suf := range []string{"_tests", "_test", "_spec", ".test", ".spec"} {
+		if strings.HasSuffix(lower, suf) && len(lower) > len(suf) {
+			return strings.TrimSuffix(lower, suf)
+		}
+	}
+	return lower
 }
 
 // IsContractPath reports whether relPath names a non-test schema or interface contract file.
@@ -260,8 +374,10 @@ func IsContractPath(relPath string) bool {
 }
 
 // ClassifyPath assigns a language-agnostic Tier using strict precedence:
-// lockfiles (T2A) -> explicit T0 -> non-design docs (T1, deprioritized) -> design docs/manifests (T0) ->
+// lockfiles (T2A) -> explicit T0 -> test fixture docs (T2B) -> manifests & path-authoritative design docs (T0) ->
+// exempt narrative/ordinary docs (T1, boilerplate) & runtime/skill doc assets (T1, non-boilerplate) ->
 // test code (T2B) -> contracts (T0) -> default production source fallback (T1).
+// Marker-based promotion of non-exempt documentation hunks happens in SplitUnifiedDiff.
 func ClassifyPath(relPath string, explicitT0 map[string]bool) Tier {
 	norm := NormalizeRepoPath(relPath)
 	if norm == "" {
@@ -275,11 +391,14 @@ func ClassifyPath(relPath string, explicitT0 map[string]bool) Tier {
 	if explicitT0 != nil && (explicitT0[norm] || explicitT0[lower]) {
 		return TierT0DesignOrManifest
 	}
-	if IsNonDesignDocPath(norm) {
-		return TierT1Production
+	if IsTestFixtureDocPath(norm) {
+		return TierT2BTest
 	}
-	if IsDocPath(norm) || IsManifestPath(norm) {
+	if IsPathAuthoritativeDesignDoc(norm) || IsManifestPath(norm) {
 		return TierT0DesignOrManifest
+	}
+	if IsExemptNarrativeDocPath(norm) || IsDocPath(norm) {
+		return TierT1Production
 	}
 	if IsTestCodePath(norm) {
 		return TierT2BTest
@@ -309,6 +428,9 @@ func SplitUnifiedDiff(netDiff string, explicitT0Paths map[string]bool) []FileSli
 		}
 		cur.RawPatch = buf.String()
 		cur.Tier = ClassifyPath(cur.Path, explicitT0Paths)
+		if cur.Tier == TierT1Production && IsDocPath(cur.Path) && !IsExemptNarrativeDocPath(cur.Path) && HasDesignDocMarkers(cur.RawPatch) {
+			cur.Tier = TierT0DesignOrManifest
+		}
 		out = append(out, *cur)
 		buf.Reset()
 		cur = nil
@@ -382,42 +504,80 @@ func updateSliceMetadata(cur *FileSlice, line string, inHunk bool) bool {
 	return inHunk
 }
 
-func isBoilerplateSlice(s *FileSlice) bool {
-	return s.Tier == TierT1Production && IsNonDesignDocPath(s.Path)
+// IsBoilerplateSlice reports whether s is a non-design boilerplate/ordinary doc
+// slice (not a runtime/skill doc asset) that should be excluded from architecture inline diffs.
+func IsBoilerplateSlice(s *FileSlice) bool {
+	return s != nil && s.Tier == TierT1Production && (IsExemptNarrativeDocPath(s.Path) || IsDocPath(s.Path)) && !IsRuntimeDocAsset(s.Path)
 }
 
-// TotalT0T1Bytes returns the aggregate raw diff byte size of all T0 and T1 slices.
-func TotalT0T1Bytes(slicesList []FileSlice) int {
-	total := 0
+// TotalT0T1DualBytes returns the aggregate effective and raw diff byte sizes of all
+// non-boilerplate T0 and T1 slices.
+func TotalT0T1DualBytes(slicesList []FileSlice) (eff, raw int) {
 	for i := range slicesList {
-		if (slicesList[i].Tier == TierT0DesignOrManifest || slicesList[i].Tier == TierT1Production) && !isBoilerplateSlice(&slicesList[i]) {
-			total += len(slicesList[i].RawPatch)
+		if (slicesList[i].Tier == TierT0DesignOrManifest || slicesList[i].Tier == TierT1Production) && !IsBoilerplateSlice(&slicesList[i]) {
+			eff += EffectivePromptBytes(slicesList[i].RawPatch)
+			raw += len(slicesList[i].RawPatch)
 		}
 	}
-	return total
+	return eff, raw
+}
+
+// TotalT0T1Bytes returns the aggregate effective prompt byte size of all non-boilerplate T0 and T1 slices.
+func TotalT0T1Bytes(slicesList []FileSlice) int {
+	eff, _ := TotalT0T1DualBytes(slicesList)
+	return eff
 }
 
 // PackArchitectureDiff packs whole-file T0 and T1 Unified Diff slices within
-// opts.MaxBytes (default 160 KiB) without stripping function bodies.
-// When T0+T1 is empty and tests exist, T2B test slices are promoted so always:true
-// on test-only changes still receives inline diff context.
-func PackArchitectureDiff(netDiff string, opts *PackOptions) PackedDiff {
-	maxBytes := MaxArchInlineDiffBytes
-	var explicitT0, prioDirs, prioFiles, archCovered map[string]bool
-	if opts != nil {
-		if opts.MaxBytes > 0 {
-			maxBytes = opts.MaxBytes
-		}
-		explicitT0 = opts.ExplicitT0
-		prioDirs = opts.PriorityDirs
-		prioFiles = opts.PriorityFiles
-		archCovered = opts.ArchCoveredPaths
+// dual effective/raw byte caps (default 160 KiB effective / 240 KiB raw) without
+// stripping function bodies. When no non-boilerplate T0/T1 slice exists and tests
+// exist, T2B test slices are promoted ahead of boilerplate docs so always:true
+// receives the most relevant inline context while preserving pure-README fallbacks.
+type resolvedPackOptions struct {
+	maxEff      int
+	maxRaw      int
+	explicitT0  map[string]bool
+	prioDirs    map[string]bool
+	prioFiles   map[string]bool
+	archCovered map[string]bool
+	pinned      map[string]bool
+}
+
+func resolvePackOptions(opts *PackOptions) resolvedPackOptions {
+	res := resolvedPackOptions{
+		maxEff: MaxArchInlineDiffBytes,
+		maxRaw: MaxArchInlineDiffRawBytes,
 	}
+	if opts == nil {
+		return res
+	}
+	if opts.MaxBytes > 0 {
+		res.maxEff = opts.MaxBytes
+		res.maxRaw = res.maxEff + res.maxEff/2
+	}
+	if opts.MaxRawBytes > 0 {
+		res.maxRaw = opts.MaxRawBytes
+	}
+	res.explicitT0 = opts.ExplicitT0
+	res.prioDirs = opts.PriorityDirs
+	res.prioFiles = opts.PriorityFiles
+	res.archCovered = opts.ArchCoveredPaths
+	res.pinned = opts.PinnedPaths
+	return res
+}
+
+func PackArchitectureDiff(netDiff string, opts *PackOptions) PackedDiff {
+	resolved := resolvePackOptions(opts)
+	maxEff, maxRaw := resolved.maxEff, resolved.maxRaw
+	explicitT0 := resolved.explicitT0
+	prioDirs, prioFiles := resolved.prioDirs, resolved.prioFiles
+	archCovered, pinned := resolved.archCovered, resolved.pinned
 
 	all := SplitUnifiedDiff(netDiff, explicitT0)
 	var candidates, testSlices []FileSlice
 	res := PackedDiff{Complete: true}
 
+	hasRealCandidate := false
 	for i := range all {
 		s := &all[i]
 		switch s.Tier {
@@ -426,12 +586,17 @@ func PackArchitectureDiff(netDiff string, opts *PackOptions) PackedDiff {
 		case TierT2BTest:
 			testSlices = append(testSlices, *s)
 		case TierT0DesignOrManifest, TierT1Production:
+			if IsBoilerplateSlice(s) {
+				res.ExcludedDocs++
+				continue
+			}
 			candidates = append(candidates, *s)
+			hasRealCandidate = true
 		}
 	}
 
-	if len(candidates) == 0 && len(testSlices) > 0 {
-		candidates = testSlices
+	if !hasRealCandidate && len(testSlices) > 0 {
+		candidates = append(testSlices, candidates...)
 		res.ExcludedTests = 0
 	} else {
 		res.ExcludedTests = len(testSlices)
@@ -440,28 +605,36 @@ func PackArchitectureDiff(netDiff string, opts *PackOptions) PackedDiff {
 		return res
 	}
 
-	sortPackCandidates(candidates, prioDirs, prioFiles, archCovered)
-	packOrderedCandidates(candidates, maxBytes, &res)
+	sortPackCandidates(candidates, prioDirs, prioFiles, archCovered, pinned)
+	packOrderedCandidates(candidates, maxEff, maxRaw, &res)
 	return res
 }
 
-func sortPackCandidates(candidates []FileSlice, prioDirs, prioFiles, archCovered map[string]bool) {
-	slices.SortStableFunc(candidates, func(a, b FileSlice) int {
-		if cmp := boolRank(isBoilerplateSlice(&a), isBoilerplateSlice(&b)); cmp != 0 {
-			return cmp
+func packTierRank(s *FileSlice, archCovered, pinned map[string]bool) int {
+	if IsBoilerplateSlice(s) {
+		return 3
+	}
+	if len(archCovered) > 0 && archCovered[s.Path] {
+		if len(pinned) > 0 && pinned[s.Path] {
+			return 1
 		}
-		if len(archCovered) > 0 {
-			if cmp := boolRank(archCovered[a.Path], archCovered[b.Path]); cmp != 0 {
-				return cmp
-			}
+		return 2
+	}
+	return 0
+}
+
+func sortPackCandidates(candidates []FileSlice, prioDirs, prioFiles, archCovered, pinned map[string]bool) {
+	slices.SortStableFunc(candidates, func(a, b FileSlice) int {
+		if cmpRank := cmp.Compare(packTierRank(&a, archCovered, pinned), packTierRank(&b, archCovered, pinned)); cmpRank != 0 {
+			return cmpRank
 		}
 		aT0 := a.Tier == TierT0DesignOrManifest
-		if cmp := boolRank(!aT0, b.Tier != TierT0DesignOrManifest); cmp != 0 {
-			return cmp
+		if cmpT0 := boolRank(!aT0, b.Tier != TierT0DesignOrManifest); cmpT0 != 0 {
+			return cmpT0
 		}
 		if !aT0 {
-			if cmp := boolRank(!isPrioritySlice(&a, prioDirs, prioFiles), !isPrioritySlice(&b, prioDirs, prioFiles)); cmp != 0 {
-				return cmp
+			if cmpPrio := boolRank(!isPrioritySlice(&a, prioDirs, prioFiles), !isPrioritySlice(&b, prioDirs, prioFiles)); cmpPrio != 0 {
+				return cmpPrio
 			}
 		}
 		return strings.Compare(a.Path, b.Path)
@@ -488,17 +661,21 @@ func isPrioritySlice(s *FileSlice, prioDirs, prioFiles map[string]bool) bool {
 	return false
 }
 
-func packOrderedCandidates(candidates []FileSlice, maxBytes int, res *PackedDiff) {
+func packOrderedCandidates(candidates []FileSlice, maxEff, maxRaw int, res *PackedDiff) {
 	var body strings.Builder
-	used := 0
+	usedEff := 0
+	usedRaw := 0
 	for i := range candidates {
 		c := &candidates[i]
 		chunk := c.RawPatch
-		if used == 0 && len(chunk) > maxBytes {
-			prefix, includedLines := cutLineAndUTF8Safe(chunk, maxBytes)
+		chunkEff := EffectivePromptBytes(chunk)
+		chunkRaw := len(chunk)
+		if usedRaw == 0 && (chunkEff > maxEff || chunkRaw > maxRaw) {
+			prefix, includedLines := CutDualCapLineAndUTF8Safe(chunk, maxEff, maxRaw)
 			body.WriteString(prefix)
-			used += len(prefix)
-			if !isBoilerplateSlice(c) {
+			usedEff += EffectivePromptBytes(prefix)
+			usedRaw += len(prefix)
+			if !IsBoilerplateSlice(c) {
 				res.Complete = false
 			}
 			res.Omitted = append(res.Omitted, OmittedFile{
@@ -508,19 +685,20 @@ func packOrderedCandidates(candidates []FileSlice, maxBytes int, res *PackedDiff
 				DeletedLines: c.DeletedLines,
 				StartLine:    min(c.EndLine, c.StartLine+includedLines),
 				EndLine:      c.EndLine,
-				Boilerplate:  isBoilerplateSlice(c),
+				Boilerplate:  IsBoilerplateSlice(c),
 			})
 			continue
 		}
-		if used+len(chunk) > maxBytes {
-			if !isBoilerplateSlice(c) {
+		if usedEff+chunkEff > maxEff || usedRaw+chunkRaw > maxRaw {
+			if !IsBoilerplateSlice(c) {
 				res.Complete = false
 			}
 			appendOmitted(res, candidates[i:i+1])
 			continue
 		}
 		body.WriteString(chunk)
-		used += len(chunk)
+		usedEff += chunkEff
+		usedRaw += chunkRaw
 	}
 	res.InlineBody = body.String()
 }
@@ -535,28 +713,13 @@ func appendOmitted(res *PackedDiff, rest []FileSlice) {
 			DeletedLines: c.DeletedLines,
 			StartLine:    c.StartLine,
 			EndLine:      c.EndLine,
-			Boilerplate:  isBoilerplateSlice(c),
+			Boilerplate:  IsBoilerplateSlice(c),
 		})
 	}
 }
 
 func cutLineAndUTF8Safe(s string, maxBytes int) (prefix string, fullLines int) {
-	if len(s) <= maxBytes || maxBytes <= 0 {
-		if maxBytes <= 0 {
-			return "", 0
-		}
-		return s, strings.Count(s, "\n")
-	}
-	cut := strings.LastIndexByte(s[:maxBytes], '\n')
-	if cut >= 0 {
-		prefix = s[:cut+1]
-		return prefix, strings.Count(prefix, "\n")
-	}
-	cut = maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut], 0
+	return CutDualCapLineAndUTF8Safe(s, maxBytes, maxBytes)
 }
 
 // TruncateUTF8LineSafe truncates s to at most maxBytes at a newline or UTF-8 rune boundary.

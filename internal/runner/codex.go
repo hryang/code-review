@@ -109,6 +109,7 @@ func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, 
 	if model := strings.TrimSpace(req.Model); model != "" {
 		args = append(args, "-m", model)
 	}
+	args = append(args, codexEffortArgs(req.Effort)...)
 	args = append(args, "--json", "-o", lastMsgPath)
 	if schemaPath != "" {
 		args = append(args, "--output-schema", schemaPath)
@@ -118,6 +119,21 @@ func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, 
 	}
 	args = append(args, "-")
 	return args
+}
+
+func codexEffortArgs(effort protocol.ReasoningEffort) []string {
+	switch effort {
+	case protocol.ReasoningEffortNone:
+		return []string{"-c", `model_reasoning_effort="low"`}
+	case protocol.ReasoningEffortMedium:
+		return []string{"-c", `model_reasoning_effort="medium"`}
+	case protocol.ReasoningEffortHigh:
+		return []string{"-c", `model_reasoning_effort="high"`}
+	case "":
+		return nil
+	default:
+		return nil
+	}
 }
 
 type codexEvent struct {

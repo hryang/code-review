@@ -117,13 +117,22 @@ func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
 	if c == nil {
 		return CaseResult{FailureReasons: []string{"case is nil"}}
 	}
-	if c.Subset == SubsetAblation {
-		return runAblationCase(ctx, c, factory)
+	tracker := &evalUsageTracker{}
+	trackedFactory := trackEvalRunnerFactory(factory, tracker)
+	var res CaseResult
+	switch c.Subset {
+	case SubsetAblation:
+		res = runAblationCase(ctx, c, trackedFactory)
+	case SubsetLearn:
+		res = runLearnCase(ctx, c, trackedFactory)
+	default:
+		res = runStandardCase(ctx, c, trackedFactory)
 	}
-	if c.Subset == SubsetLearn {
-		return runLearnCase(ctx, c, factory)
-	}
+	tracker.apply(&res)
+	return res
+}
 
+func runStandardCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		CaseID:            c.ID,
@@ -868,6 +877,7 @@ func ScoreSuite(results []CaseResult, baseline *BaselineComparison, thresholds T
 	if len(results) > 0 {
 		avgRounds = float64(sc.roundsSum) / float64(len(results))
 	}
+	totalInput, hasInput, totalCost, hasCost, avgTurns := aggregateUsage(results)
 
 	report := SuiteReport{
 		SchemaVersion:                protocol.SchemaVersion,
@@ -892,10 +902,43 @@ func ScoreSuite(results []CaseResult, baseline *BaselineComparison, thresholds T
 		Baseline:                     baseline,
 		Results:                      results,
 	}
+	if hasInput {
+		report.TotalInputTokens = &totalInput
+	}
+	if hasCost {
+		report.TotalCostUSD = &totalCost
+	}
+	if avgTurns >= 0 {
+		report.AvgTurns = &avgTurns
+	}
 
 	report.GateFailures = evaluateGates(&report, sc.learnPolarityInversions)
 	report.Passed = len(report.GateFailures) == 0 && failedCases == 0
 	return report
+}
+
+func aggregateUsage(results []CaseResult) (totalInput int64, hasInput bool, totalCost float64, hasCost bool, avgTurns float64) {
+	turnsSum := 0
+	turnsCount := 0
+	for i := range results {
+		r := &results[i]
+		if r.InputTokens != nil {
+			totalInput += *r.InputTokens
+			hasInput = true
+		}
+		if r.CostUSD != nil {
+			totalCost += *r.CostUSD
+			hasCost = true
+		}
+		if r.NumTurns != nil {
+			turnsSum += *r.NumTurns
+			turnsCount++
+		}
+	}
+	if turnsCount == 0 {
+		return totalInput, hasInput, totalCost, hasCost, -1
+	}
+	return totalInput, hasInput, totalCost, hasCost, float64(turnsSum) / float64(turnsCount)
 }
 
 func evaluateGates(r *SuiteReport, polarityInversions int) []string {
@@ -957,7 +1000,11 @@ func FormatMarkdownReport(report *SuiteReport) string {
 	var b strings.Builder
 	_, _ = fmt.Fprintf(&b, "# Offline Eval Suite Report (%s)\n\n", status)
 	_, _ = fmt.Fprintf(&b, "- **Cases:** %d passed / %d failed (%d total)\n", report.PassedCases, report.FailedCases, report.TotalCases)
-	_, _ = fmt.Fprintf(&b, "- **Avg Rounds:** %.2f | **Total Duration:** %dms\n\n", report.AvgRounds, report.TotalDurationMs)
+	_, _ = fmt.Fprintf(&b, "- **Avg Rounds:** %.2f | **Total Duration:** %dms\n", report.AvgRounds, report.TotalDurationMs)
+	if usageLine := formatUsageSummary(report); usageLine != "" {
+		_, _ = fmt.Fprintf(&b, "- %s\n", usageLine)
+	}
+	b.WriteString("\n")
 
 	b.WriteString("| Metric | Score | Threshold |\n")
 	b.WriteString("| :--- | ---: | ---: |\n")
@@ -991,6 +1038,20 @@ func FormatMarkdownReport(report *SuiteReport) string {
 	}
 
 	return b.String()
+}
+
+func formatUsageSummary(report *SuiteReport) string {
+	parts := make([]string, 0, 3)
+	if report.TotalInputTokens != nil {
+		parts = append(parts, fmt.Sprintf("**Total Input Tokens:** %d", *report.TotalInputTokens))
+	}
+	if report.AvgTurns != nil {
+		parts = append(parts, fmt.Sprintf("**Avg Turns:** %.2f", *report.AvgTurns))
+	}
+	if report.TotalCostUSD != nil {
+		parts = append(parts, fmt.Sprintf("**Total Cost:** $%.4f", *report.TotalCostUSD))
+	}
+	return strings.Join(parts, " | ")
 }
 
 // FormatJSONReport encodes report as pretty-printed JSON.

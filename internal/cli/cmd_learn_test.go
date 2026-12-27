@@ -262,6 +262,9 @@ func TestRunLearnRemoveModesAndErrors(t *testing.T) {
 	if !strings.Contains(stdout.String(), "cr learn rm") {
 		t.Errorf("learn --help missing rm usage:\n%s", stdout.String())
 	}
+	if !strings.Contains(stdout.String(), "agy|codex|qoder") {
+		t.Errorf("learn --help missing qoder runner option:\n%s", stdout.String())
+	}
 }
 
 func TestResolveLearnRunnerModelDefaults(t *testing.T) {
@@ -285,6 +288,29 @@ func TestResolveLearnRunnerModelDefaults(t *testing.T) {
 			cfg:            config.Default(),
 			runnerOverride: "codex",
 			wantModel:      "",
+		},
+		{
+			name:           "runner override to qoder without model clears agy default",
+			cfg:            config.Default(),
+			runnerOverride: "qoder",
+			wantModel:      "",
+		},
+		{
+			name:           "runner override to qodercli without model clears agy default",
+			cfg:            config.Default(),
+			runnerOverride: "qodercli",
+			wantModel:      "",
+		},
+		{
+			name: "qoder config overridden to qodercli alias preserves explicit model",
+			cfg: func() config.Config {
+				c := config.Default()
+				c.LeadReviewer.Runner = "qoder"
+				c.LeadReviewer.Model = "qoder-custom"
+				return c
+			}(),
+			runnerOverride: "qodercli",
+			wantModel:      "qoder-custom",
 		},
 		{
 			name: "codex config overridden to agy uses built-in agy lead model",
@@ -342,4 +368,79 @@ func TestResolveLearnRunnerModelDefaults(t *testing.T) {
 			t.Fatalf("model = %q, want %q", gotModel, config.DefaultLeadModel)
 		}
 	})
+}
+
+func TestRunLearnQoderEndToEnd(t *testing.T) {
+	fix := testutil.NewRepoFixture(t)
+	fix.WriteFile("pkg/api/handler.go", []byte("package api\n"))
+	fix.CommitAll("add api handler")
+	snap := fix.SnapshotRealGitState()
+
+	prs := []learn.PRRecord{
+		{
+			Number:       202,
+			Title:        "Validate request context",
+			Body:         "Check context cancellation before external calls.",
+			MergedAt:     "2026-12-20T12:00:00Z",
+			ChangedFiles: []string{"pkg/api/handler.go"},
+			Reviews: []learn.PRReview{
+				{Author: "bob", State: "CHANGES_REQUESTED", Body: "Always pass request context to downstream clients to avoid leaked goroutines."},
+			},
+		},
+	}
+	inputPath := filepath.Join(t.TempDir(), "prs.json")
+	rawPRs, err := json.Marshal(prs)
+	if err != nil {
+		t.Fatalf("marshal prs: %v", err)
+	}
+	if writeErr := os.WriteFile(inputPath, rawPRs, 0o600); writeErr != nil {
+		t.Fatalf("write prs.json: %v", writeErr)
+	}
+
+	binDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "learn-qoder.log")
+	fakeQoder := filepath.Join(binDir, "qodercli")
+	script := "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf '%s\\n' \"$*\" >> " + logFile + "\n" +
+		`case "$*" in
+  *"--no-session-persistence"*) ;;
+  *) echo "missing --no-session-persistence" >&2; exit 2 ;;
+esac
+case "$*" in
+  *"--strict-mcp-config"*) ;;
+  *) echo "missing --strict-mcp-config" >&2; exit 3 ;;
+esac
+printf '%s\n' '{"is_error":false,"result":"{\"candidates\":[{\"suggested_id\":\"api-pass-context\",\"kind\":\"rule\",\"scope\":[\"pkg/api/**\"],\"title\":\"Pass request context\",\"principle\":\"Pass r.Context() to downstream calls.\",\"rationale\":\"Avoids leaked goroutines.\",\"good_example\":\"pkg/api/handler.go\",\"enforcement_hint\":\"judgment_rule\",\"source_prs\":[202]}]}"}'
+`
+	if writeErr := os.WriteFile(fakeQoder, []byte(script), 0o700); writeErr != nil { //nolint:gosec // G306: fake qodercli executable for test
+		t.Fatalf("write fake qodercli: %v", writeErr)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{"learn", "--runner", "qoder", "--input", inputPath, "--json"}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: fix.RepoDir,
+		HomeDir: fix.HomeDir,
+		CRHome:  fix.CRHome,
+		Now:     func() time.Time { return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC) },
+	})
+	if code != protocol.ExitApproved {
+		t.Fatalf("learn --runner qoder exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	var sum learn.Summary
+	if decErr := json.Unmarshal(stdout.Bytes(), &sum); decErr != nil {
+		t.Fatalf("decode summary: %v\nraw=%s", decErr, stdout.String())
+	}
+	if len(sum.Candidates) != 1 || sum.Candidates[0].ID != "api-pass-context" {
+		t.Fatalf("unexpected candidates: %+v", sum.Candidates)
+	}
+
+	rawLog, readErr := os.ReadFile(filepath.Clean(logFile))
+	if readErr != nil {
+		t.Fatalf("read log: %v", readErr)
+	}
+	if strings.Contains(string(rawLog), "gemini-") {
+		t.Fatalf("expected agy default model cleared for qoder, log=%s", string(rawLog))
+	}
+	fix.AssertWorkspaceUntouched(snap)
 }

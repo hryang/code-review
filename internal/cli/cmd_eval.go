@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/eval"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/runner"
@@ -23,7 +24,7 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 	dirFlag := fs.String("dir", "", "directory containing YAML eval cases (defaults to <repo>/testdata/eval)")
 	subsetFlag := fs.String("subset", "", "filter subset (positive|negative|adversarial|ablation|learn|architecture)")
 	caseFlag := fs.String("case", "", "filter single case ID")
-	runnerName := fs.String("runner", "agy", "runner binary name when no EvalRunnerFactory is injected")
+	runnerName := fs.String("runner", "agy", "runner binary name when no EvalRunnerFactory is injected (agy|codex|qoder|claude; accepts qodercli alias)")
 	baselinePath := fs.String("baseline", "", "optional baseline JSON report path for parity comparison")
 	minRecall := fs.Float64("min-recall", -1, "override minimum recall threshold in [0, 1]")
 	asJSON := fs.Bool("json", false, "output structured JSON SuiteReport to stdout")
@@ -71,7 +72,16 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 		return protocol.ExitRuntimeError
 	}
 
-	factory, err := resolveEvalRunnerFactory(deps, strings.TrimSpace(*runnerName))
+	var cfg *config.Config
+	if !hasInjectedEvalRunner(deps) {
+		loaded, loadErr := loadEvalConfig(deps)
+		if loadErr != nil {
+			_, _ = fmt.Fprintf(stderr, "eval: %v\n", loadErr)
+			return protocol.ExitRuntimeError
+		}
+		cfg = &loaded
+	}
+	factory, err := resolveEvalRunnerFactory(deps, cfg, strings.TrimSpace(*runnerName))
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "eval: %v\n", err)
 		return protocol.ExitRuntimeError
@@ -158,7 +168,23 @@ func filterEvalCases(cases []eval.Case, subset eval.Subset, caseID string) []eva
 	return out
 }
 
-func resolveEvalRunnerFactory(deps *Dependencies, runnerName string) (eval.RunnerFactory, error) {
+func hasInjectedEvalRunner(deps *Dependencies) bool {
+	return deps != nil && (deps.EvalRunnerFactory != nil || deps.Runner != nil)
+}
+
+func loadEvalConfig(deps *Dependencies) (config.Config, error) {
+	crHome, err := crHomeFromDeps(deps)
+	if err != nil {
+		return config.Config{}, err
+	}
+	configPath := ""
+	if deps != nil {
+		configPath = deps.ConfigPath
+	}
+	return config.Load(config.LoadOptions{CRHome: crHome, ConfigPath: configPath})
+}
+
+func resolveEvalRunnerFactory(deps *Dependencies, cfg *config.Config, runnerName string) (eval.RunnerFactory, error) {
 	if deps != nil && deps.EvalRunnerFactory != nil {
 		return deps.EvalRunnerFactory, nil
 	}
@@ -168,13 +194,34 @@ func resolveEvalRunnerFactory(deps *Dependencies, runnerName string) (eval.Runne
 			return injected
 		}, nil
 	}
-	r, err := runner.NewByName(runnerName)
+	canonical := config.CanonicalRunnerName(runnerName)
+	opts := runner.ClaudeOptions{MaxConcurrency: runner.DefaultClaudeMaxConcurrency}
+	if cfg != nil {
+		opts = cfg.Runners.Claude.ClaudeOptions()
+	}
+	r, err := runner.NewFactory(opts)(canonical)
 	if err != nil {
 		return nil, fmt.Errorf("init eval runner %q: %w", runnerName, err)
+	}
+	if canonical != config.DefaultRunner {
+		r = &evalDefaultModelClearer{inner: r}
 	}
 	return func(_ *eval.Case, _ string) protocol.Runner {
 		return r
 	}, nil
+}
+
+type evalDefaultModelClearer struct {
+	inner protocol.Runner
+}
+
+//nolint:gocritic // matches protocol.Runner interface signature
+func (e *evalDefaultModelClearer) Run(ctx context.Context, req protocol.RunRequest) (protocol.RunResult, error) {
+	switch req.Model {
+	case config.DefaultLeadModel, config.DefaultLensModel, config.DefaultArchitectureModel:
+		req.Model = ""
+	}
+	return e.inner.Run(ctx, req)
 }
 
 func loadEvalBaselineReport(filePath string) (eval.SuiteReport, error) {
@@ -192,7 +239,7 @@ func loadEvalBaselineReport(filePath string) (eval.SuiteReport, error) {
 
 func printEvalHelp(w io.Writer) {
 	_, _ = fmt.Fprintf(w, `Usage:
-  cr eval [--dir <path>] [--subset <positive|negative|adversarial|ablation|learn|architecture>] [--case <id>] [--runner <agy|codex>] [--baseline <report.json>] [--min-recall <float>] [--json]
+  cr eval [--dir <path>] [--subset <positive|negative|adversarial|ablation|learn|architecture>] [--case <id>] [--runner <agy|codex|qoder|claude>] [--baseline <report.json>] [--min-recall <float>] [--json]
 
 Runs golden evaluation cases and prints the report strictly to stdout (never writes inside the repo).
 Exit codes: 0 passed, 10 gate failure, 1 runtime or argument error.

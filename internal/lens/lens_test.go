@@ -582,6 +582,143 @@ func TestGlobalMarkdownRunnerAwareModelDefaults(t *testing.T) {
 	}
 }
 
+func TestQoderSkillsDiscoveryPrecedenceAndCompanions(t *testing.T) {
+	// Precedence: repo .agents/skills > repo .qoder/skills > home .agents/skills > home .qoder/skills.
+	repoRoot := t.TempDir()
+	homeDir := t.TempDir()
+	crHome := t.TempDir()
+
+	// Helper to configure correctness lens with a single skill name.
+	resolveCorrectness := func(skillName string) ResolvedLens {
+		t.Helper()
+		cfg := config.Default()
+		c := cfg.Lenses["correctness"]
+		c.Skill = skillName
+		cfg.Lenses["correctness"] = c
+		lenses, err := ResolveAll(repoRoot, homeDir, crHome, &cfg)
+		if err != nil {
+			t.Fatalf("ResolveAll(skill=%q) error = %v", skillName, err)
+		}
+		return indexByID(lenses)["correctness"]
+	}
+
+	const skillName = "custom-qoder-review"
+	// Tier 4: home .qoder/skills
+	tier4 := filepath.Join(homeDir, ".qoder", "skills", skillName, "SKILL.md")
+	writeTestFile(t, tier4, "# Tier 4 home qoder\n")
+	if got := resolveCorrectness(skillName); got.ResolvedSource != protocol.LensResolvedExternal || got.OriginPath != tier4 {
+		t.Fatalf("tier 4 got (%q, %q), want (external, %q)", got.ResolvedSource, got.OriginPath, tier4)
+	}
+
+	// Tier 3: home .agents/skills overrides home .qoder/skills
+	tier3 := filepath.Join(homeDir, ".agents", "skills", skillName, "SKILL.md")
+	writeTestFile(t, tier3, "# Tier 3 home agents\n")
+	if got := resolveCorrectness(skillName); got.ResolvedSource != protocol.LensResolvedExternal || got.OriginPath != tier3 {
+		t.Fatalf("tier 3 got (%q, %q), want (external, %q)", got.ResolvedSource, got.OriginPath, tier3)
+	}
+
+	// Tier 2: repo .qoder/skills overrides home .agents/skills and home .qoder/skills
+	tier2 := filepath.Join(repoRoot, ".qoder", "skills", skillName, "SKILL.md")
+	writeTestFile(t, tier2, "# Tier 2 repo qoder\n")
+	if got := resolveCorrectness(skillName); got.ResolvedSource != protocol.LensResolvedRepo || got.OriginPath != tier2 {
+		t.Fatalf("tier 2 got (%q, %q), want (repo, %q)", got.ResolvedSource, got.OriginPath, tier2)
+	}
+
+	// Tier 1: repo .agents/skills overrides all lower tiers
+	tier1 := filepath.Join(repoRoot, ".agents", "skills", skillName, "SKILL.md")
+	writeTestFile(t, tier1, "# Tier 1 repo agents\n")
+	if got := resolveCorrectness(skillName); got.ResolvedSource != protocol.LensResolvedRepo || got.OriginPath != tier1 {
+		t.Fatalf("tier 1 got (%q, %q), want (repo, %q)", got.ResolvedSource, got.OriginPath, tier1)
+	}
+
+	// Companion skill loading from repo .qoder/skills/ and home .qoder/skills/.
+	repoQoderInterrogate := filepath.Join(repoRoot, ".qoder", "skills", "interrogate", "SKILL.md")
+	repoQoderCompanion := filepath.Join(repoRoot, ".qoder", "skills", "principle-prove-it-works", "SKILL.md")
+	writeTestFile(t, repoQoderInterrogate, "# Repo Qoder Interrogate\nSpawn each adversary as a general-purpose subagent.\n")
+	writeTestFile(t, repoQoderCompanion, "# Repo Qoder Prove It\n")
+
+	homeQoderPonytailReview := filepath.Join(homeDir, ".qoder", "skills", "ponytail-review", "SKILL.md")
+	homeQoderPonytail := filepath.Join(homeDir, ".qoder", "skills", "ponytail", "SKILL.md")
+	writeTestFile(t, homeQoderPonytailReview, "# Home Qoder Ponytail Review\n")
+	writeTestFile(t, homeQoderPonytail, "# Home Qoder Ponytail\n")
+
+	cfg := config.Default()
+	ver := cfg.Lenses["verification"]
+	ver.Skill = "interrogate"
+	cfg.Lenses["verification"] = ver
+	simp := cfg.Lenses["simplification"]
+	simp.Skill = "ponytail-review"
+	cfg.Lenses["simplification"] = simp
+
+	lenses, err := ResolveAll(repoRoot, homeDir, crHome, &cfg)
+	if err != nil {
+		t.Fatalf("ResolveAll(qoder companions) error = %v", err)
+	}
+	byID := indexByID(lenses)
+
+	gotVer := byID["verification"]
+	if gotVer.ResolvedSource != protocol.LensResolvedRepo || gotVer.OriginPath != repoQoderInterrogate {
+		t.Errorf("verification got (%q, %q), want (repo, %q)", gotVer.ResolvedSource, gotVer.OriginPath, repoQoderInterrogate)
+	}
+	wantVerCompDir := filepath.Dir(repoQoderCompanion)
+	if !slices.Contains(gotVer.CompanionDirs, wantVerCompDir) {
+		t.Errorf("verification CompanionDirs = %v, want %s", gotVer.CompanionDirs, wantVerCompDir)
+	}
+	if len(gotVer.CompanionSkills) != 1 || gotVer.CompanionSkills[0].Name != "principle-prove-it-works" ||
+		!strings.Contains(gotVer.CompanionSkills[0].Content, "Repo Qoder Prove It") {
+		t.Errorf("verification CompanionSkills = %+v, want repo qoder companion", gotVer.CompanionSkills)
+	}
+	if !hasWarningCode(gotVer.CompatibilityWarnings, CompatNestedSubagentSpawn) {
+		t.Errorf("verification warnings = %+v, want %s", gotVer.CompatibilityWarnings, CompatNestedSubagentSpawn)
+	}
+	verDirs, err := MaterializeAssets(t.TempDir(), &gotVer)
+	if err != nil || len(verDirs) != 2 {
+		t.Errorf("MaterializeAssets(repo qoder verification) = (%v, %v), want 2 dirs", verDirs, err)
+	}
+
+	gotSimp := byID["simplification"]
+	if gotSimp.ResolvedSource != protocol.LensResolvedExternal || gotSimp.OriginPath != homeQoderPonytailReview {
+		t.Errorf("simplification got (%q, %q), want (external, %q)", gotSimp.ResolvedSource, gotSimp.OriginPath, homeQoderPonytailReview)
+	}
+	wantSimpCompDir := filepath.Dir(homeQoderPonytail)
+	if !slices.Contains(gotSimp.CompanionDirs, wantSimpCompDir) {
+		t.Errorf("simplification CompanionDirs = %v, want %s", gotSimp.CompanionDirs, wantSimpCompDir)
+	}
+	if len(gotSimp.CompanionSkills) != 1 || gotSimp.CompanionSkills[0].Name != "ponytail" ||
+		!strings.Contains(gotSimp.CompanionSkills[0].Content, "Home Qoder Ponytail") {
+		t.Errorf("simplification CompanionSkills = %+v, want home qoder companion", gotSimp.CompanionSkills)
+	}
+
+	// Missing skill error must list all four candidate paths in precedence order.
+	missingCfg := config.Default()
+	mc := missingCfg.Lenses["security"]
+	mc.Skill = "missing-qoder-skill"
+	missingCfg.Lenses["security"] = mc
+	_, err = ResolveAll(repoRoot, homeDir, crHome, &missingCfg)
+	if err == nil {
+		t.Fatalf("expected error for missing skill")
+	}
+	errMsg := err.Error()
+	wantPaths := []string{
+		".agents/skills/missing-qoder-skill/SKILL.md",
+		".qoder/skills/missing-qoder-skill/SKILL.md",
+		"~/.agents/skills/missing-qoder-skill/SKILL.md",
+		"~/.qoder/skills/missing-qoder-skill/SKILL.md",
+	}
+	prevIdx := -1
+	for _, p := range wantPaths {
+		idx := strings.Index(errMsg, p)
+		if idx < 0 {
+			t.Errorf("missing skill error %q lacks path %q", errMsg, p)
+			continue
+		}
+		if idx <= prevIdx {
+			t.Errorf("missing skill error %q paths out of order at %q", errMsg, p)
+		}
+		prevIdx = idx
+	}
+}
+
 func indexByID(lenses []ResolvedLens) map[string]ResolvedLens {
 	out := make(map[string]ResolvedLens, len(lenses))
 	for i := range lenses {

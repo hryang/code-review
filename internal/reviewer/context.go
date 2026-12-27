@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/ctxpack"
 	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/memory"
@@ -115,27 +117,31 @@ type DiffManifest struct {
 
 // RepoContextSummary aggregates pre-compiled repository facts shared across lenses.
 type RepoContextSummary struct {
-	CanonicalDocs        memory.CanonicalDocs
-	LinterConfigs        []string
-	TrustBoundary        string
-	CommitLog            string
-	SpecPaths            []string
-	MatchedPrecedents    []memory.Precedent
-	DiffManifest         DiffManifest
-	Architecture         ArchitectureAnalysis
-	PatchPath            string
-	BaseRef              string
-	RepoRoot             string
-	NetDiff              string
-	BatchPhase           protocol.BatchPhase
-	BatchIndex           int
-	TotalBatches         int
-	BatchFiles           []string
-	GlobalChangeOverview string
-	PriorBatchesDigest   string
-	PriorArchDigest      string
-	ArchCoveredFiles     []string
-	ArchPackedDiff       *diffpack.PackedDiff
+	CanonicalDocs     memory.CanonicalDocs
+	LinterConfigs     []string
+	TrustBoundary     string
+	CommitLog         string
+	SpecPaths         []string
+	MatchedPrecedents []memory.Precedent
+	DiffManifest      DiffManifest
+	Architecture      ArchitectureAnalysis
+	PatchPath         string
+	BaseRef           string
+	RepoRoot          string
+	NetDiff           string
+	ShardIndex        int
+	TotalShards       int
+	ShardFiles        []string
+	ShardEffBytes     int
+	ShardPack         *ctxpack.Pack
+	SpecDocsBlock     string
+	OmittedSpecDocs   []string
+	SpecDocsComplete  bool
+	SpecDocsBytes     int
+	SpecDocsOmitted   int
+	SpecInlineDiff    string
+	SpecDiffComplete  bool
+	ArchPackedDiff    *diffpack.PackedDiff
 }
 
 // LensPromptInput carries the data required to render a tailored <cr_context> lens prompt.
@@ -336,92 +342,202 @@ func BuildLensPrompt(in *LensPromptInput) string {
 		return ""
 	}
 	var b strings.Builder
-	ctx := in.Context
+	if in.Lens.ID == lensIDArchitecture {
+		writeArchitectureLensPrompt(&b, in)
+		return b.String()
+	}
+	writeRegularLensPrompt(&b, in)
+	return b.String()
+}
 
+func writeArchitectureLensPrompt(b *strings.Builder, in *LensPromptInput) {
+	ctx := in.Context
 	b.WriteString("<cr_context>\n")
-	_, _ = fmt.Fprintf(&b, "lens_id: %s\n", in.Lens.ID)
-	if ctx != nil {
-		if ctx.BaseRef != "" {
-			_, _ = fmt.Fprintf(&b, "base_ref: %s\n", ctx.BaseRef)
-		}
-		if ctx.PatchPath != "" {
-			_, _ = fmt.Fprintf(&b, "snapshot_patch_path: %s\n", ctx.PatchPath)
-		}
-	}
+	_, _ = fmt.Fprintf(b, "lens_id: %s\n", in.Lens.ID)
+	writeContextPathLines(b, ctx)
 	if in.Lens.AxisFocus != "" {
-		_, _ = fmt.Fprintf(&b, "axis_focus: %s\n", in.Lens.AxisFocus)
+		_, _ = fmt.Fprintf(b, "axis_focus: %s\n", in.Lens.AxisFocus)
 	}
-	if len(in.Lens.Command) > 0 && in.Lens.ExternalDir != "" {
-		_, _ = fmt.Fprintf(&b, "skill_dir: %s\n", in.Lens.ExternalDir)
-		if len(in.Lens.CompanionDirs) > 0 {
-			_, _ = fmt.Fprintf(&b, "companion_dirs: %s\n", strings.Join(in.Lens.CompanionDirs, ", "))
-		}
-	}
-	WriteStringList(&b, "asset_dirs", in.AssetDirs)
+	writeLensSkillDirs(b, in.Lens)
+	WriteStringList(b, "asset_dirs", in.AssetDirs)
 
 	var archPacked diffpack.PackedDiff
 	var authBlock string
 	var omittedAuthDocs []string
-	isArch := in.Lens.ID == lensIDArchitecture
-	if isArch && ctx != nil {
+	if ctx != nil {
 		if ctx.ArchPackedDiff != nil {
 			archPacked = *ctx.ArchPackedDiff
 		} else {
-			archPacked = BuildArchitectureDiffPack(ctx)
+			archPacked = BuildArchitectureDiffPackForModel(ctx, in.Lens.Model)
 		}
 		authBlock, omittedAuthDocs = BuildAuthorityDocsBlock(
 			ctx.RepoRoot,
 			&ctx.CanonicalDocs,
 			ctx.Architecture.UnchangedCanonicalDocs,
 			ctx.Architecture.UnchangedADRs,
-			diffpack.MaxArchAuthorityDocsBytes,
+			archInlineCapsForModel(in.Lens.Model).AuthorityEff,
 		)
 	}
 	authComplete := len(omittedAuthDocs) == 0
 
 	b.WriteString("\n[NON-INTERACTIVE HEADLESS CONSTRAINTS]\n")
+	writeCommonConstraintBullets(b)
+	writeArchTurnBudget(b, archPacked.Complete, authComplete)
+	writeOutputMarkdownConstraint(b)
+	writeLensSpecificLocks(b, in.Lens)
+
+	writeLensContextBody(b, in.Lens, ctx, true, &archPacked, authBlock, omittedAuthDocs)
+	b.WriteString("</cr_context>\n")
+	writePromptInstructions(b, in.Lens)
+	writeExecutionOverride(b, true, archPacked.Complete, authComplete, nil, false, false)
+}
+
+func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
+	ctx := in.Context
+	isSpec := in.Lens.ID == lensIDSpec
+	var pack *ctxpack.Pack
+	if !isSpec {
+		pack = shardPackForPrompt(ctx, in.Lens)
+	}
+
+	b.WriteString("<cr_context>\n")
+	writeContextPathLines(b, ctx)
+	b.WriteString("\n[NON-INTERACTIVE HEADLESS CONSTRAINTS]\n")
+	writeCommonConstraintBullets(b)
+	writeOutputMarkdownConstraint(b)
+	if ctx != nil {
+		writeShardScopeContext(b, ctx.ShardIndex, ctx.TotalShards, ctx.ShardFiles)
+		writeDiffManifest(b, &ctx.DiffManifest)
+	}
+	if !isSpec {
+		writeShardContextPack(b, pack)
+	}
+
+	_, _ = fmt.Fprintf(b, "lens_id: %s\n", in.Lens.ID)
+	if in.Lens.AxisFocus != "" {
+		_, _ = fmt.Fprintf(b, "axis_focus: %s\n", in.Lens.AxisFocus)
+	}
+	writeLensSkillDirs(b, in.Lens)
+	WriteStringList(b, "asset_dirs", in.AssetDirs)
+	writeLensSpecificLocks(b, in.Lens)
+	if isSpec {
+		writeSpecTurnBudget(b, specPromptComplete(ctx))
+	} else {
+		writeShardPackTurnBudget(b, pack)
+	}
+	if ctx != nil {
+		writeTailoredKnowledgePack(b, in.Lens, ctx)
+	}
+	b.WriteString("</cr_context>\n")
+	writePromptInstructions(b, in.Lens)
+	writeExecutionOverride(b, false, false, false, pack, isSpec, specPromptComplete(ctx))
+}
+
+func shardPackForPrompt(ctx *RepoContextSummary, l *lens.ResolvedLens) *ctxpack.Pack {
+	if ctx == nil {
+		return nil
+	}
+	if ctx.ShardPack != nil {
+		return ctx.ShardPack
+	}
+	budget := inlineCapForModel(l.Model)
+	pack := ctxpack.Compile(nil, ctx.NetDiff, budget)
+	return &pack
+}
+
+func writeShardContextPack(b *strings.Builder, pack *ctxpack.Pack) {
+	if pack == nil {
+		return
+	}
+	b.WriteByte('\n')
+	b.WriteString(strings.TrimSpace(pack.Body))
+	b.WriteByte('\n')
+}
+
+func writeShardPackTurnBudget(b *strings.Builder, pack *ctxpack.Pack) {
+	if pack != nil && pack.Complete {
+		b.WriteString("- HARD TURN BUDGET: " + promptContextComplete + "\n")
+		return
+	}
+	b.WriteString("- HARD TURN BUDGET: " + promptContextIncomplete + "\n")
+}
+
+func writeSpecTurnBudget(b *strings.Builder, complete bool) {
+	if complete {
+		b.WriteString("- HARD TURN BUDGET: " + promptContextComplete + "\n")
+		return
+	}
+	b.WriteString("- HARD TURN BUDGET: " + promptSpecIncomplete + "\n")
+}
+
+func writeContextPathLines(b *strings.Builder, ctx *RepoContextSummary) {
+	if ctx == nil {
+		return
+	}
+	if ctx.BaseRef != "" {
+		_, _ = fmt.Fprintf(b, "base_ref: %s\n", ctx.BaseRef)
+	}
+	if ctx.PatchPath != "" {
+		_, _ = fmt.Fprintf(b, "snapshot_patch_path: %s\n", ctx.PatchPath)
+	}
+}
+
+func writeCommonConstraintBullets(b *strings.Builder) {
 	b.WriteString("- Automated headless review: do NOT ask the user questions or wait for confirmation.\n")
 	b.WriteString("- Read-only workspace: do NOT edit, create, delete, or stage any files in the real repository.\n")
 	b.WriteString("- Single-process execution: do NOT spawn nested subagents or multi-model broadcasts.\n")
 	b.WriteString("- Use the provided snapshot patch (includes untracked files) and <cr_diff_manifest>; do NOT call private wrapper scripts or run raw git diff.\n")
-	if isArch {
-		writeArchTurnBudget(&b, archPacked.Complete, authComplete)
-	} else {
-		writeDefaultLensTurnBudget(&b, true)
-	}
+}
+
+func writeOutputMarkdownConstraint(b *strings.Builder) {
 	b.WriteString("- Output free-form Markdown findings with exact file paths, line numbers, and concrete source evidence. Do NOT wrap output in JSON.\n")
-	if in.Lens.AxisFocus != "" {
-		_, _ = fmt.Fprintf(&b, "- AXIS FOCUS LOCK: review ONLY the %q axis. Ignore findings belonging to other axes.\n", in.Lens.AxisFocus)
+}
+
+func writeLensSkillDirs(b *strings.Builder, l *lens.ResolvedLens) {
+	if len(l.Command) > 0 && l.ExternalDir != "" {
+		_, _ = fmt.Fprintf(b, "skill_dir: %s\n", l.ExternalDir)
+		if len(l.CompanionDirs) > 0 {
+			_, _ = fmt.Fprintf(b, "companion_dirs: %s\n", strings.Join(l.CompanionDirs, ", "))
+		}
 	}
-	if in.Lens.ID == "simplification" {
+}
+
+func writeLensSpecificLocks(b *strings.Builder, l *lens.ResolvedLens) {
+	if l.AxisFocus != "" {
+		_, _ = fmt.Fprintf(b, "- AXIS FOCUS LOCK: review ONLY the %q axis. Ignore findings belonging to other axes.\n", l.AxisFocus)
+	}
+	if l.ID == lensIDSimplification {
 		b.WriteString("- SIMPLIFICATION MODE LOCK: pragmatic 'full' review mode. Do NOT question whether already-specified business requirements should exist, and do NOT suggest removing trust-boundary validation, error handling, security checks, or accessibility safeguards ('Lazy, Not Sloppy').\n")
 	}
+}
 
-	writeLensContextBody(&b, in.Lens, ctx, isArch, &archPacked, authBlock, omittedAuthDocs)
-	b.WriteString("</cr_context>\n")
-
-	if strings.TrimSpace(in.Lens.SkillContent) != "" {
+func writePromptInstructions(b *strings.Builder, l *lens.ResolvedLens) {
+	if strings.TrimSpace(l.SkillContent) != "" {
 		b.WriteString("\n<cr_lens_instructions>\n")
-		b.WriteString(strings.TrimSpace(in.Lens.SkillContent))
+		b.WriteString(strings.TrimSpace(l.SkillContent))
 		b.WriteString("\n</cr_lens_instructions>\n")
 	}
+	WriteCompanionPrinciples(b, l.CompanionSkills)
+}
 
-	WriteCompanionPrinciples(&b, in.Lens.CompanionSkills)
-
+func writeExecutionOverride(b *strings.Builder, isArch, archDiffComplete, authComplete bool, pack *ctxpack.Pack, isSpec, specComplete bool) {
 	b.WriteString("\n<cr_execution_override>\n")
 	b.WriteString("- Headless read-only single-process review: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")
 	b.WriteString("- Do NOT spawn nested subagents or workflows (invoke_subagent, define_subagent, run_workflow).\n")
 	b.WriteString("- Do NOT call exit_plan_mode or enter_plan_mode; deliver your complete Markdown review directly in this turn.\n")
 	b.WriteString("- Do NOT edit, create, delete, or stage any files in the reviewed repository.\n")
-	if isArch {
-		writeArchTurnBudget(&b, archPacked.Complete, authComplete)
-	} else {
-		writeDefaultLensTurnBudget(&b, false)
+	switch {
+	case isArch:
+		writeArchTurnBudget(b, archDiffComplete, authComplete)
+	case isSpec:
+		writeSpecTurnBudget(b, specComplete)
+	case pack != nil:
+		writeShardPackTurnBudget(b, pack)
+	default:
+		writeDefaultLensTurnBudget(b, false)
 	}
 	b.WriteString("- Output your review directly as free-form Markdown in your final message.\n")
 	b.WriteString("</cr_execution_override>\n")
-
-	return b.String()
 }
 
 // WriteOptionalBlock appends a trimmed non-empty pre-formatted XML/Markdown block.
@@ -433,26 +549,15 @@ func WriteOptionalBlock(b *strings.Builder, block string) {
 	}
 }
 
-// WriteBatchScopeContext appends <cr_batch_scope> and <cr_global_change_overview> when batching is active.
-func WriteBatchScopeContext(b *strings.Builder, phase protocol.BatchPhase, batchIndex, totalBatches int, batchFiles []string, overview string) {
-	if phase == "" {
+func writeShardScopeContext(b *strings.Builder, shardIndex, totalShards int, shardFiles []string) {
+	if totalShards <= 1 || len(shardFiles) == 0 {
 		return
 	}
-	b.WriteString("\n<cr_batch_scope>\n")
-	_, _ = fmt.Fprintf(b, "phase: %s\n", phase)
-	if totalBatches > 0 {
-		_, _ = fmt.Fprintf(b, "batch: %d/%d\n", batchIndex, totalBatches)
-	}
-	WriteStringList(b, "batch_files", batchFiles)
-	switch phase {
-	case protocol.BatchPhasePackageBatch:
-		b.WriteString("rule: Report findings ONLY for incremental changes inside batch_files. You may inspect callers across the full read-only TreeSHA workspace; anchor cross-package breakage on the breaking line in batch_files and cite affected callers in evidence. Do NOT report missing features belonging to pending batches.\n")
-	case protocol.BatchPhaseHolisticFinal:
-		b.WriteString("rule: Final holistic pass across the full branch change. Prefer snapshot_patch_path and <cr_global_change_overview> for on-demand inspection instead of reading giant inline diffs linearly.\n")
-	case protocol.BatchPhaseComplete:
-	}
-	b.WriteString("</cr_batch_scope>\n")
-	WriteOptionalBlock(b, overview)
+	b.WriteString("\n<cr_shard_scope>\n")
+	_, _ = fmt.Fprintf(b, "shard: %d/%d\n", shardIndex, totalShards)
+	WriteStringList(b, "shard_files", shardFiles)
+	b.WriteString("rule: Report findings ONLY for incremental changes inside shard_files. You may inspect callers across the full read-only workspace; anchor cross-package breakage on the breaking line in shard_files and cite affected callers in evidence.\n")
+	b.WriteString("</cr_shard_scope>\n")
 }
 
 func writeDiffManifest(b *strings.Builder, m *DiffManifest) {
@@ -480,7 +585,7 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 	b.WriteString("\n<cr_knowledge_pack>\n")
 	switch l.ID {
 	case lensIDSpec:
-		writeStringList(b, "resolved_spec_paths", ctx.SpecPaths)
+		writeSpecDocsAndDiff(b, ctx)
 		writeCommitLogSection(b, ctx.CommitLog)
 		b.WriteString("rule: Cite verbatim spec excerpts for every gap, semantic mismatch, or out-of-scope addition.\n")
 
@@ -878,7 +983,8 @@ func parseUnifiedHunkStart(line string) (int, bool) {
 }
 
 func classifyFileDomains(relPath string) []string {
-	lower := strings.ToLower(normalizeRepoPath(relPath))
+	norm := normalizeRepoPath(relPath)
+	lower := strings.ToLower(norm)
 	var domains []string
 	add := func(tag string) {
 		if !slices.Contains(domains, tag) {
@@ -889,10 +995,10 @@ func classifyFileDomains(relPath string) []string {
 	if IsDependencyManifest(lower) {
 		add("deps")
 	}
-	if isDocDomainPath(lower) {
+	if isDocDomainPath(norm) {
 		add("docs")
 	}
-	if isTestDomainPath(lower) {
+	if isTestDomainPath(norm) {
 		add("tests")
 	}
 	if containsAny(lower, "auth", "oauth", "jwt", "session", "token", "rbac", "acl", "perm", "login", "secret", "crypt", "cred", "tls") {
@@ -1029,8 +1135,15 @@ func hasAnySuffix(s string, suffixes ...string) bool {
 }
 
 // BuildArchitectureDiffPack packs ctx.NetDiff losslessly by whole-file tier
-// (T0 design/spec/manifest, T1 all-language production code) within 160 KiB.
+// (T0 design/spec/manifest, T1 all-language production code) within the
+// default 200k+ model budgets (160 KiB effective / 240 KiB raw).
 func BuildArchitectureDiffPack(ctx *RepoContextSummary) diffpack.PackedDiff {
+	return BuildArchitectureDiffPackForModel(ctx, config.DefaultArchitectureModel)
+}
+
+// BuildArchitectureDiffPackForModel packs ctx.NetDiff using the one-way
+// downward-clamped inline budgets for model's context window.
+func BuildArchitectureDiffPackForModel(ctx *RepoContextSummary, model string) diffpack.PackedDiff {
 	if ctx == nil || strings.TrimSpace(ctx.NetDiff) == "" {
 		return diffpack.PackedDiff{Complete: true}
 	}
@@ -1047,12 +1160,13 @@ func BuildArchitectureDiffPack(ctx *RepoContextSummary) diffpack.PackedDiff {
 	addAll(ctx.Architecture.UnchangedADRs)
 	addAll(ctx.Architecture.UnchangedCanonicalDocs)
 
+	caps := archInlineCapsForModel(model)
 	return diffpack.PackArchitectureDiff(ctx.NetDiff, &diffpack.PackOptions{
-		MaxBytes:         diffpack.MaxArchInlineDiffBytes,
-		ExplicitT0:       explicitT0,
-		PriorityDirs:     extractPriorityDirsFromImports(ctx.Architecture.PackageImports),
-		PriorityFiles:    normalizePathSet(ctx.Architecture.ContractFiles),
-		ArchCoveredPaths: normalizePathSet(ctx.ArchCoveredFiles),
+		MaxBytes:      caps.InlineEff,
+		MaxRawBytes:   caps.InlineRaw,
+		ExplicitT0:    explicitT0,
+		PriorityDirs:  extractPriorityDirsFromImports(ctx.Architecture.PackageImports),
+		PriorityFiles: normalizePathSet(ctx.Architecture.ContractFiles),
 	})
 }
 
@@ -1080,7 +1194,8 @@ func extractPriorityDirsFromImports(lines []string) map[string]bool {
 }
 
 // BuildAuthorityDocsBlock reads and greedily packs unchanged canonical docs and ADRs
-// within maxBytes (default 32 KiB), returning the XML block and any skipped/truncated paths.
+// within dual effective/raw byte caps (default 32 KiB effective / 48 KiB raw),
+// returning the XML block and any skipped/truncated paths.
 func BuildAuthorityDocsBlock(repoRoot string, docs *memory.CanonicalDocs, unchangedCanonical, unchangedADRs []string, maxBytes int) (inlinedBlock string, omittedDocs []string) {
 	if strings.TrimSpace(repoRoot) == "" || docs == nil {
 		return "", nil
@@ -1088,6 +1203,7 @@ func BuildAuthorityDocsBlock(repoRoot string, docs *memory.CanonicalDocs, unchan
 	if maxBytes <= 0 {
 		maxBytes = diffpack.MaxArchAuthorityDocsBytes
 	}
+	maxRawBytes := maxBytes + maxBytes/2
 	allowed := normalizePathSet(unchangedCanonical)
 	for _, adr := range unchangedADRs {
 		if norm := normalizeRepoPath(adr); norm != "" {
@@ -1107,13 +1223,14 @@ func BuildAuthorityDocsBlock(repoRoot string, docs *memory.CanonicalDocs, unchan
 	cleanRoot := filepath.Clean(repoRoot)
 	var b strings.Builder
 	b.WriteString(openTag)
-	used := len(openTag) + len(closeTag)
+	usedEff := diffpack.EffectivePromptBytes(openTag) + diffpack.EffectivePromptBytes(closeTag)
+	usedRaw := len(openTag) + len(closeTag)
 	wroteAny := false
 	firstNonEmptyRel := ""
 	firstNonEmptyData := ""
 
 	for _, rel := range ordered {
-		data := readBoundedFile(filepath.Join(cleanRoot, filepath.FromSlash(rel)), maxBytes+1)
+		data := readBoundedFile(filepath.Join(cleanRoot, filepath.FromSlash(rel)), maxRawBytes+1)
 		if strings.TrimSpace(data) == "" {
 			continue
 		}
@@ -1122,7 +1239,7 @@ func BuildAuthorityDocsBlock(repoRoot string, docs *memory.CanonicalDocs, unchan
 			firstNonEmptyData = data
 		}
 		var fits bool
-		used, wroteAny, fits = appendAuthorityDocFull(&b, rel, data, maxBytes, used, wroteAny)
+		usedEff, usedRaw, wroteAny, fits = appendAuthorityDocFull(&b, rel, data, maxBytes, maxRawBytes, usedEff, usedRaw, wroteAny)
 		if !fits {
 			omittedDocs = append(omittedDocs, rel)
 			continue
@@ -1130,8 +1247,7 @@ func BuildAuthorityDocsBlock(repoRoot string, docs *memory.CanonicalDocs, unchan
 	}
 
 	if !wroteAny && firstNonEmptyRel != "" {
-		used, wroteAny = appendAuthorityDocTruncated(&b, firstNonEmptyRel, firstNonEmptyData, maxBytes, used)
-		_ = used
+		_, _, wroteAny = appendAuthorityDocTruncated(&b, firstNonEmptyRel, firstNonEmptyData, maxBytes, maxRawBytes, usedEff, usedRaw)
 	}
 	if !wroteAny {
 		return "", omittedDocs
@@ -1140,52 +1256,52 @@ func BuildAuthorityDocsBlock(repoRoot string, docs *memory.CanonicalDocs, unchan
 	return b.String(), omittedDocs
 }
 
-func appendAuthorityDocFull(b *strings.Builder, rel, data string, maxBytes, used int, wroteAny bool) (nextUsed int, nextWrote, fits bool) {
+func appendAuthorityDocFull(b *strings.Builder, rel, data string, maxEff, maxRaw, usedEff, usedRaw int, wroteAny bool) (nextEff, nextRaw int, nextWrote, fits bool) {
 	header := fmt.Sprintf("<authority_doc path=%q>\n", rel)
 	footer := "\n</authority_doc>\n"
 	trimmed := strings.TrimRight(data, "\n")
-	entryLen := len(header) + len(trimmed) + len(footer)
-	if used+entryLen <= maxBytes {
+	entryEff := diffpack.EffectivePromptBytes(header) + diffpack.EffectivePromptBytes(trimmed) + diffpack.EffectivePromptBytes(footer)
+	entryRaw := len(header) + len(trimmed) + len(footer)
+	if usedEff+entryEff <= maxEff && usedRaw+entryRaw <= maxRaw {
 		b.WriteString(header)
 		b.WriteString(trimmed)
 		b.WriteString(footer)
-		return used + entryLen, true, true
+		return usedEff + entryEff, usedRaw + entryRaw, true, true
 	}
-	return used, wroteAny, false
+	return usedEff, usedRaw, wroteAny, false
 }
 
-func appendAuthorityDocTruncated(b *strings.Builder, rel, data string, maxBytes, used int) (nextUsed int, wrote bool) {
+func appendAuthorityDocTruncated(b *strings.Builder, rel, data string, maxEff, maxRaw, usedEff, usedRaw int) (nextEff, nextRaw int, wrote bool) {
 	header := fmt.Sprintf("<authority_doc path=%q truncated=\"true\">\n", rel)
 	footer := "\n</authority_doc>\n"
 	trimmed := strings.TrimRight(data, "\n")
-	avail := maxBytes - used - len(header) - len(footer)
-	if cut := diffpack.TruncateUTF8LineSafe(trimmed, avail); avail > 0 && cut != "" {
+	availEff := maxEff - usedEff - diffpack.EffectivePromptBytes(header) - diffpack.EffectivePromptBytes(footer)
+	availRaw := maxRaw - usedRaw - len(header) - len(footer)
+	if availEff <= 0 || availRaw <= 0 {
+		return usedEff, usedRaw, false
+	}
+	if cut, _ := diffpack.CutDualCapLineAndUTF8Safe(trimmed, availEff, availRaw); cut != "" {
 		b.WriteString(header)
 		b.WriteString(cut)
 		b.WriteString(footer)
-		return used + len(header) + len(cut) + len(footer), true
+		return usedEff + diffpack.EffectivePromptBytes(header) + diffpack.EffectivePromptBytes(cut) + diffpack.EffectivePromptBytes(footer),
+			usedRaw + len(header) + len(cut) + len(footer), true
 	}
-	return used, false
+	return usedEff, usedRaw, false
 }
 
 func writeDefaultLensTurnBudget(b *strings.Builder, includeLargeDiff bool) {
 	if includeLargeDiff {
 		b.WriteString("- Large-diff efficiency: when <cr_diff_manifest> lists >15 files or the snapshot patch exceeds ~1,500 lines, do NOT read the entire .patch file linearly chunk-by-chunk. Prioritize high-risk production source files from <cr_diff_manifest> and inspect them directly in parallel batches.\n")
 	}
-	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete all file/patch inspection in at most 5 tool-call turns by batching 8-12 parallel read_file or search calls per turn. When <cr_diff_manifest> lists >20 files, triage and audit the highest-risk production source files first and briefly note skipped low-risk test/doc files rather than reading 100+ files one by one. By turn 6 at the latest, call NO tools and output your complete Markdown review immediately.\n")
+	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Complete all file/patch inspection in at most 3 tool-call turns by batching 8-12 parallel read_file or search calls per turn. When <cr_diff_manifest> lists >20 files, triage and audit the highest-risk production source files first and briefly note skipped low-risk test/doc files rather than reading 100+ files one by one. By turn 4 at the latest, call NO tools and output your complete Markdown review immediately.\n")
 }
 
 func writeLensContextBody(b *strings.Builder, l *lens.ResolvedLens, ctx *RepoContextSummary, isArch bool, archPacked *diffpack.PackedDiff, authBlock string, omittedAuthDocs []string) {
 	if ctx == nil {
 		return
 	}
-	WriteBatchScopeContext(b, ctx.BatchPhase, ctx.BatchIndex, ctx.TotalBatches, ctx.BatchFiles, ctx.GlobalChangeOverview)
-	if ctx.BatchPhase == protocol.BatchPhaseHolisticFinal && (isArch || l.ID == lensIDSpec) {
-		WriteOptionalBlock(b, ctx.PriorBatchesDigest)
-	}
-	if ctx.BatchPhase == protocol.BatchPhaseHolisticFinal && isArch {
-		WriteOptionalBlock(b, ctx.PriorArchDigest)
-	}
+	writeShardScopeContext(b, ctx.ShardIndex, ctx.TotalShards, ctx.ShardFiles)
 	writeDiffManifest(b, &ctx.DiffManifest)
 	writeTailoredKnowledgePack(b, l, ctx)
 	if isArch {
@@ -1233,11 +1349,11 @@ func writeArchContextSections(b *strings.Builder, packed *diffpack.PackedDiff, a
 	if len(omittedAuthDocs) > 0 {
 		writeStringList(b, "omitted_authority_docs", omittedAuthDocs)
 	}
-	if packed == nil || (packed.InlineBody == "" && packed.ExcludedLockfiles == 0 && packed.ExcludedTests == 0 && len(packed.Omitted) == 0) {
+	if packed == nil || (packed.InlineBody == "" && packed.ExcludedLockfiles == 0 && packed.ExcludedTests == 0 && packed.ExcludedDocs == 0 && len(packed.Omitted) == 0) {
 		return
 	}
-	_, _ = fmt.Fprintf(b, "\n<cr_inline_production_diff complete=\"%t\" excluded_lockfiles=\"%d\" excluded_test_files=\"%d\">\n",
-		packed.Complete, packed.ExcludedLockfiles, packed.ExcludedTests)
+	_, _ = fmt.Fprintf(b, "\n<cr_inline_production_diff complete=\"%t\" excluded_lockfiles=\"%d\" excluded_test_files=\"%d\" excluded_non_design_docs=\"%d\">\n",
+		packed.Complete, packed.ExcludedLockfiles, packed.ExcludedTests, packed.ExcludedDocs)
 	if packed.InlineBody != "" {
 		b.WriteString(packed.InlineBody)
 		if !strings.HasSuffix(packed.InlineBody, "\n") {

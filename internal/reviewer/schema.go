@@ -129,28 +129,25 @@ const LeadRound2JSONSchema = `{
 
 // LensReport stores the raw Markdown report returned by one successful Review Lens.
 type LensReport struct {
-	LensID string
-	Source protocol.LensResolvedSource
-	Report string
+	LensID string                      `json:"lens_id"`
+	Source protocol.LensResolvedSource `json:"source"`
+	Report string                      `json:"report"`
 }
 
 // LeadRound1PromptInput aggregates inputs sent to Lead Reviewer on Round 1.
 type LeadRound1PromptInput struct {
-	BaseRef              string
-	TreeSHA              string
-	NetDiff              string
-	SnapshotPatchPath    string
-	ResolvedSpecPath     string
-	SpecPaths            []string
-	ModifiedDesignDocs   []string
-	ExcludedPaths        []string
-	CanonicalDocs        memory.CanonicalDocs
-	Precedents           []memory.Precedent
-	Reports              []LensReport
-	LensRuns             []protocol.LensRunSummary
-	BatchPhase           protocol.BatchPhase
-	GlobalChangeOverview string
-	PriorBatchesDigest   string
+	BaseRef            string
+	TreeSHA            string
+	NetDiff            string
+	SnapshotPatchPath  string
+	ResolvedSpecPath   string
+	SpecPaths          []string
+	ModifiedDesignDocs []string
+	ExcludedPaths      []string
+	CanonicalDocs      memory.CanonicalDocs
+	Precedents         []memory.Precedent
+	Reports            []LensReport
+	LensRuns           []protocol.LensRunSummary
 }
 
 // BuildLeadRound1Prompt renders the Lead Reviewer Round 1 arbitration prompt.
@@ -162,9 +159,6 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	_, _ = fmt.Fprintf(&b, "base_ref: %s\ntree_sha: %s\n", in.BaseRef, in.TreeSHA)
 	if in.SnapshotPatchPath != "" {
 		_, _ = fmt.Fprintf(&b, "snapshot_patch_path: %s\n", in.SnapshotPatchPath)
-	}
-	if in.BatchPhase != "" {
-		_, _ = fmt.Fprintf(&b, "batch_phase: %s\n", in.BatchPhase)
 	}
 	if in.ResolvedSpecPath != "" {
 		_, _ = fmt.Fprintf(&b, "resolved_spec_path: %s\n", in.ResolvedSpecPath)
@@ -215,9 +209,6 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 		b.WriteString("</matched_precedents>\n")
 	}
 
-	WriteOptionalBlock(&b, in.GlobalChangeOverview)
-	WriteOptionalBlock(&b, in.PriorBatchesDigest)
-
 	b.WriteString("\n<lens_run_status>\n")
 	for _, run := range in.LensRuns {
 		if run.SkipReason != "" {
@@ -238,7 +229,7 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	}
 	b.WriteString("</lens_reports>\n")
 
-	writeLeadNetDiff(&b, in.BatchPhase, in.NetDiff, in.SnapshotPatchPath)
+	writeLeadNetDiff(&b, in.NetDiff, in.SnapshotPatchPath)
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()
@@ -261,11 +252,8 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	if req.PatchPath != "" {
 		_, _ = fmt.Fprintf(&b, "snapshot_patch_path: %s\n", req.PatchPath)
 	}
-	if req.SpilloverPatchPath != "" {
-		_, _ = fmt.Fprintf(&b, "spillover_patch_path: %s\n", req.SpilloverPatchPath)
-	}
-	if req.BatchPhase != "" {
-		_, _ = fmt.Fprintf(&b, "batch_phase: %s\n", req.BatchPhase)
+	if strings.TrimSpace(req.ResolvedSpecPath) != "" {
+		_, _ = fmt.Fprintf(&b, "resolved_spec_path: %s\n", req.ResolvedSpecPath)
 	}
 
 	b.WriteString("\n[ROUND 2..N REVIEW RULES]\n")
@@ -281,7 +269,17 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 
 	writeRound2ContextBlocks(&b, req, docs, precedents)
 
-	findingsJSON, err := json.MarshalIndent(req.Findings, "", "  ")
+	closedFindings, activeFindings := partitionRound2Findings(req.Findings)
+	if len(closedFindings) > 0 {
+		b.WriteString("\n<closed_findings_anchors>\n")
+		for i := range closedFindings {
+			f := &closedFindings[i]
+			_, _ = fmt.Fprintf(&b, "- %s [%s] %s %s\n", f.ID, f.Status, formatAnchorLocation(f), f.Title)
+		}
+		b.WriteString("</closed_findings_anchors>\n")
+	}
+
+	findingsJSON, err := json.MarshalIndent(activeFindings, "", "  ")
 	if err != nil {
 		findingsJSON = []byte("[]")
 	}
@@ -297,33 +295,59 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	b.Write(responsesJSON)
 	b.WriteString("\n</author_responses>\n")
 
-	b.WriteString("\n<delta_diff>\n")
-	b.WriteString(req.DeltaDiff)
-	if req.DeltaDiff != "" && !strings.HasSuffix(req.DeltaDiff, "\n") {
-		b.WriteByte('\n')
-	}
-	b.WriteString("</delta_diff>\n")
-
-	if strings.TrimSpace(req.SpilloverDiff) != "" {
-		if len(req.SpilloverDiff) > maxInlineDiffBytes && req.SpilloverPatchPath != "" {
-			_, _ = fmt.Fprintf(&b, "\n<spillover_diff>\n[spillover_diff exceeds 64 KiB (%d bytes); use spillover_patch_path=%s for on-demand inspection]\n</spillover_diff>\n", len(req.SpilloverDiff), req.SpilloverPatchPath)
-		} else {
-			spillDiff := truncateDiffForPrompt(req.SpilloverDiff, maxInlineDiffBytes)
-			b.WriteString("\n<spillover_diff>\n")
-			b.WriteString(spillDiff)
-			if !strings.HasSuffix(spillDiff, "\n") {
-				b.WriteByte('\n')
-			}
-			b.WriteString("</spillover_diff>\n")
-		}
-	}
+	writeRound2DeltaDiff(&b, req.Round, req.DeltaDiff, req.PatchPath)
 
 	WriteOptionalBlock(&b, req.EmpiricalTestReport)
 
-	writeLeadNetDiff(&b, req.BatchPhase, req.NetDiff, req.PatchPath)
+	if req.IsFinalCheck {
+		writeLeadNetDiff(&b, req.NetDiff, req.PatchPath)
+	}
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()
+}
+
+func partitionRound2Findings(findings []protocol.Finding) (closed, active []protocol.Finding) {
+	active = make([]protocol.Finding, 0, len(findings))
+	for i := range findings {
+		if findings[i].Status.IsClosed() {
+			closed = append(closed, findings[i])
+			continue
+		}
+		active = append(active, findings[i])
+	}
+	return closed, active
+}
+
+func formatAnchorLocation(f *protocol.Finding) string {
+	switch {
+	case f.File == "":
+		return "-"
+	case f.StartLine > 0 && f.EndLine > f.StartLine:
+		return fmt.Sprintf("%s:%d-%d", f.File, f.StartLine, f.EndLine)
+	case f.StartLine > 0:
+		return fmt.Sprintf("%s:%d", f.File, f.StartLine)
+	default:
+		return f.File
+	}
+}
+
+func writeRound2DeltaDiff(b *strings.Builder, round int, deltaDiff, patchPath string) {
+	if len(deltaDiff) > maxInlineDiffBytes && patchPath != "" {
+		deltaHint := patchPath
+		if base, ok := strings.CutSuffix(patchPath, ".patch"); ok {
+			deltaHint = base + ".delta.patch"
+		}
+		_, _ = fmt.Fprintf(b, "\n<delta_diff>\n[round %d delta_diff exceeds 64 KiB (%d bytes); inspect %s on demand]\n</delta_diff>\n", round, len(deltaDiff), deltaHint)
+		return
+	}
+	truncated := truncateDiffForPrompt(deltaDiff, maxInlineDiffBytes)
+	b.WriteString("\n<delta_diff>\n")
+	b.WriteString(truncated)
+	if truncated != "" && !strings.HasSuffix(truncated, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("</delta_diff>\n")
 }
 
 func writeRound2ContextBlocks(b *strings.Builder, req *protocol.ReplyRoundRequest, docs *memory.CanonicalDocs, precedents []memory.Precedent) {
@@ -355,13 +379,11 @@ func writeRound2ContextBlocks(b *strings.Builder, req *protocol.ReplyRoundReques
 		writePrecedentsSection(b, precedents, "")
 		b.WriteString("</matched_precedents>\n")
 	}
-	WriteOptionalBlock(b, req.GlobalChangeOverview)
-	WriteOptionalBlock(b, req.PriorBatchesDigest)
 }
 
-func writeLeadNetDiff(b *strings.Builder, phase protocol.BatchPhase, netDiff, patchPath string) {
-	if phase != "" && len(netDiff) > maxInlineDiffBytes && patchPath != "" {
-		_, _ = fmt.Fprintf(b, "\n<net_diff>\n[%s diff exceeds 64 KiB (%d bytes); use snapshot_patch_path=%s and <cr_global_change_overview> for on-demand inspection]\n</net_diff>\n", phase, len(netDiff), patchPath)
+func writeLeadNetDiff(b *strings.Builder, netDiff, patchPath string) {
+	if len(netDiff) > maxInlineDiffBytes && patchPath != "" {
+		_, _ = fmt.Fprintf(b, "\n<net_diff>\n[diff exceeds 64 KiB (%d bytes); use snapshot_patch_path=%s for on-demand inspection]\n</net_diff>\n", len(netDiff), patchPath)
 		return
 	}
 	truncated := truncateDiffForPrompt(netDiff, maxInlineDiffBytes)

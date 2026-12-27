@@ -2,8 +2,8 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,9 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/protocol"
-	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/testutil"
 )
@@ -218,13 +216,12 @@ func TestSessionRunnerConversationLifecycle(t *testing.T) {
 			HomeDir:      f.HomeDir,
 			CRHome:       f.CRHome,
 			Orchestrator: orch,
-			NoBatch:      true,
 		})
 		if err != nil || env.SessionStatus != protocol.SessionStatusApproved {
 			t.Fatalf("Start: err=%v status=%v", err, env.SessionStatus)
 		}
-		if len(orch.cleaned) != 1 || !slices.Equal(orch.cleaned[0], []string{"tok-imm"}) {
-			t.Fatalf("expected [tok-imm] cleaned, got %v", orch.cleaned)
+		if len(orch.cleaned) != 0 {
+			t.Fatalf("stateless Lead Reviewer must not store or clean resume tokens, got %v", orch.cleaned)
 		}
 		st, err := Load(openTestStateRoot(t, f), env.SessionID)
 		if err != nil {
@@ -260,7 +257,6 @@ func TestSessionRunnerConversationLifecycle(t *testing.T) {
 			HomeDir:      f.HomeDir,
 			CRHome:       f.CRHome,
 			Orchestrator: orch,
-			NoBatch:      true,
 		})
 		if err != nil {
 			t.Fatalf("Start: %v", err)
@@ -334,8 +330,8 @@ func TestSessionRunnerConversationLifecycle(t *testing.T) {
 		if err != nil || overruleRes.Envelope.SessionStatus != protocol.SessionStatusApproved {
 			t.Fatalf("Resolve overrule: err=%v status=%v", err, overruleRes.Envelope.SessionStatus)
 		}
-		if len(resolveCleaned) != 1 || !slices.Equal(resolveCleaned[0], []string{"tok-esc"}) {
-			t.Fatalf("expected [tok-esc] cleaned on overrule APPROVED, got %v", resolveCleaned)
+		if len(resolveCleaned) != 0 {
+			t.Fatalf("stateless Lead Reviewer must not retain or clean tok-esc on overrule APPROVED, got %v", resolveCleaned)
 		}
 	})
 
@@ -358,7 +354,6 @@ func TestSessionRunnerConversationLifecycle(t *testing.T) {
 			HomeDir:      f.HomeDir,
 			CRHome:       f.CRHome,
 			Orchestrator: orch,
-			NoBatch:      true,
 		})
 		if err != nil || env.SessionStatus != protocol.SessionStatusApproved {
 			t.Fatalf("Start: err=%v status=%v", err, env.SessionStatus)
@@ -370,8 +365,8 @@ func TestSessionRunnerConversationLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		if !slices.Equal(st.RunnerConversations, []string{"tok-keep"}) || st.ResumeToken != "tok-keep" {
-			t.Fatalf("expected retained tok-keep, got token=%q convs=%v", st.ResumeToken, st.RunnerConversations)
+		if st.ResumeToken != "" || len(st.RunnerConversations) != 0 {
+			t.Fatalf("stateless Lead Reviewer must not persist tok-keep, got token=%q convs=%v", st.ResumeToken, st.RunnerConversations)
 		}
 	})
 
@@ -396,221 +391,229 @@ func TestSessionRunnerConversationLifecycle(t *testing.T) {
 			t.Fatalf("unexpected drain: drained=%v convs=%v", drained, st.RunnerConversations)
 		}
 	})
-
-	t.Run("runBatchRound1 preserves previous token on StartRound1 error", func(t *testing.T) {
-		f := testutil.NewRepoFixture(t)
-		f.WriteFile("a.go", []byte("package main\nfunc A() {}\n"))
-		f.CommitAll("seed")
-		rr := openTestStateRoot(t, f)
-		const batch1ConvID = "conv-batch-1"
-		st := &State{
-			SessionID:           "sess_b1_err",
-			BaseRef:             "HEAD~1",
-			ResumeToken:         batch1ConvID,
-			RunnerConversations: []string{batch1ConvID},
-			NextFindingSeq:      1,
-		}
-		if err := Save(rr, st); err != nil {
-			t.Fatalf("Save: %v", err)
-		}
-		orch := &fakeLifecycleOrch{
-			startFn: func(protocol.Round1Request) (protocol.Round1Result, error) {
-				return protocol.Round1Result{}, errors.New("runner boom")
-			},
-		}
-		cov := EmptyBatchCoverage(time.Now())
-		cleared, retired, err := runBatchRound1(t.Context(), &batchLoopParams{
-			stateRoot: rr,
-			repoRoot:  f.RepoDir,
-			state:     st,
-			cov:       &cov,
-			cfg:       &config.SessionConfig{},
-			orch:      orch,
-			nowFn:     time.Now,
-		}, &snapshot.Snapshot{TreeSHA: "deadbeef"}, nil, nil, &batchRound1Spec{
-			phase: protocol.BatchPhasePackageBatch,
-			label: "Batch 2/2",
-		})
-		_ = cleared
-		if err == nil || len(retired) != 0 || len(orch.cleaned) != 0 || st.ResumeToken != "conv-batch-1" {
-			t.Fatalf("expected error with preserved token and zero clean calls, got err=%v retired=%v cleaned=%v token=%q",
-				err, retired, orch.cleaned, st.ResumeToken)
-		}
-		loaded, loadErr := Load(rr, st.SessionID)
-		if loadErr != nil || loaded.ResumeToken != "conv-batch-1" {
-			t.Fatalf("expected on-disk ResumeToken preserved, got loaded=%+v err=%v", loaded, loadErr)
-		}
-	})
-
-	t.Run("finishPendingEmpty cleans retired and final tokens and emits completion heartbeat", func(t *testing.T) {
-		f := testutil.NewRepoFixture(t)
-		f.WriteFile("a.go", []byte("package main\nfunc A() {}\n"))
-		f.CommitAll("seed")
-		baseSnap, err := snapshot.Capture(t.Context(), snapshot.CaptureOptions{RepoRoot: f.RepoDir})
-		if err != nil {
-			t.Fatalf("Capture: %v", err)
-		}
-		rr := openTestStateRoot(t, f)
-		const oldTok, finalTok = "conv-old-batch", "conv-holistic-final"
-		st := &State{
-			SessionID:           "sess_hf_clean",
-			BaseRef:             "HEAD~1",
-			BaseTreeSHA:         baseSnap.TreeSHA,
-			ResumeToken:         oldTok,
-			RunnerConversations: []string{oldTok},
-			NextFindingSeq:      1,
-		}
-		orch := &fakeLifecycleOrch{
-			startFn: func(protocol.Round1Request) (protocol.Round1Result, error) {
-				return protocol.Round1Result{ResumeToken: finalTok}, nil
-			},
-		}
-		cov := EmptyBatchCoverage(time.Now())
-		var stderr strings.Builder
-		if fErr := finishPendingEmpty(t.Context(), &batchLoopParams{
-			stateRoot: rr,
-			repoRoot:  f.RepoDir,
-			state:     st,
-			cov:       &cov,
-			cfg:       &config.SessionConfig{},
-			orch:      orch,
-			stderr:    &stderr,
-			nowFn:     time.Now,
-		}, &baseSnap, &ReconciledCoverage{TotalChangedFiles: 1}, nil, nil, nil); fErr != nil {
-			t.Fatalf("finishPendingEmpty: %v", fErr)
-		}
-		if len(orch.cleaned) != 1 || !slices.Equal(orch.cleaned[0], []string{oldTok, finalTok}) {
-			t.Fatalf("expected [%s %s] cleaned, got %v", oldTok, finalTok, orch.cleaned)
-		}
-		if !strings.Contains(stderr.String(), "[holistic_final approved; review complete]") {
-			t.Fatalf("expected completion heartbeat on stderr, got %q", stderr.String())
-		}
-	})
 }
 
-func TestArchReviewedBlobMatchesRound1SnapshotOnly(t *testing.T) {
-	cov := EmptyBatchCoverage(time.Now())
-	baseBlobs := map[string]string{"a.go": "baseA", "b.go": "baseB", "spill.go": "baseS"}
-	curBlobs := map[string]string{"a.go": "r2BlobA", "b.go": "r1BlobB", "spill.go": "spillBlob"}
-	// Architecture only reviewed Round 1 snapshots: a.go at r1BlobA (later edited to r2BlobA), b.go at r1BlobB.
-	archBlobs := map[string]string{"a.go": "r1BlobA", "b.go": "r1BlobB"}
+func TestResolvedSpecAndCumulativeTokensPersistence(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	rr := openTestStateRoot(t, f)
+	defer func() { _ = rr.Close() }()
 
-	advanceFilesToCurBlobs(&cov, []string{"a.go", "b.go"}, baseBlobs, curBlobs, archBlobs)
-	advanceFilesToCurBlobs(&cov, []string{"spill.go"}, baseBlobs, curBlobs, nil)
-
-	if cov.Files["a.go"].ArchReviewedBlob != "" {
-		t.Fatalf("edited Round 2+ blob must NOT be stamped ArchReviewedBlob, got %+v", cov.Files["a.go"])
-	}
-	if cov.Files["b.go"].ArchReviewedBlob != "r1BlobB" {
-		t.Fatalf("untouched Round 1 blob must be stamped ArchReviewedBlob, got %+v", cov.Files["b.go"])
-	}
-	if cov.Files["spill.go"].ArchReviewedBlob != "" {
-		t.Fatalf("spillover file must NOT be stamped ArchReviewedBlob, got %+v", cov.Files["spill.go"])
-	}
-
-	// markBatchComplete must NOT overwrite unreviewed post-edit or spillover entries.
+	now := time.Now().UTC()
 	st := &State{
-		SessionID:      "sess_mark",
-		BatchArchBlobs: archBlobs,
-		LensRuns:       []protocol.LensRunSummary{{Lens: "architecture", Status: "ok"}},
+		SchemaVersion:         protocol.SchemaVersion,
+		SessionID:             "sess_20261225_01",
+		SessionStatus:         protocol.SessionStatusActive,
+		ExitCode:              protocol.ExitChangesRequested,
+		Round:                 1,
+		ResolvedSpecPath:      "docs/specs/main.md",
+		CumulativeInputTokens: 4321,
+		CreatedAt:             now,
+		UpdatedAt:             now,
 	}
-	markBatchComplete(st, &cov, 3, time.Now())
-	if cov.Files["a.go"].ArchReviewedBlob != "" || cov.Files["spill.go"].ArchReviewedBlob != "" {
-		t.Fatalf("markBatchComplete stamped unreviewed blobs: a=%+v spill=%+v", cov.Files["a.go"], cov.Files["spill.go"])
+	if err := Save(rr, st); err != nil {
+		t.Fatalf("Save: %v", err)
 	}
-	if cov.Files["b.go"].ArchReviewedBlob != "r1BlobB" {
-		t.Fatalf("markBatchComplete lost reviewed blob: b=%+v", cov.Files["b.go"])
+	raw, err := rr.ReadFile(Rel(rr, st.SessionID) + "/" + stateFileName)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
 	}
-}
-
-func TestDigestPruningOnRevertBaseDriftAndReEdit(t *testing.T) {
-	cov := EmptyBatchCoverage(time.Now())
-	cov.Files["mod.go"] = FileCoverageEntry{BaseBlob: "base1", ApprovedBlob: "cur1"}
-	UpsertPriorDigestItem(&cov, &PriorDigestItem{SessionID: "s1", FindingID: "F-1", BaseBlob: "base1", Status: protocol.FindingStatusOpen, File: "mod.go", Title: "open"})
-	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s1", FindingID: "F-1", BaseBlob: "base1", Status: protocol.FindingStatusOpen, File: "mod.go", Title: "arch open"})
-
-	// Same-base revert must prune both digest slices.
-	if !pruneRevertedCursor(&cov, "mod.go", "base1") {
-		t.Fatal("expected pruneRevertedCursor true")
+	if strings.Contains(string(raw), "spec_pinned") {
+		t.Fatalf("dead spec_pinned must not be serialized: %s", string(raw))
 	}
-	if len(cov.PriorDigestItems) != 0 || len(cov.PriorArchItems) != 0 {
-		t.Fatalf("same-base revert leaked digest items: digest=%+v arch=%+v", cov.PriorDigestItems, cov.PriorArchItems)
+	if !strings.Contains(string(raw), `"cumulative_input_tokens": 4321`) {
+		t.Fatalf("expected cumulative_input_tokens in JSON, got %s", string(raw))
 	}
-
-	// Empty BaseBlob (formerly added file) must be pruned once base_ref includes the file.
-	UpsertPriorDigestItem(&cov, &PriorDigestItem{SessionID: "s1", FindingID: "F-2", BaseBlob: "", Status: protocol.FindingStatusOpen, File: "added.go", Title: "added"})
-	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s1", FindingID: "F-2", BaseBlob: "", Status: protocol.FindingStatusOpen, File: "added.go", Title: "arch added"})
-	pruneAllStaleBaseDigestItems(&cov, map[string]string{"added.go": "newBaseBlob"})
-	if len(cov.PriorDigestItems) != 0 || len(cov.PriorArchItems) != 0 {
-		t.Fatalf("empty BaseBlob items survived base drift: digest=%+v arch=%+v", cov.PriorDigestItems, cov.PriorArchItems)
-	}
-
-	// Re-editing a file in a later session drops prior-session non-ruling ArchItems while keeping rulings.
-	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s1", FindingID: "F-3", BaseBlob: "b", Status: protocol.FindingStatusOpen, File: "x.go", Title: "stale"})
-	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s1", FindingID: "F-4", BaseBlob: "b", Status: protocol.FindingStatusRebuttalAccepted, File: "x.go", Title: "kept ruling"})
-	UpsertPriorArchItem(&cov, &PriorArchItem{SessionID: "s2", FindingID: "F-5", BaseBlob: "b", Status: protocol.FindingStatusOpen, File: "x.go", Title: "fresh"})
-	if len(cov.PriorArchItems) != 2 || cov.PriorArchItems[0].FindingID != "F-4" || cov.PriorArchItems[1].FindingID != "F-5" {
-		t.Fatalf("unexpected PriorArchItems after re-edit upsert: %+v", cov.PriorArchItems)
-	}
-
-	// prunePendingNonRulingArchItems clears stale non-ruling items for pending files while keeping rulings.
-	prunePendingNonRulingArchItems(&cov, []PendingFile{{Path: "x.go"}})
-	if len(cov.PriorArchItems) != 1 || cov.PriorArchItems[0].FindingID != "F-4" {
-		t.Fatalf("expected only ruling F-4 retained after pending prune, got %+v", cov.PriorArchItems)
-	}
-
-	// Cumulative replay in recordDigestFromFindings/recordArchDigestFromFindings must not resurrect reverted or unreviewed findings.
-	st := &State{SessionID: "s2", Findings: []protocol.Finding{
-		{ID: "F-6", Lenses: []string{"architecture"}, Severity: protocol.SeverityAdvisory, Status: protocol.FindingStatusOpen, File: "rev.go", Title: "reverted"},
-		{ID: "F-7", Lenses: []string{"architecture"}, Severity: protocol.SeverityAdvisory, Status: protocol.FindingStatusOpen, File: "sp.go", Title: "spillover"},
-	}}
-	cov.Files = map[string]FileCoverageEntry{"sp.go": {BaseBlob: "b", ApprovedBlob: "s2"}}
-	cov.PriorDigestItems, cov.PriorArchItems = nil, nil
-	recordDigestFromFindings(&cov, st, nil, map[string]string{"rev.go": "b", "sp.go": "b"})
-	recordArchDigestFromFindings(&cov, st, map[string]string{"rev.go": "b", "sp.go": "b"})
-	if len(cov.PriorArchItems) != 0 || len(cov.PriorDigestItems) != 1 || cov.PriorDigestItems[0].File != "sp.go" {
-		t.Fatalf("resurrected stale items: digest=%+v arch=%+v", cov.PriorDigestItems, cov.PriorArchItems)
-	}
-
-	// Active batch replay after reverting a file to base must prune and not resurrect it even if cov.Files becomes empty.
-	st.Batch = &protocol.BatchState{Active: true, Phase: protocol.BatchPhasePackageBatch, BatchFiles: []string{"rev.go"}}
-	cov.Files = map[string]FileCoverageEntry{"rev.go": {BaseBlob: "b", ApprovedBlob: "s2"}}
-	cov.PriorDigestItems, cov.PriorArchItems = nil, nil
-	baseMap := map[string]string{"rev.go": "b"}
-	advanceFilesToCurBlobs(&cov, []string{"rev.go"}, baseMap, baseMap, nil)
-	recordDigestFromFindings(&cov, st, nil, baseMap)
-	recordArchDigestFromFindings(&cov, st, baseMap)
-	if len(cov.Files) != 0 || len(cov.PriorDigestItems) != 0 || len(cov.PriorArchItems) != 0 {
-		t.Fatalf("reverted batch file resurrected: files=%+v digest=%+v arch=%+v", cov.Files, cov.PriorDigestItems, cov.PriorArchItems)
+	loaded, err := Load(rr, st.SessionID)
+	if err != nil || loaded.ResolvedSpecPath != "docs/specs/main.md" || loaded.CumulativeInputTokens != 4321 {
+		t.Fatalf("Load mismatch: err=%v state=%+v", err, loaded)
 	}
 }
 
-func TestFormatPriorArchDigestExact1000BoundaryAndEmptySessionID(t *testing.T) {
-	items := make([]PriorArchItem, 0, 1050)
-	for i := range 1050 {
-		items = append(items, PriorArchItem{
-			SessionID: "sess_1",
-			FindingID: fmt.Sprintf("F-%04d", i),
-			Status:    protocol.FindingStatusOpen,
-			File:      "internal/pkg/service.go",
-			Title:     "architecture check item padding text",
-		})
+func TestRemoveLockedOrphanWorktreeFallbackAndTombstone(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	rr := openTestStateRoot(t, f)
+
+	// Path 1: Tombstone rename removes entire directory cleanly.
+	wtTomb := "deadbeef"
+	wtTombRel := "worktrees/" + wtTomb
+	if err := rr.WriteFileAtomic(wtTombRel+"/sessions/sess_20261201_01/session.json", []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("seed tombstone wt: %v", err)
 	}
-	out := FormatPriorArchDigest(items)
-	if len(out) > priorArchDigestMaxBytes {
-		t.Fatalf("FormatPriorArchDigest exceeded %d bytes: len=%d\n%s", priorArchDigestMaxBytes, len(out), out)
+	lockTomb, err := rr.OpenExistingLockFile(wtTombRel, lockFileName, 0o600)
+	if err != nil {
+		t.Fatalf("open tomb lock: %v", err)
 	}
-	if !strings.Contains(out, "older architecture entries omitted") {
-		t.Fatalf("expected omission marker in large digest")
+	if err = lockExclusiveNB(lockTomb); err != nil {
+		t.Fatalf("lock tomb: %v", err)
+	}
+	if err = removeLockedOrphanWorktree(rr, wtTomb, lockTomb, false); err != nil {
+		t.Fatalf("removeLockedOrphanWorktree(tombstone): %v", err)
+	}
+	if _, statErr := rr.Stat(wtTombRel); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected tombstone wt removed, stat err=%v", statErr)
+	}
+	entries, err := rr.ReadDir("worktrees")
+	if err != nil {
+		t.Fatalf("ReadDir worktrees: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), trashDirPrefix) {
+			t.Fatalf("unexpected leftover trash dir %s", entry.Name())
+		}
 	}
 
-	// Empty SessionID mixed with one named SessionID must NOT trigger multi-session prefix.
-	mixed := []PriorArchItem{
-		{SessionID: "", FindingID: "F-1", Status: protocol.FindingStatusOpen, File: "a.go", Title: "one"},
-		{SessionID: "sess_1", FindingID: "F-2", Status: protocol.FindingStatusOpen, File: "b.go", Title: "two"},
+	// Path 2: Forced fallback wipes non-lock children under lock, unlocks, then removes empty shell non-recursively.
+	wtFallback := "cafebabe"
+	wtFallbackRel := "worktrees/" + wtFallback
+	if err = rr.WriteFileAtomic(wtFallbackRel+"/sessions/sess_20261201_01/session.json", []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("seed fallback wt: %v", err)
 	}
-	mixedOut := FormatPriorArchDigest(mixed)
-	if strings.Contains(mixedOut, "sess_1:F-2") {
-		t.Fatalf("empty SessionID must not trigger multi-session prefix:\n%s", mixedOut)
+	if err = rr.WriteFileAtomic(wtFallbackRel+"/wave_checkpoint/manifest.json", []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("seed fallback checkpoint: %v", err)
+	}
+	lockFallback, err := rr.OpenExistingLockFile(wtFallbackRel, lockFileName, 0o600)
+	if err != nil {
+		t.Fatalf("open fallback lock: %v", err)
+	}
+	if err = lockExclusiveNB(lockFallback); err != nil {
+		t.Fatalf("lock fallback: %v", err)
+	}
+	if err = removeLockedOrphanWorktree(rr, wtFallback, lockFallback, true); err != nil {
+		t.Fatalf("removeLockedOrphanWorktree(fallback): %v", err)
+	}
+	if _, statErr := rr.Stat(wtFallbackRel); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected fallback wt removed, stat err=%v", statErr)
+	}
+
+	// Path 3: Forced fallback refuses to wipe when a child cannot be removed (non-empty shell preserved).
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only test requires non-root user")
+	}
+	wtProtected := "feedface"
+	wtProtectedRel := "worktrees/" + wtProtected
+	subRel := wtProtectedRel + "/sessions/locked_sub"
+	if err = rr.WriteFileAtomic(subRel+"/session.json", []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("seed protected wt: %v", err)
+	}
+	subAbs := filepath.Join(rr.Layout().RepoStateDir, filepath.FromSlash(subRel))
+	if err = os.Chmod(subAbs, 0o500); err != nil { //nolint:gosec // test chmod injects delete failure on temp dir
+		t.Fatalf("chmod subAbs: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(subAbs, 0o700) }) //nolint:gosec // restore temp dir permissions in cleanup
+
+	lockProtected, err := rr.OpenExistingLockFile(wtProtectedRel, lockFileName, 0o600)
+	if err != nil {
+		t.Fatalf("open protected lock: %v", err)
+	}
+	if err = lockExclusiveNB(lockProtected); err != nil {
+		t.Fatalf("lock protected: %v", err)
+	}
+	if rmErr := removeLockedOrphanWorktree(rr, wtProtected, lockProtected, true); rmErr == nil {
+		t.Fatal("expected error when non-lock child cannot be removed in fallback path")
+	}
+	// Directory and its unremovable child must still exist.
+	if _, statErr := rr.Stat(subRel + "/session.json"); statErr != nil {
+		t.Fatalf("expected protected child intact after failed fallback, got %v", statErr)
+	}
+	// Lock must have been released cleanly.
+	reLock, err := rr.OpenExistingLockFile(wtProtectedRel, lockFileName, 0o600)
+	if err != nil {
+		t.Fatalf("reopen protected lock: %v", err)
+	}
+	defer func() { _ = reLock.Close() }()
+	if err := lockExclusiveNB(reLock); err != nil {
+		t.Fatalf("expected lock released after failed fallback, got %v", err)
+	}
+	_ = unlockFile(reLock)
+}
+
+func TestLoadLatestWithDiagSkipsCorruptAndExplicitLoadFailFast(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	rr := openTestStateRoot(t, f)
+	base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	valid := &State{
+		SchemaVersion: protocol.SchemaVersion,
+		SessionID:     "sess_20261220_01",
+		SessionStatus: protocol.SessionStatusApproved,
+		ExitCode:      protocol.ExitApproved,
+		Round:         1,
+		CreatedAt:     base,
+		UpdatedAt:     base,
+	}
+	if err := Save(rr, valid); err != nil {
+		t.Fatalf("Save valid: %v", err)
+	}
+	// Newer corrupt session dir.
+	if err := rr.WriteFileAtomic(Rel(rr, "sess_20261221_01")+"/"+stateFileName, []byte("{broken json"), 0o600); err != nil {
+		t.Fatalf("write corrupt session: %v", err)
+	}
+	// Newer empty stateless dir (no session.json).
+	if err := rr.MkdirAll(Rel(rr, "sess_20261222_01"), 0o700); err != nil {
+		t.Fatalf("mkdir empty session: %v", err)
+	}
+
+	var stderr strings.Builder
+	got, err := LoadLatestWithDiag(rr, &stderr)
+	if err != nil {
+		t.Fatalf("LoadLatestWithDiag: %v", err)
+	}
+	if got.SessionID != valid.SessionID {
+		t.Fatalf("LoadLatestWithDiag returned %s, want %s", got.SessionID, valid.SessionID)
+	}
+	diagText := stderr.String()
+	if strings.Count(diagText, "\n") != 1 || !strings.Contains(diagText, "corrupt") {
+		t.Fatalf("expected exactly 1 single-line corrupt diag, got %q", diagText)
+	}
+
+	// Explicit Load on corrupt session ID must remain Fail-Fast.
+	if _, err := Load(rr, "sess_20261221_01"); err == nil {
+		t.Fatal("expected explicit Load on corrupt session ID to fail")
+	}
+
+	// Remove valid session -> LoadLatestWithDiag returns ErrSessionNotFound with 1 diag line.
+	if err := rr.RemoveAll(Rel(rr, valid.SessionID)); err != nil {
+		t.Fatalf("remove valid session: %v", err)
+	}
+	stderr.Reset()
+	if _, err := LoadLatestWithDiag(rr, &stderr); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("expected ErrSessionNotFound when only corrupt exists, got %v", err)
+	}
+	if strings.Count(stderr.String(), "\n") != 1 {
+		t.Fatalf("expected 1 diag line when returning ErrSessionNotFound, got %q", stderr.String())
+	}
+}
+
+func TestInspectOrphanWorktreeCountsFreshWaveCheckpointAsActive(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	rr := openTestStateRoot(t, f)
+	defer func() { _ = rr.Close() }()
+	old := time.Now().UTC().Add(-8 * 24 * time.Hour)
+	st := &State{
+		SchemaVersion: protocol.SchemaVersion,
+		SessionID:     "sess_old",
+		SessionStatus: protocol.SessionStatusActive,
+		Round:         1,
+		CreatedAt:     old,
+		UpdatedAt:     old,
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
+	}
+	wtRel := "worktrees/wavefresh"
+	if err = rr.WriteFileAtomic(wtRel+"/sessions/sess_old/session.json", data, 0o600); err != nil {
+		t.Fatalf("write old session: %v", err)
+	}
+	if err = rr.WriteFileAtomic(wtRel+"/wave_checkpoint/manifest.json", []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write fresh wave checkpoint: %v", err)
+	}
+	insp := inspectOrphanWorktree(rr, "wavefresh")
+	lastActive := resolveOrphanLastActive(rr, "wavefresh", &insp)
+	if time.Since(lastActive) > time.Minute {
+		t.Fatalf("lastActive = %s, want fresh wave_checkpoint activity", lastActive)
+	}
+	if isPastGrace(lastActive, time.Now().UTC(), 168*time.Hour) {
+		t.Fatalf("fresh wave_checkpoint must protect orphan worktree from 7d GC")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -107,9 +108,6 @@ func Run(ctx context.Context, opts *Options) Report {
 	if opts != nil {
 		o = *opts
 	}
-	if o.LookPath == nil {
-		o.LookPath = exec.LookPath
-	}
 	if o.ProbeTimeout <= 0 {
 		o.ProbeTimeout = defaultProbeTimeout
 	}
@@ -137,7 +135,11 @@ func Run(ctx context.Context, opts *Options) Report {
 }
 
 func checkGit(ctx context.Context, report *Report, opts *Options) (statefs.Layout, bool) {
-	gitPath, err := opts.LookPath("git")
+	lookPath := opts.LookPath
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	gitPath, err := lookPath("git")
 	if err != nil {
 		report.add(
 			CategoryGit,
@@ -208,7 +210,33 @@ func checkConfig(report *Report, opts *Options) (config.Config, bool) {
 	}
 
 	report.add(CategoryConfig, "config_validate", StatusOK, "all configuration fields are valid", "")
+	checkClaudeEnvSecrets(report, &cfg)
 	return cfg, true
+}
+
+var secretEnvKeyPattern = regexp.MustCompile(`(?i)(key|token|secret|password)`)
+
+func checkClaudeEnvSecrets(report *Report, cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	keys := make([]string, 0, len(cfg.Runners.Claude.Env))
+	for key := range cfg.Runners.Claude.Env {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		if !secretEnvKeyPattern.MatchString(key) {
+			continue
+		}
+		report.add(
+			CategoryConfig,
+			"runners_claude_env_secret:"+key,
+			StatusWarn,
+			fmt.Sprintf("runners.claude.env key %q looks like a literal secret; reference a host environment variable via runners.claude.api_key_env instead", key),
+			"remove the literal secret from config.yaml and set runners.claude.api_key_env to the host environment variable name",
+		)
+	}
 }
 
 type runnerSet struct {
@@ -227,6 +255,7 @@ func collectRunners(cfg *config.Config, opts *Options) runnerSet {
 	}
 	seen := make(map[string]bool)
 	addRunnerModel := func(name, model string) {
+		name = config.CanonicalRunnerName(name)
 		if name == "" {
 			return
 		}
@@ -240,7 +269,7 @@ func collectRunners(cfg *config.Config, opts *Options) runnerSet {
 		}
 	}
 
-	lead := strings.TrimSpace(cfg.LeadReviewer.Runner)
+	lead := config.CanonicalRunnerName(cfg.LeadReviewer.Runner)
 	if lead != "" {
 		rs.isLead[lead] = true
 		addRunnerModel(lead, cfg.LeadReviewer.Model)
@@ -252,6 +281,7 @@ func collectRunners(cfg *config.Config, opts *Options) runnerSet {
 
 func collectEnabledLensRunners(rs *runnerSet, cfg *config.Config, opts *Options, add func(name, model string)) {
 	recordLens := func(name, model string) {
+		name = config.CanonicalRunnerName(name)
 		if name == "" {
 			return
 		}
@@ -307,7 +337,7 @@ func checkRunners(ctx context.Context, report *Report, cfg *config.Config, opts 
 	lookErrs := make(map[string]error)
 	enabledLensFound := 0
 	for _, name := range rs.names {
-		path, err := opts.LookPath(name)
+		path, err := resolveRunnerBinary(name, opts.LookPath)
 		if err != nil {
 			lookErrs[name] = err
 			continue
@@ -353,14 +383,33 @@ func checkRunners(ctx context.Context, report *Report, cfg *config.Config, opts 
 	}
 
 	if opts.ProbeRunners {
-		probeRunners(ctx, report, &rs, resolved, opts)
+		probeRunners(ctx, report, &rs, resolved, opts, cfg)
 	}
 }
 
-func probeRunners(ctx context.Context, report *Report, rs *runnerSet, resolved map[string]string, opts *Options) {
+func resolveRunnerBinary(name string, lookPath func(string) (string, error)) (string, error) {
+	if lookPath == nil {
+		return runner.ResolveBinary(name)
+	}
+	if runner.CanonicalName(name) == runner.RunnerNameQoder {
+		for _, candidate := range []string{runner.DefaultQoderCLIBinary, runner.FallbackQoderBinary} {
+			if path, err := lookPath(candidate); err == nil {
+				return path, nil
+			}
+		}
+		return "", fmt.Errorf("%w: neither %q nor %q found in PATH", runner.ErrRunnerUnavailable, runner.DefaultQoderCLIBinary, runner.FallbackQoderBinary)
+	}
+	return lookPath(name)
+}
+
+func probeRunners(ctx context.Context, report *Report, rs *runnerSet, resolved map[string]string, opts *Options, cfg *config.Config) {
 	factory := opts.RunnerFactory
 	if factory == nil {
-		factory = runner.NewByName
+		if cfg != nil {
+			factory = runner.NewFactory(cfg.Runners.Claude.ClaudeOptions())
+		} else {
+			factory = runner.NewByName
+		}
 	}
 
 	probeDir, err := statefs.NewTempDir(probeTempPattern)
