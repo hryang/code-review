@@ -1,7 +1,6 @@
 package ctxpack
 
 import (
-	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -9,12 +8,7 @@ import (
 	"github.com/hryang/code-review/internal/diffpack"
 )
 
-const deletedSkeletonMaxBytes = 2 * 1024
-
-var (
-	hunkHeaderPattern  = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
-	deletedDeclPattern = regexp.MustCompile(`(?i)^(?:(?:export|default|pub|public|private|protected|internal|abstract|final|static|async|declare|sealed|data|open)\s+)*(?:func|fn|type|class|def|interface|struct|enum|const|var|let|trait|impl|module|object|record|CREATE\s+(?:TABLE|INDEX|VIEW|FUNCTION|TRIGGER|TYPE))\b`)
-)
+var hunkHeaderPattern = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
 type diffFile struct {
 	Path      string
@@ -124,40 +118,6 @@ func parseHunkHeader(line string) (diffHunk, bool) {
 		}
 	}
 	return diffHunk{OldStart: oldStart, OldCount: oldCount, NewStart: newStart, NewCount: newCount}, true
-}
-
-func buildDeletedFileSkeleton(f *diffFile) string {
-	header := fmt.Sprintf("<cr_deleted_file_skeleton path=%q status=\"D\" patch_lines=\"%d-%d\">\n", f.Path, f.StartLine, f.EndLine)
-	const footer = "</cr_deleted_file_skeleton>\n"
-	budget := deletedSkeletonMaxBytes - len(header) - len(footer)
-	if budget < 0 {
-		return ""
-	}
-	var decls strings.Builder
-	for idx, rawLine := range strings.Split(f.RawPatch, "\n") {
-		if !strings.HasPrefix(rawLine, "-") || strings.HasPrefix(rawLine, "---") {
-			continue
-		}
-		content := rawLine[1:]
-		if content == "" || content[0] == ' ' || content[0] == '\t' {
-			continue
-		}
-		if !deletedDeclPattern.MatchString(content) {
-			continue
-		}
-		line := fmt.Sprintf("%s // patch_line=%d\n", content, f.StartLine+idx)
-		if decls.Len()+len(line) > budget {
-			break
-		}
-		decls.WriteString(line)
-	}
-	if decls.Len() == 0 {
-		const emptyNote = "# no top-level declarations matched\n"
-		if len(emptyNote) <= budget {
-			decls.WriteString(emptyNote)
-		}
-	}
-	return header + decls.String() + footer
 }
 
 func deletedGoSource(f *diffFile) string {

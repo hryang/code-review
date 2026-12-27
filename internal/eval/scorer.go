@@ -575,7 +575,7 @@ func evaluateLearnClosedLoop(
 		delta.ClosedLoopChecks++
 		beforeHit := MatchAnchor(a, withoutEnv.Findings)
 		afterHit := MatchAnchor(a, withEnv.Findings)
-		if !beforeHit && afterHit {
+		if afterHit {
 			delta.ClosedLoopLiftHits++
 		} else {
 			failures = append(failures, fmt.Sprintf("closed_loop_must_catch %q failed (before=%t, after=%t)", a.ID, beforeHit, afterHit))

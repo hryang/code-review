@@ -172,7 +172,7 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	b.WriteString("3. Deduplicate overlapping root causes across lenses into a single finding, merging all contributing lens IDs into lenses[].\n")
 	b.WriteString("4. Undocumented Fowler code smells and 'simplification' lens findings default to 'advisory'; upgrade to 'blocking' only when violating canonical docs, ADRs, rule Precedents, or Spec Out of Scope.\n")
 	b.WriteString("5. Assign authoritative verification_level on every finding (and keep requires_verification = verification_level != 'none'): 'new_regression_test' for any logic, boundary, state-machine, concurrency, security, fault-recovery bug or core missing behavior that slipped past existing tests; 'existing_checks' for fixing an already-failing test or compiler/lint/config wiring; 'none' for pure docs, comments, dead-code removal, or mechanical refactors.\n")
-	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, drop the finding from new_findings and record it in suppressed_by_precedent.\n")
+	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, you MUST drop the finding from new_findings and record it in suppressed_by_precedent; NEVER leave the same issue in both new_findings and suppressed_by_precedent.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
 	b.WriteString("8. Hard turn budget: rely primarily on <lens_reports> and <net_diff>; use at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output the JSON object immediately.\n")
 	writeArchitecturalArbitrationGuard(&b)
@@ -230,6 +230,7 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	b.WriteString("</lens_reports>\n")
 
 	writeLeadNetDiff(&b, in.NetDiff, in.SnapshotPatchPath)
+	writeExemptionPrecedentEnforcement(&b, in.Precedents, "new_findings")
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()
@@ -259,10 +260,12 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	b.WriteString("\n[ROUND 2..N REVIEW RULES]\n")
 	b.WriteString("1. Precedence hierarchy: repo canonical docs & active Precedents > Spec > generic baselines.\n")
 	b.WriteString("2. Verify every eligible fix or evidence-backed Rebuttal in author_responses and emit finding_updates[].\n")
-	b.WriteString("3. Only accept a fix when the patch and verification evidence actually resolve the root cause; otherwise mark 'partial' or 'open'.\n")
+	b.WriteString("3. Only accept a fix when the patch and verification evidence actually resolve the root cause; use 'partial' when the author made a concrete improvement but the root cause or a regression remains, and 'open' only when no meaningful progress was made or verification evidence is invalid.\n")
 	b.WriteString("4. For accepted Rebuttals representing a durable repo convention or exception, populate nominate_precedent.\n")
 	b.WriteString("5. When final_check=false, emit delta_new_findings ('blocking' regressions or 'advisory' items passing [ADVISORY QUALITY BAR]) ONLY for lines modified in delta_diff or spillover_diff (when present), or broken callers outside those lines with is_downstream_breakage: true; NEVER emit belated findings on untouched Round 1 lines. When final_check=true, inspect all of net_diff.\n")
-	b.WriteString("6. Respond with ONLY a valid JSON object matching the required Round 2 schema.\n")
+	b.WriteString("6. Scan every modified line in delta_diff for regressions (including removed guards/nil checks) before emitting the verdict.\n")
+	b.WriteString("7. When an active exemption Precedent contradicts a new finding, drop it from delta_new_findings and record it in suppressed_by_precedent; NEVER leave the same issue in both delta_new_findings and suppressed_by_precedent.\n")
+	b.WriteString("8. Respond with ONLY a valid JSON object matching the required Round 2 schema.\n")
 	writeArchitecturalArbitrationGuard(&b)
 	writeAdvisoryQualityBar(&b)
 	writeVerificationQualityBar(&b)
@@ -302,6 +305,7 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	if req.IsFinalCheck {
 		writeLeadNetDiff(&b, req.NetDiff, req.PatchPath)
 	}
+	writeExemptionPrecedentEnforcement(&b, precedents, "delta_new_findings")
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()

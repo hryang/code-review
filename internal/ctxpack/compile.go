@@ -229,7 +229,7 @@ func buildCompileState(src fs.FS, netDiff string) *compileState {
 		if st.diff.Status == "D" {
 			cs.deletedCount++
 			cs.deletedPaths = append(cs.deletedPaths, st.diff.Path)
-			diffParts = append(diffParts, buildDeletedFileSkeleton(&st.diff))
+			diffParts = append(diffParts, diffpack.BuildDeletedFileSkeleton(st.diff.Path, st.diff.RawPatch, st.diff.StartLine, st.diff.EndLine))
 			continue
 		}
 		diffParts = append(diffParts, st.diff.RawPatch)

@@ -176,6 +176,118 @@ func TestBuildLeadPromptsIncludeHighValueAdvisoryQualityBar(t *testing.T) {
 	}
 }
 
+func TestBuildLeadPromptsEnforceExemptionPrecedents(t *testing.T) {
+	exemption := memory.Precedent{
+		ID:    "hot-path-manual-sql",
+		Kind:  protocol.PrecedentKindExemption,
+		Scope: []string{"src/hot-path/**"},
+		Body:  "Allow hand-tuned parameterized SQL builders in src/hot-path/**.",
+	}
+	rule := memory.Precedent{
+		ID:    "runner-setpgid-rule",
+		Kind:  protocol.PrecedentKindRule,
+		Scope: []string{"internal/runner/**"},
+		Body:  "Set SysProcAttr.Setpgid on every subprocess.",
+	}
+
+	round1 := BuildLeadRound1Prompt(&LeadRound1PromptInput{
+		BaseRef:    "main",
+		NetDiff:    "diff --git a/src/hot-path/query.go b/src/hot-path/query.go\n+ok\n",
+		Precedents: []memory.Precedent{exemption, rule},
+	})
+	round2 := BuildLeadRound2Prompt(&protocol.ReplyRoundRequest{
+		SessionID: "sess_1",
+		Round:     2,
+		BaseRef:   "main",
+		DeltaDiff: "diff --git a/src/hot-path/query.go b/src/hot-path/query.go\n+ok2\n",
+	}, nil, []memory.Precedent{exemption, rule})
+
+	for name, tc := range map[string]struct {
+		prompt       string
+		findingField string
+	}{
+		"round1": {prompt: round1, findingField: "new_findings"},
+		"round2": {prompt: round2, findingField: "delta_new_findings"},
+	} {
+		blockIdx := strings.Index(tc.prompt, "[EXEMPTION PRECEDENT ENFORCEMENT")
+		if blockIdx < 0 {
+			t.Fatalf("%s prompt missing exemption enforcement block:\n%s", name, tc.prompt)
+		}
+		block := tc.prompt[blockIdx:]
+		for _, marker := range []string{
+			"hot-path-manual-sql",
+			"src/hot-path/**",
+			"Allow hand-tuned parameterized SQL builders",
+			tc.findingField,
+			"suppressed_by_precedent",
+			"NEVER",
+		} {
+			if !strings.Contains(block, marker) {
+				t.Errorf("%s exemption enforcement block missing %q:\n%s", name, marker, block)
+			}
+		}
+		if strings.Contains(block, "runner-setpgid-rule") {
+			t.Errorf("%s exemption enforcement block must not include rule precedent:\n%s", name, block)
+		}
+	}
+
+	ruleOnly := BuildLeadRound1Prompt(&LeadRound1PromptInput{
+		BaseRef:    "main",
+		NetDiff:    "diff --git a/internal/runner/a.go b/internal/runner/a.go\n+ok\n",
+		Precedents: []memory.Precedent{rule},
+	})
+	if strings.Contains(ruleOnly, "[EXEMPTION PRECEDENT ENFORCEMENT") {
+		t.Fatalf("rule-only precedents must not emit exemption enforcement block:\n%s", ruleOnly)
+	}
+}
+
+func TestLensPromptIncludesExemptionAndADRTradeoffRules(t *testing.T) {
+	exemption := memory.Precedent{
+		ID:    "hot-path-manual-sql",
+		Kind:  protocol.PrecedentKindExemption,
+		Scope: []string{"src/hot-path/**"},
+		Body:  "Allow hand-tuned parameterized SQL builders in src/hot-path/**.",
+	}
+	for _, lensID := range []string{"standards", lensIDSecurity} {
+		prompt := BuildLensPrompt(&LensPromptInput{
+			Lens: &lens.ResolvedLens{ID: lensID},
+			Context: &RepoContextSummary{
+				MatchedPrecedents: []memory.Precedent{exemption},
+			},
+		})
+		if !strings.Contains(prompt, "exemption Precedents suppress matching findings") {
+			t.Errorf("%s prompt missing exemption suppression rule:\n%s", lensID, prompt)
+		}
+	}
+	archPrompt := BuildLensPrompt(&LensPromptInput{
+		Lens: &lens.ResolvedLens{ID: lensIDArchitecture},
+		Context: &RepoContextSummary{
+			Architecture: ArchitectureAnalysis{UnchangedADRs: []string{"docs/adr/0001.md"}},
+		},
+	})
+	if !strings.Contains(archPrompt, "Unchanged ADR trade-off immunity") {
+		t.Errorf("architecture prompt missing explicit ADR trade-off immunity rule:\n%s", archPrompt)
+	}
+}
+
+func TestBuildLeadRound2PromptClarifiesPartialDeltaAndSuppressionRules(t *testing.T) {
+	prompt := BuildLeadRound2Prompt(&protocol.ReplyRoundRequest{
+		SessionID: "sess_1",
+		Round:     2,
+		BaseRef:   "main",
+		DeltaDiff: "diff --git a/a.go b/a.go\n+ok2\n",
+	}, nil, nil)
+	for _, marker := range []string{
+		"use 'partial' when",
+		"Scan every modified line in delta_diff",
+		"When an active exemption Precedent contradicts a new finding",
+	} {
+		if !strings.Contains(prompt, marker) {
+			t.Errorf("round2 prompt missing %q:\n%s", marker, prompt)
+		}
+	}
+}
+
 func TestBuildLensPromptExposesAssetDirsAndCompanionPrinciples(t *testing.T) {
 	t.Run("default vendored lens emits asset_dirs and inlines companion principles", func(t *testing.T) {
 		prompt := BuildLensPrompt(&LensPromptInput{

@@ -377,7 +377,7 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 	if err := json.Unmarshal(schemaRes.JSON, &out); err != nil {
 		return protocol.ReplyRoundResult{}, fmt.Errorf("unmarshal lead reviewer round %d output: %w", req.Round, err)
 	}
-	normalizeRound2Output(&out)
+	normalizeRound2Output(&out, matchedPrecedents)
 	enforceReplyVerificationGates(rec, &req, &replyVerify, &out)
 
 	return protocol.ReplyRoundResult{
@@ -1515,7 +1515,7 @@ func (o *Orchestrator) invokeLeadRound1Chunk(
 	if err := json.Unmarshal(schemaRes.JSON, &out); err != nil {
 		return protocol.LeadRound1Output{}, schemaRes.Tokens.InputTokens, fmt.Errorf("unmarshal lead reviewer round %d output: %w", prep.round, err)
 	}
-	normalizeRound1Output(&out)
+	normalizeRound1Output(&out, prep.matchedPrecedents)
 	return out, schemaRes.Tokens.InputTokens, nil
 }
 
@@ -1663,7 +1663,7 @@ func matchPrecedentsForFindings(all []memory.Precedent, findings []protocol.Find
 	return memory.MatchPrecedents(all, files)
 }
 
-func normalizeRound1Output(out *protocol.LeadRound1Output) {
+func normalizeRound1Output(out *protocol.LeadRound1Output, precedents []memory.Precedent) {
 	if out.NewFindings == nil {
 		out.NewFindings = []protocol.LeadNewFinding{}
 	}
@@ -1677,9 +1677,10 @@ func normalizeRound1Output(out *protocol.LeadRound1Output) {
 		}
 		f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
 	}
+	applyRound1PrecedentSuppressions(out, precedents)
 }
 
-func normalizeRound2Output(out *protocol.LeadRound2Output) {
+func normalizeRound2Output(out *protocol.LeadRound2Output, precedents []memory.Precedent) {
 	if out.FindingUpdates == nil {
 		out.FindingUpdates = []protocol.LeadFindingUpdate{}
 	}
@@ -1696,6 +1697,7 @@ func normalizeRound2Output(out *protocol.LeadRound2Output) {
 		}
 		f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
 	}
+	applyRound2PrecedentSuppressions(out, precedents)
 }
 
 func existingSessionDirs(layout *statefs.Layout, sessionID string) []string {

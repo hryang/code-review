@@ -1,19 +1,11 @@
 package reviewer
 
 import (
-	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/lens"
 )
-
-const deletedSkeletonMaxBytes = 2 * 1024
-
-// deletedDeclPattern matches language-agnostic top-level declaration lines in
-// deleted files while skipping indented nested declarations and comments.
-var deletedDeclPattern = regexp.MustCompile(`(?i)^(?:(?:export|default|pub|public|private|protected|internal|abstract|final|static|async|declare|sealed|data|open)\s+)*(?:func|fn|type|class|def|interface|struct|enum|const|var|let|trait|impl|module|object|record|CREATE\s+(?:TABLE|INDEX|VIEW|FUNCTION|TRIGGER|TYPE))\b`)
 
 type inlineShardState struct {
 	applicable bool
@@ -73,7 +65,7 @@ func buildInlineShardDiff(netDiff string) (body string, excludedLockfiles int, h
 		}
 		if sl.Status == "D" {
 			hasDeleted = true
-			b.WriteString(buildDeletedFileSkeleton(sl))
+			b.WriteString(diffpack.BuildDeletedFileSkeleton(sl.Path, sl.RawPatch, sl.StartLine, sl.EndLine))
 			continue
 		}
 		b.WriteString(sl.RawPatch)
@@ -82,39 +74,4 @@ func buildInlineShardDiff(netDiff string) (body string, excludedLockfiles int, h
 		}
 	}
 	return b.String(), excludedLockfiles, hasDeleted
-}
-
-func buildDeletedFileSkeleton(sl *diffpack.FileSlice) string {
-	header := fmt.Sprintf("<cr_deleted_file_skeleton path=%q status=\"D\" patch_lines=\"%d-%d\">\n", sl.Path, sl.StartLine, sl.EndLine)
-	const footer = "</cr_deleted_file_skeleton>\n"
-	budget := deletedSkeletonMaxBytes - len(header) - len(footer)
-	if budget < 0 {
-		return ""
-	}
-
-	var decls strings.Builder
-	for idx, rawLine := range strings.Split(sl.RawPatch, "\n") {
-		if !strings.HasPrefix(rawLine, "-") || strings.HasPrefix(rawLine, "---") {
-			continue
-		}
-		content := rawLine[1:]
-		if content == "" || content[0] == ' ' || content[0] == '\t' {
-			continue
-		}
-		if !deletedDeclPattern.MatchString(content) {
-			continue
-		}
-		line := fmt.Sprintf("%s // patch_line=%d\n", content, sl.StartLine+idx)
-		if decls.Len()+len(line) > budget {
-			break
-		}
-		decls.WriteString(line)
-	}
-	if decls.Len() == 0 {
-		const emptyNote = "# no top-level declarations matched\n"
-		if len(emptyNote) <= budget {
-			decls.WriteString(emptyNote)
-		}
-	}
-	return header + decls.String() + footer
 }
