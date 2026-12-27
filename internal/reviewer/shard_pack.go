@@ -59,8 +59,9 @@ func compileReviewShardRecursive(src fs.FS, shard *ReviewShard, budget int) []Re
 			return append(left, right...)
 		}
 	}
-	degraded := ctxpack.CompileDegraded(src, shard.Patch, budget)
 	copied := *shard
+	degraded := pack
+	degraded.NeedsSplit = false
 	copied.Pack = &degraded
 	return []ReviewShard{copied}
 }

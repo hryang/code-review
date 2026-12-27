@@ -39,28 +39,34 @@ func affectedNewLines(h diffHunk) []int {
 			lines = append(lines, line.NewLine)
 		}
 	}
-	if len(lines) == 0 {
-		line := h.NewStart
-		if line <= 0 {
-			line = 1
+	if len(lines) > 0 {
+		return lines
+	}
+	for _, line := range h.Lines {
+		if line.Kind == ' ' && line.NewLine > 0 {
+			lines = append(lines, line.NewLine)
 		}
-		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		lines = append(lines, max(1, h.NewStart))
 	}
 	return lines
 }
 
 func makeGoScopeCandidate(st *sourceFileState, decl *goDeclInfo) *scopeCandidate {
-	winStart, winEnd := scopeWindow(st.diff.Hunks, decl.StartLine, decl.EndLine)
+	windows := scopeWindows(st.diff.Hunks, decl.StartLine, decl.EndLine)
+	first, last := windows[0].Start, windows[len(windows)-1].End
 	return &scopeCandidate{
 		Path:        st.diff.Path,
 		Symbol:      declSymbol(decl),
 		Risk:        2,
 		StartLine:   decl.StartLine,
 		EndLine:     decl.EndLine,
-		WindowStart: winStart,
-		WindowEnd:   winEnd,
+		WindowStart: first,
+		WindowEnd:   last,
+		Windows:     windows,
 		FullBody:    renderMarkedRange(st.lines, st.diff.Hunks, decl.StartLine, decl.EndLine),
-		WindowBody:  renderMarkedRange(st.lines, st.diff.Hunks, winStart, winEnd),
+		WindowBody:  renderWindows(st.lines, st.diff.Hunks, windows),
 		WindowForm:  formHunkWindow,
 	}
 }
@@ -75,9 +81,8 @@ func declSymbol(decl *goDeclInfo) string {
 	return decl.Name
 }
 
-func scopeWindow(hunks []diffHunk, start, end int) (winStartResult, winEndResult int) {
-	winStart, winEnd := 0, 0
-	matched := false
+func scopeWindows(hunks []diffHunk, start, end int) []scopeWindowRange {
+	var windows []scopeWindowRange
 	for _, h := range hunks {
 		hs, he := hunkNewRange(h)
 		if he < start || hs > end {
@@ -85,24 +90,45 @@ func scopeWindow(hunks []diffHunk, start, end int) (winStartResult, winEndResult
 		}
 		s := max(start, hs-hunkWindowRadius)
 		e := min(end, he+hunkWindowRadius)
-		if !matched {
-			winStart, winEnd = s, e
-			matched = true
-			continue
+		windows = appendMergedWindow(windows, scopeWindowRange{Start: s, End: e})
+	}
+	if len(windows) == 0 {
+		return []scopeWindowRange{{Start: max(1, start), End: max(start, end)}}
+	}
+	return windows
+}
+
+func appendMergedWindow(windows []scopeWindowRange, next scopeWindowRange) []scopeWindowRange {
+	if len(windows) == 0 {
+		return append(windows, next)
+	}
+	last := &windows[len(windows)-1]
+	if next.Start <= last.End+1 {
+		last.End = max(last.End, next.End)
+		return windows
+	}
+	return append(windows, next)
+}
+
+func renderWindows(lines []string, hunks []diffHunk, windows []scopeWindowRange) string {
+	if len(windows) == 0 {
+		return ""
+	}
+	if len(windows) == 1 {
+		return renderMarkedRange(lines, hunks, windows[0].Start, windows[0].End)
+	}
+	var b strings.Builder
+	for i, w := range windows {
+		if i > 0 {
+			gapStart := windows[i-1].End + 1
+			gapEnd := w.Start - 1
+			if gapEnd >= gapStart {
+				fmt.Fprintf(&b, "... (lines %d-%d omitted) ...\n", gapStart, gapEnd)
+			}
 		}
-		winStart = min(winStart, s)
-		winEnd = max(winEnd, e)
+		b.WriteString(renderMarkedRange(lines, hunks, w.Start, w.End))
 	}
-	if !matched {
-		return start, end
-	}
-	if winStart < 1 {
-		winStart = 1
-	}
-	if winEnd < winStart {
-		winEnd = winStart
-	}
-	return winStart, winEnd
+	return b.String()
 }
 
 func hunkNewRange(h diffHunk) (startLine, endLine int) {
@@ -172,25 +198,37 @@ func buildGeneratedSummary(st *sourceFileState) generatedScopeSummary {
 	return summary
 }
 
-func buildFallbackWindowCandidate(st *sourceFileState) *scopeCandidate {
+func buildFallbackWindowCandidates(st *sourceFileState) []*scopeCandidate {
 	if st == nil {
 		return nil
 	}
 	start, end := 1, max(1, len(st.lines))
-	winStart, winEnd := scopeWindow(st.diff.Hunks, start, end)
 	if len(st.lines) == 0 {
-		winStart, winEnd = 1, 1
+		start, end = 1, 1
 	}
-	return &scopeCandidate{
-		Path:        st.diff.Path,
-		Symbol:      path.Base(st.diff.Path),
-		Risk:        2,
-		StartLine:   start,
-		EndLine:     end,
-		WindowStart: winStart,
-		WindowEnd:   winEnd,
-		FullBody:    "",
-		WindowBody:  renderMarkedRange(st.lines, st.diff.Hunks, winStart, winEnd),
-		WindowForm:  formHunkWindow,
+	groups := st.diff.Hunks
+	if len(groups) == 0 {
+		groups = []diffHunk{{NewStart: 1, NewCount: 1}}
 	}
+	out := make([]*scopeCandidate, 0, len(groups))
+	for _, h := range groups {
+		windows := scopeWindows([]diffHunk{h}, start, end)
+		if len(st.lines) == 0 {
+			windows = []scopeWindowRange{{Start: 1, End: 1}}
+		}
+		out = append(out, &scopeCandidate{
+			Path:        st.diff.Path,
+			Symbol:      path.Base(st.diff.Path),
+			Risk:        2,
+			StartLine:   start,
+			EndLine:     end,
+			WindowStart: windows[0].Start,
+			WindowEnd:   windows[len(windows)-1].End,
+			Windows:     windows,
+			FullBody:    "",
+			WindowBody:  renderWindows(st.lines, st.diff.Hunks, windows),
+			WindowForm:  formHunkWindow,
+		})
+	}
+	return out
 }

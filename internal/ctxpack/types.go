@@ -5,7 +5,6 @@ package ctxpack
 
 const (
 	formHunkWindow  = "hunk_window"
-	formFull        = "full"
 	declKindFunc    = "func"
 	declKindMethod  = "method"
 	declKindType    = "type"

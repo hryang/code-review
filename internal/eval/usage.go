@@ -27,7 +27,7 @@ func (t *evalUsageTracker) observe(tokens protocol.TokenUsage) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if input > 0 || tokens.InputTokens > 0 {
+	if input > 0 {
 		t.input += input
 		t.hasInput = true
 	}

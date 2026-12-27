@@ -20,9 +20,15 @@ type scopeCandidate struct {
 	EndLine     int
 	WindowStart int
 	WindowEnd   int
+	Windows     []scopeWindowRange
 	FullBody    string
 	WindowBody  string
 	WindowForm  string
+}
+
+type scopeWindowRange struct {
+	Start int
+	End   int
 }
 
 type generatedScopeSummary struct {

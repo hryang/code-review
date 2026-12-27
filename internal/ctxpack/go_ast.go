@@ -264,8 +264,7 @@ func isGeneratedGoFile(relPath string, src []byte) bool {
 	if len(head) > 2048 {
 		head = head[:2048]
 	}
-	return (strings.Contains(head, "Code generated") && strings.Contains(head, "DO NOT EDIT")) ||
-		(strings.Contains(head, "DO NOT EDIT") && strings.Contains(head, "Code generated"))
+	return strings.Contains(head, "Code generated") && strings.Contains(head, "DO NOT EDIT")
 }
 
 func (f *goFileInfo) findContainingDecl(line int) *goDeclInfo {

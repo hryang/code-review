@@ -28,58 +28,31 @@ func BuildSpecDocsBlock(src fs.FS, specPaths []string, model string) (block stri
 		maxRaw = diffpack.MaxArchAuthorityDocsRawBytes
 	}
 	openFalse := fmt.Sprintf(specDocsOpenTag, false)
-	openTrue := fmt.Sprintf(specDocsOpenTag, true)
-	baseEff := diffpack.EffectivePromptBytes(openFalse) + diffpack.EffectivePromptBytes(specDocsCloseTag)
-	baseRaw := len(openFalse) + len(specDocsCloseTag)
-	usedEff, usedRaw := baseEff, baseRaw
-	var body strings.Builder
-	included := 0
 	ordered := uniqueNonEmptyPaths(specPaths)
-	for _, rel := range ordered {
-		data, err := readSpecDocSnapshot(src, rel)
-		if err != nil || strings.TrimSpace(data) == "" {
-			omitted = append(omitted, rel)
-			continue
+	res := packDocuments(ordered, maxEff, maxRaw, func(rel string) (string, error) {
+		if src == nil {
+			return "", fs.ErrNotExist
 		}
-		header := fmt.Sprintf("<spec_doc path=%q>\n", rel)
-		footer := "\n</spec_doc>\n"
-		trimmed := strings.TrimRight(data, "\n")
-		entryEff := diffpack.EffectivePromptBytes(header) + diffpack.EffectivePromptBytes(trimmed) + diffpack.EffectivePromptBytes(footer)
-		entryRaw := len(header) + len(trimmed) + len(footer)
-		if usedEff+entryEff > maxEff || usedRaw+entryRaw > maxRaw {
-			omitted = append(omitted, rel)
-			continue
+		data, err := fs.ReadFile(src, rel)
+		if err != nil {
+			return "", err
 		}
-		body.WriteString(header)
-		body.WriteString(trimmed)
-		body.WriteString(footer)
-		usedEff += entryEff
-		usedRaw += entryRaw
-		included++
+		return string(data), nil
+	}, docPackOptions{
+		openTag:   openFalse,
+		closeTag:  specDocsCloseTag,
+		docTag:    "spec_doc",
+		omitEmpty: true,
+	})
+	complete = len(res.omitted) == 0 && res.included == len(ordered)
+	block = res.block
+	if !res.wroteAny {
+		block = openFalse + specDocsCloseTag
 	}
-	complete = len(omitted) == 0 && included == len(ordered)
-	openTag := openFalse
 	if complete {
-		openTag = openTrue
+		block = strings.Replace(block, openFalse, fmt.Sprintf(specDocsOpenTag, true), 1)
 	}
-	var out strings.Builder
-	out.WriteString(openTag)
-	out.WriteString(body.String())
-	out.WriteString(specDocsCloseTag)
-	block = out.String()
-	byteCount = len(block)
-	return block, omitted, complete, byteCount
-}
-
-func readSpecDocSnapshot(src fs.FS, rel string) (string, error) {
-	if src == nil {
-		return "", fs.ErrNotExist
-	}
-	data, err := fs.ReadFile(src, rel)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
+	return block, res.omitted, complete, len(block)
 }
 
 func uniqueNonEmptyPaths(paths []string) []string {

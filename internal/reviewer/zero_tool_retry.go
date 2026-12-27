@@ -259,6 +259,5 @@ func intPtrIfPositive(v int) *int {
 	if v <= 0 {
 		return nil
 	}
-	copied := v
-	return &copied
+	return intPtrValue(v)
 }

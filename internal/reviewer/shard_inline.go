@@ -18,7 +18,6 @@ var deletedDeclPattern = regexp.MustCompile(`(?i)^(?:(?:export|default|pub|publi
 type inlineShardState struct {
 	applicable bool
 	complete   bool
-	body       string
 }
 
 func inlineShardStateForPrompt(ctx *RepoContextSummary, l *lens.ResolvedLens) inlineShardState {
@@ -32,9 +31,21 @@ func inlineShardStateForPrompt(ctx *RepoContextSummary, l *lens.ResolvedLens) in
 	if shardEff > inlineCapForModel(l.Model) {
 		return inlineShardState{applicable: true, complete: false}
 	}
-	body, excludedLockfiles, hasDeleted := buildInlineShardDiff(ctx.NetDiff)
-	complete := excludedLockfiles == 0 && !hasDeleted
-	return inlineShardState{applicable: true, complete: complete, body: body}
+	excludedLockfiles, hasDeleted := inlineShardExclusions(ctx.NetDiff)
+	return inlineShardState{applicable: true, complete: excludedLockfiles == 0 && !hasDeleted}
+}
+
+func inlineShardExclusions(netDiff string) (excludedLockfiles int, hasDeleted bool) {
+	for _, sl := range diffpack.SplitUnifiedDiff(netDiff, nil) {
+		if sl.Tier == diffpack.TierT2ALockfile || diffpack.IsLockfilePath(sl.Path) {
+			excludedLockfiles++
+			continue
+		}
+		if sl.Status == "D" {
+			hasDeleted = true
+		}
+	}
+	return excludedLockfiles, hasDeleted
 }
 
 func inlineShardWeight(netDiff string) int {

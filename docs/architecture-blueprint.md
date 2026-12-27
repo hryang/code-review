@@ -176,6 +176,7 @@ type RunRequest struct {
     ResumeToken  string          // 可选：Runner 通用会话恢复标识（按 ADR-0009 Lead Reviewer 恒为空）
     Model        string          // 可选：覆盖指定模型
     MaxTurns     int             // 可选：防失控轮次硬上限（0 = 不限；当前仅 claude 映射为 --max-turns，其余 Runner 忽略）
+    DisableTools bool            // 可选：零工具收尾重试时由 claude 映射为 --tools "" 并省略允许工具列表
     Timeout      time.Duration
 }
 ```

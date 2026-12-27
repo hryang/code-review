@@ -815,11 +815,7 @@ type ModelPatchInput struct {
 // CanonicalRunnerName trims and lowercases name and normalizes RunnerQoderCLI
 // ("qodercli") to RunnerQoder ("qoder").
 func CanonicalRunnerName(name string) string {
-	normalized := strings.ToLower(strings.TrimSpace(name))
-	if normalized == RunnerQoderCLI {
-		return RunnerQoder
-	}
-	return normalized
+	return runner.CanonicalName(name)
 }
 
 // DefaultLensModelForID returns the built-in DefaultRunner ("agy") model for lens id.

@@ -147,13 +147,29 @@ session:
   max_rounds: 12
   heavy_rewrite_ratio: 0.40
   max_untracked_file_bytes: 1048576
+  shard_max_diff_bytes: 65536
+  shard_max_files: 45
+  max_input_tokens: 0
   rebuttal_reject_limit: 2
   stalled_fix_limit: 3
   keep_runner_sessions: false
+  max_kept_sessions: 20
+  max_sessions_bytes: 67108864
+  orphan_worktree_grace: 168h
+models:
+  heavy:
+    runner: agy
+    model: gemini-4-carbon-high
+  light:
+    runner: agy
+    model: gemini-helium-high
+runners:
+  claude:
+    max_concurrency: 5
 spec_paths: []
 concurrency: 10
 lead_reviewer:
-  runner: agy                         # agy | codex | qoder (accepts qodercli alias)
+  runner: agy                         # agy | codex | qoder | claude (qodercli alias accepted)
   model: gemini-4-carbon-medium       # built-in default on agy (inherited by cr learn); auto-cleared on non-agy runner unless set; "" uses CLI default
   timeout: 600s
 lenses:
@@ -161,7 +177,7 @@ lenses:
     enabled: true
     axis_focus: spec
     sandbox_mode: repo-read-only
-    runner: agy                       # agy | codex | qoder (accepts qodercli alias)
+    runner: agy                       # agy | codex | qoder | claude (qodercli alias accepted)
     model: gemini-helium-high         # built-in default for the 6 routine and custom agy skill lenses; auto-cleared on non-agy runner/command unless set; "" uses CLI default
     timeout: 300s
     # Optional: opt in to an external skill or custom command (orthogonal)

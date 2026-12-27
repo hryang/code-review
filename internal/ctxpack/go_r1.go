@@ -17,6 +17,8 @@ import (
 var (
 	deletedDeclLinePattern = regexp.MustCompile(`^func\s+(?:\(([^)]*)\)\s*)?([A-Z]\w*)(?:\[[^\]]*\])?\s*\(|^type\s+([A-Z]\w*)\b|^var\s+([A-Z]\w*)\b|^const\s+([A-Z]\w*)\b`)
 	structFieldLinePattern = regexp.MustCompile(`^\s*([A-Z]\w*)\s+`)
+	typeDeclNamePattern    = regexp.MustCompile(`^([A-Z]\w*)\b`)
+	valueDeclNamePattern   = regexp.MustCompile(`^([A-Z]\w*)\b`)
 )
 
 type contractChange struct {
@@ -436,38 +438,25 @@ type deletedSymbol struct {
 func deletedExportedSymbols(st *sourceFileState) []deletedSymbol {
 	seen := make(map[string]deletedSymbol)
 	for _, h := range st.diff.Hunks {
+		group := ""
 		for _, line := range h.Lines {
+			trimmed := strings.TrimSpace(line.Text)
+			if trimmed == "" {
+				continue
+			}
+			if line.Kind == ' ' {
+				group = updateDeletedGroup(group, trimmed)
+				continue
+			}
 			if line.Kind != '-' {
 				continue
 			}
-			trimmed := strings.TrimSpace(line.Text)
-			m := deletedDeclLinePattern.FindStringSubmatch(trimmed)
-			if len(m) != 6 {
-				continue
-			}
-			var sym deletedSymbol
-			switch {
-			case m[2] != "":
-				sym.Name = m[2]
-				if strings.TrimSpace(m[1]) != "" {
-					recv := receiverTypeFromText(m[1])
-					sym.IsMethod = true
-					sym.Symbol = "(" + recv + ")." + m[2]
-				} else {
-					sym.Symbol = m[2]
+			for _, sym := range parseDeletedLine(trimmed, group) {
+				if sym.Name != "" {
+					seen[sym.Name] = sym
 				}
-			case m[3] != "":
-				sym.Name, sym.Symbol = m[3], m[3]
-			case m[4] != "":
-				sym.Name, sym.Symbol = m[4], m[4]
-			case m[5] != "":
-				sym.Name, sym.Symbol = m[5], m[5]
-			default:
-				continue
 			}
-			if sym.Name != "" {
-				seen[sym.Name] = sym
-			}
+			group = updateDeletedGroup(group, trimmed)
 		}
 	}
 	out := make([]deletedSymbol, 0, len(seen))
@@ -476,6 +465,63 @@ func deletedExportedSymbols(st *sourceFileState) []deletedSymbol {
 	}
 	slices.SortFunc(out, func(a, b deletedSymbol) int { return strings.Compare(a.Name, b.Name) })
 	return out
+}
+
+func updateDeletedGroup(group, trimmed string) string {
+	if trimmed == ")" {
+		return ""
+	}
+	for _, kind := range []string{"var", "const", "type"} {
+		if trimmed == kind+" (" || trimmed == kind+"(" {
+			return kind
+		}
+	}
+	return group
+}
+
+func parseDeletedLine(trimmed, group string) []deletedSymbol {
+	if m := deletedDeclLinePattern.FindStringSubmatch(trimmed); len(m) == 6 {
+		var sym deletedSymbol
+		switch {
+		case m[2] != "":
+			sym.Name = m[2]
+			if strings.TrimSpace(m[1]) != "" {
+				sym.IsMethod = true
+				sym.Symbol = "(" + receiverTypeFromText(m[1]) + ")." + m[2]
+			} else {
+				sym.Symbol = m[2]
+			}
+		case m[3] != "":
+			sym.Name, sym.Symbol = m[3], m[3]
+		case m[4] != "":
+			sym.Name, sym.Symbol = m[4], m[4]
+		case m[5] != "":
+			sym.Name, sym.Symbol = m[5], m[5]
+		}
+		if sym.Name != "" {
+			return []deletedSymbol{sym}
+		}
+	}
+	switch group {
+	case "type":
+		if m := typeDeclNamePattern.FindStringSubmatch(trimmed); len(m) == 2 && ast.IsExported(m[1]) {
+			return []deletedSymbol{{Name: m[1], Symbol: m[1]}}
+		}
+	case "var", "const":
+		left := trimmed
+		if idx := strings.Index(left, "="); idx >= 0 {
+			left = left[:idx]
+		}
+		var out []deletedSymbol
+		for part := range strings.SplitSeq(left, ",") {
+			part = strings.TrimSpace(part)
+			if m := valueDeclNamePattern.FindStringSubmatch(part); len(m) == 2 && ast.IsExported(m[1]) {
+				out = append(out, deletedSymbol{Name: m[1], Symbol: m[1]})
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 func receiverTypeFromText(raw string) string {
@@ -624,8 +670,6 @@ func collectCallerSitesInFile(
 	byFunc := make(map[string]*functionSlice)
 	visitor := &callerVisitor{
 		fset:          fset,
-		filePath:      filePath,
-		fileDir:       fileDir,
 		searchName:    ch.SearchName,
 		declPositions: declPositions,
 		fieldOnly:     ch.IsField,
@@ -770,8 +814,6 @@ type callerMatch struct {
 
 type callerVisitor struct {
 	fset          *token.FileSet
-	filePath      string
-	fileDir       string
 	searchName    string
 	declPositions map[token.Pos]bool
 	fieldOnly     bool

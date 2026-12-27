@@ -1151,18 +1151,7 @@ func BuildArchitectureDiffPackForModel(ctx *RepoContextSummary, model string) di
 	if ctx == nil || strings.TrimSpace(ctx.NetDiff) == "" {
 		return diffpack.PackedDiff{Complete: true}
 	}
-	explicitT0 := make(map[string]bool)
-	addAll := func(paths []string) {
-		for _, p := range paths {
-			if norm := normalizeRepoPath(p); norm != "" {
-				explicitT0[norm] = true
-			}
-		}
-	}
-	addAll(ctx.Architecture.ModifiedDesignDocs)
-	addAll(ctx.SpecPaths)
-	addAll(ctx.Architecture.UnchangedADRs)
-	addAll(ctx.Architecture.UnchangedCanonicalDocs)
+	explicitT0 := buildArchExplicitT0(ctx)
 
 	caps := archInlineCapsForModel(model)
 	return diffpack.PackArchitectureDiff(ctx.NetDiff, &diffpack.PackOptions{
@@ -1221,77 +1210,16 @@ func BuildAuthorityDocsBlock(repoRoot string, docs *memory.CanonicalDocs, unchan
 	if len(ordered) == 0 {
 		return "", nil
 	}
-
-	const openTag = "<cr_authority_docs>\n"
-	const closeTag = "</cr_authority_docs>\n"
 	cleanRoot := filepath.Clean(repoRoot)
-	var b strings.Builder
-	b.WriteString(openTag)
-	usedEff := diffpack.EffectivePromptBytes(openTag) + diffpack.EffectivePromptBytes(closeTag)
-	usedRaw := len(openTag) + len(closeTag)
-	wroteAny := false
-	firstNonEmptyRel := ""
-	firstNonEmptyData := ""
-
-	for _, rel := range ordered {
-		data := readBoundedFile(filepath.Join(cleanRoot, filepath.FromSlash(rel)), maxRawBytes+1)
-		if strings.TrimSpace(data) == "" {
-			continue
-		}
-		if firstNonEmptyRel == "" {
-			firstNonEmptyRel = rel
-			firstNonEmptyData = data
-		}
-		var fits bool
-		usedEff, usedRaw, wroteAny, fits = appendAuthorityDocFull(&b, rel, data, maxBytes, maxRawBytes, usedEff, usedRaw, wroteAny)
-		if !fits {
-			omittedDocs = append(omittedDocs, rel)
-			continue
-		}
-	}
-
-	if !wroteAny && firstNonEmptyRel != "" {
-		_, _, wroteAny = appendAuthorityDocTruncated(&b, firstNonEmptyRel, firstNonEmptyData, maxBytes, maxRawBytes, usedEff, usedRaw)
-	}
-	if !wroteAny {
-		return "", omittedDocs
-	}
-	b.WriteString(closeTag)
-	return b.String(), omittedDocs
-}
-
-func appendAuthorityDocFull(b *strings.Builder, rel, data string, maxEff, maxRaw, usedEff, usedRaw int, wroteAny bool) (nextEff, nextRaw int, nextWrote, fits bool) {
-	header := fmt.Sprintf("<authority_doc path=%q>\n", rel)
-	footer := "\n</authority_doc>\n"
-	trimmed := strings.TrimRight(data, "\n")
-	entryEff := diffpack.EffectivePromptBytes(header) + diffpack.EffectivePromptBytes(trimmed) + diffpack.EffectivePromptBytes(footer)
-	entryRaw := len(header) + len(trimmed) + len(footer)
-	if usedEff+entryEff <= maxEff && usedRaw+entryRaw <= maxRaw {
-		b.WriteString(header)
-		b.WriteString(trimmed)
-		b.WriteString(footer)
-		return usedEff + entryEff, usedRaw + entryRaw, true, true
-	}
-	return usedEff, usedRaw, wroteAny, false
-}
-
-func appendAuthorityDocTruncated(b *strings.Builder, rel, data string, maxEff, maxRaw, usedEff, usedRaw int) (nextEff, nextRaw int, wrote bool) {
-	header := fmt.Sprintf("<authority_doc path=%q truncated=\"true\">\n", rel)
-	footer := "\n</authority_doc>\n"
-	trimmed := strings.TrimRight(data, "\n")
-	availEff := maxEff - usedEff - diffpack.EffectivePromptBytes(header) - diffpack.EffectivePromptBytes(footer)
-	availRaw := maxRaw - usedRaw - len(header) - len(footer)
-	if availEff <= 0 || availRaw <= 0 {
-		return usedEff, usedRaw, false
-	}
-	if cut, _ := diffpack.CutDualCapLineAndUTF8Safe(trimmed, availEff, availRaw); cut != "" {
-		b.WriteString(header)
-		b.WriteString(cut)
-		b.WriteString(footer)
-		return usedEff + diffpack.EffectivePromptBytes(header) + diffpack.EffectivePromptBytes(cut) + diffpack.EffectivePromptBytes(footer),
-			usedRaw + len(header) + len(cut) + len(footer), true
-	}
-	return usedEff, usedRaw, false
+	res := packDocuments(ordered, maxBytes, maxRawBytes, func(rel string) (string, error) {
+		return readBoundedFile(filepath.Join(cleanRoot, filepath.FromSlash(rel)), maxRawBytes+1), nil
+	}, docPackOptions{
+		openTag:       "<cr_authority_docs>\n",
+		closeTag:      "</cr_authority_docs>\n",
+		docTag:        "authority_doc",
+		truncateFirst: true,
+	})
+	return res.block, res.omitted
 }
 
 func writeDefaultLensTurnBudget(b *strings.Builder, includeLargeDiff bool) {

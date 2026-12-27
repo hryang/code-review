@@ -13,13 +13,7 @@ import (
 // Compile deterministically builds the budget-bounded Shard Context Pack for
 // netDiff using src as the read-only snapshot filesystem.
 func Compile(src fs.FS, netDiff string, budget int) Pack {
-	return compileInternal(src, netDiff, budget, false)
-}
-
-// CompileDegraded is the single-file fallback used after shard splitting can no
-// longer reduce a shard. It keeps hunk windows without requiring all floors to fit.
-func CompileDegraded(src fs.FS, netDiff string, budget int) Pack {
-	return compileInternal(src, netDiff, budget, true)
+	return compileInternal(src, netDiff, budget)
 }
 
 type renderedSelection struct {
@@ -59,14 +53,14 @@ type compileState struct {
 	budget            int
 }
 
-func compileInternal(src fs.FS, netDiff string, budget int, degrade bool) Pack {
+func compileInternal(src fs.FS, netDiff string, budget int) Pack {
 	cs := buildCompileState(src, netDiff)
 	if cs.budget = max(0, budget); cs.budget == 0 && strings.TrimSpace(cs.diffContent) != "" {
 		return fallbackPack(cs, 0)
 	}
 	diffEff := diffpack.EffectivePromptBytes(renderDiffBlock(cs.diffContent))
 	if diffEff > cs.budget {
-		if !degrade && len(cs.states) > 1 {
+		if len(cs.states) > 1 {
 			pack := Pack{NeedsSplit: true, Complete: false}
 			pack.Usage = Usage{DiffBytes: diffEff, ParseFallbacks: cs.parseFallbacks, ReadFallbacks: cs.readFallbacks}
 			return pack
@@ -74,16 +68,17 @@ func compileInternal(src fs.FS, netDiff string, budget int, degrade bool) Pack {
 		return fallbackPack(cs, cs.budget)
 	}
 	sel := cs.initialSelection()
-	if !degrade && diffpack.EffectivePromptBytes(cs.render(sel)) > cs.budget {
-		pack := Pack{NeedsSplit: true, Complete: false}
-		pack.Usage = cs.usage(sel, nil)
-		return pack
+	if diffpack.EffectivePromptBytes(cs.render(sel)) > cs.budget {
+		if len(cs.states) > 1 {
+			pack := Pack{NeedsSplit: true, Complete: false}
+			pack.Usage = cs.usage(sel, nil)
+			return pack
+		}
+		degraded := cs.finishPack(cs.degradeSelection())
+		degraded.NeedsSplit = true
+		return degraded
 	}
-	if degrade {
-		sel = cs.degradeSelection()
-	} else {
-		cs.allocateUpgrades(&sel)
-	}
+	cs.allocateUpgrades(&sel)
 	return cs.finishPack(sel)
 }
 
@@ -107,7 +102,6 @@ type upgradeStep struct {
 	changeIdx int
 	risk      int
 	level     int
-	cost      int
 	path      string
 	line      int
 	symbol    string
@@ -120,7 +114,6 @@ func (cs *compileState) allocateUpgrades(sel *renderedSelection) {
 			continue
 		}
 		revert()
-		return
 	}
 }
 
@@ -135,7 +128,6 @@ func (cs *compileState) buildUpgradeSteps(sel renderedSelection) []upgradeStep {
 				scopeIdx:  unit.scopeIdx,
 				changeIdx: -1,
 				risk:      unit.risk,
-				cost:      diffpack.EffectivePromptBytes(renderScopeBlock(unit.scope, true)),
 				path:      unit.path,
 				line:      unit.line,
 				symbol:    unit.symbol,
@@ -151,7 +143,6 @@ func (cs *compileState) buildUpgradeSteps(sel renderedSelection) []upgradeStep {
 					scopeIdx:  -1,
 					changeIdx: unit.changeIdx,
 					risk:      unit.risk,
-					cost:      diffpack.EffectivePromptBytes(unit.change.Sites[shown].Body),
 					path:      unit.path,
 					line:      unit.line,
 					symbol:    unit.symbol,
@@ -171,27 +162,7 @@ func (cs *compileState) buildUpgradeSteps(sel renderedSelection) []upgradeStep {
 			}
 		}
 	}
-	slices.SortStableFunc(out, compareUpgradeStep)
 	return out
-}
-
-func compareUpgradeStep(a, b upgradeStep) int { //nolint:gocritic // slices.SortStableFunc requires a value comparator
-	if a.risk != b.risk {
-		return a.risk - b.risk
-	}
-	if a.level != b.level {
-		return a.level - b.level
-	}
-	if a.cost != b.cost {
-		return a.cost - b.cost
-	}
-	if a.path != b.path {
-		return strings.Compare(a.path, b.path)
-	}
-	if a.line != b.line {
-		return a.line - b.line
-	}
-	return strings.Compare(a.symbol, b.symbol)
 }
 
 func applyUpgradeStep(sel renderedSelection, step *upgradeStep) func() {
@@ -327,7 +298,7 @@ func readSnapshotFile(src fs.FS, relPath string) ([]byte, error) {
 }
 
 func isLockfileFile(f *diffFile) bool {
-	return diffpack.IsLockfilePath(f.Path) || f.Path == diffpack.NormalizeRepoPath("go.sum")
+	return diffpack.IsLockfilePath(f.Path)
 }
 
 func (cs *compileState) buildCandidates() {
@@ -347,7 +318,7 @@ func (cs *compileState) buildCandidates() {
 		case st.goInfo != nil:
 			cs.scopes = append(cs.scopes, buildGoR0Candidates(st)...)
 		default:
-			cs.scopes = append(cs.scopes, buildFallbackWindowCandidate(st))
+			cs.scopes = append(cs.scopes, buildFallbackWindowCandidates(st)...)
 		}
 	}
 	for i := range cs.scopes {
@@ -458,9 +429,17 @@ func renderScopeBlock(scope *scopeCandidate, full bool) string {
 	if form == "" {
 		form = formHunkWindow
 	}
+	linesAttr := fmt.Sprintf("%d-%d", scope.WindowStart, scope.WindowEnd)
+	if len(scope.Windows) > 1 {
+		parts := make([]string, 0, len(scope.Windows))
+		for _, w := range scope.Windows {
+			parts = append(parts, fmt.Sprintf("%d-%d", w.Start, w.End))
+		}
+		linesAttr = strings.Join(parts, ",")
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "<cr_scope path=%q symbol=%q lines=\"%d-%d\" full_lines=\"%d-%d\" form=%q>\n",
-		scope.Path, scope.Symbol, scope.WindowStart, scope.WindowEnd, scope.StartLine, scope.EndLine, form)
+	fmt.Fprintf(&b, "<cr_scope path=%q symbol=%q lines=%q full_lines=\"%d-%d\" form=%q>\n",
+		scope.Path, scope.Symbol, linesAttr, scope.StartLine, scope.EndLine, form)
 	if scope.WindowBody != "" {
 		b.WriteString(scope.WindowBody)
 	}
