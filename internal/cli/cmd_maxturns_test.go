@@ -123,6 +123,9 @@ func TestSpec20MaxTurnsTriggersZeroToolRetry(t *testing.T) {
 	if events[0].Status != string(telemetry.RunnerStatusError) || events[0].SkipOrErrorCode != "max_turns_exceeded" || events[0].MaxTurns != 4 {
 		t.Fatalf("first correctness event mismatch: %+v", events[0])
 	}
+	if events[0].InputTokens == nil || *events[0].InputTokens != 50 || events[0].NumTurns == nil || *events[0].NumTurns != 4 {
+		t.Fatalf("first max-turns event must preserve first attempt tokens: %+v", events[0])
+	}
 	if events[1].SkipOrErrorCode != "zero_tool_retry_ok" || events[1].Status != string(telemetry.RunnerStatusOK) {
 		t.Fatalf("retry correctness event mismatch: %+v", events[1])
 	}
@@ -170,6 +173,8 @@ type runnerEvent struct {
 	Status                string `json:"status"`
 	SkipOrErrorCode       string `json:"skip_or_error_code"`
 	MaxTurns              int    `json:"max_turns"`
+	InputTokens           *int64 `json:"input_tokens"`
+	NumTurns              *int   `json:"num_turns"`
 	CtxpackComplete       *bool  `json:"ctxpack_complete"`
 	CtxpackR0Bytes        *int   `json:"ctxpack_r0_bytes"`
 	CtxpackR1Bytes        *int   `json:"ctxpack_r1_bytes"`

@@ -13,7 +13,7 @@ _Avoid_: Coding Agent, Writer, 编码器
 _Avoid_: Review Skill, Checker, Plugin, 子评审器
 
 **Lead Reviewer**:
-汇总各 **Review Lens** 的原始发现、依据仓库规范与 **Precedent** 消解视角冲突，并在 **Review Session** 中代表评审方与 **Author Agent** 进行多轮对齐的有状态主审角色。
+汇总各 **Review Lens** 的原始发现、依据仓库规范与 **Precedent** 消解视角冲突，并在 **Review Session** 中代表评审方与 **Author Agent** 进行多轮对齐的无状态主审角色。
 _Avoid_: Review Agent, Orchestrator, 聚合器
 
 **Review Session**:

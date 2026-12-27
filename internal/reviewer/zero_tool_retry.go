@@ -27,6 +27,7 @@ type zeroToolRetryConfig struct {
 	firstStatus          telemetry.RunnerStatus
 	firstSkipCode        string
 	firstMaxTurns        int
+	firstTokens          protocol.TokenUsage
 	retryPrompt          string
 	retryMaxTurns        int
 	disableTools         bool
@@ -74,7 +75,7 @@ func (o *Orchestrator) executeArchZeroToolRetry(
 		firstSkipCode: protocol.WarningLensTimeout,
 		retryPrompt: prompt + "\n<cr_zero_tool_retry_override>\n" +
 			"- ZERO-TOOL TIMEOUT RECOVERY (MANDATORY): Previous multi-turn exploration timed out. Call ZERO tools (do NOT call read_file, search, or any command). " +
-			"Synthesize your complete [P1..P4] Markdown architectural review in a single turn strictly from the inlined <cr_inline_production_diff>, <cr_authority_docs>, package_imports, <cr_global_change_overview>, and <cr_prior_batches_digest> above.\n" +
+			"Synthesize your complete [P1..P4] Markdown architectural review in a single turn strictly from the inlined <cr_inline_production_diff>, <cr_authority_docs>, package_imports, and the remaining context above.\n" +
 			"</cr_zero_tool_retry_override>\n",
 	})
 }
@@ -96,6 +97,7 @@ func (o *Orchestrator) executeMaxTurnsZeroToolRetry(
 	prompt, runnerName string,
 	firstDur, timeout time.Duration,
 	maxTurns int,
+	firstTokens protocol.TokenUsage,
 	repoCtx *RepoContextSummary,
 	firstErr error,
 ) lensExecResult {
@@ -105,6 +107,7 @@ func (o *Orchestrator) executeMaxTurnsZeroToolRetry(
 		firstStatus:   telemetry.RunnerStatusError,
 		firstSkipCode: telemetryMaxTurnsExceeded,
 		firstMaxTurns: maxTurns,
+		firstTokens:   firstTokens,
 		retryPrompt: prompt + "\n<cr_zero_tool_retry_override>\n" +
 			"- ZERO-TOOL MAX-TURNS RECOVERY (MANDATORY): Previous invocation reached its turn cap before finishing. Call ZERO tools (do NOT call read_file, search, or any command). " +
 			"Synthesize your complete Markdown review in a single turn strictly from the context already provided above; mark any unverified or unchecked claims as \"" + unverifiedMarker + "\" / unverified.\n" +
@@ -142,6 +145,7 @@ func (o *Orchestrator) executeZeroToolRetry(
 		PromptBytes:         int64(len(prompt)),
 		MaxTurns:            intPtrIfPositive(cfg.firstMaxTurns),
 	}
+	fillTokenTelemetry(firstPayload, finalizeInvocationTokens(&prep.cfg, l.ID, runnerName, l.Model, cfg.firstTokens))
 	applyPackTelemetry(firstPayload, l, cfg.repoCtx)
 	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, firstPayload)
 
@@ -196,7 +200,7 @@ func (o *Orchestrator) executeZeroToolRetry(
 				ResolvedSource: l.ResolvedSource,
 				DurationMs:     elapsedMs(firstDur + retryDur),
 			},
-			inputTokens: retryRes.Tokens.InputTokens,
+			inputTokens: cfg.firstTokens.InputTokens + retryRes.Tokens.InputTokens,
 		}
 		if cfg.successWarningCode != "" {
 			res.warning = &protocol.Warning{

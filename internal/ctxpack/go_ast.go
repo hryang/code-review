@@ -23,6 +23,7 @@ type goFileInfo struct {
 
 type goDeclInfo struct {
 	Name         string
+	Names        []string
 	Kind         string
 	Receiver     string
 	Exported     bool
@@ -104,53 +105,66 @@ func funcDeclInfo(fset *token.FileSet, d *ast.FuncDecl) goDeclInfo {
 }
 
 func genDeclInfos(fset *token.FileSet, d *ast.GenDecl) []goDeclInfo {
-	out := make([]goDeclInfo, 0, len(d.Specs))
-	for _, spec := range d.Specs {
-		switch s := spec.(type) {
-		case *ast.TypeSpec:
-			start := fset.Position(s.Pos()).Line
-			end := fset.Position(s.End()).Line
-			info := goDeclInfo{
-				Name:         s.Name.Name,
-				Kind:         declKindType,
-				Exported:     ast.IsExported(s.Name.Name),
-				StartLine:    start,
-				EndLine:      end,
-				SigStartLine: start,
-				SigEndLine:   end,
-				Signature:    printNode(fset, &ast.TypeSpec{Name: s.Name, Type: s.Type}),
-				Fields:       collectStructFields(s.Type),
+	if d.Tok == token.VAR || d.Tok == token.CONST {
+		var names []string
+		exported := false
+		for _, spec := range d.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
 			}
-			out = append(out, info)
-		case *ast.ValueSpec:
-			kind := declKindVar
-			if d.Tok == token.CONST {
-				kind = declKindConst
-			}
-			start := fset.Position(s.Pos()).Line
-			end := fset.Position(s.End()).Line
-			names := make([]string, 0, len(s.Names))
-			exported := false
-			for _, n := range s.Names {
+			for _, n := range vs.Names {
 				names = append(names, n.Name)
 				if ast.IsExported(n.Name) {
 					exported = true
 				}
 			}
-			if len(names) == 0 {
-				continue
-			}
-			out = append(out, goDeclInfo{
-				Name:         strings.Join(names, ","),
-				Kind:         kind,
-				Exported:     exported,
-				StartLine:    start,
-				EndLine:      end,
-				SigStartLine: start,
-				SigEndLine:   end,
-				Signature:    printNode(fset, &ast.ValueSpec{Names: s.Names, Type: s.Type, Values: s.Values}),
-			})
 		}
+		if len(names) == 0 {
+			return nil
+		}
+		kind := declKindVar
+		if d.Tok == token.CONST {
+			kind = declKindConst
+		}
+		start := fset.Position(d.Pos()).Line
+		end := fset.Position(d.End()).Line
+		return []goDeclInfo{{
+			Name:         strings.Join(names, ","),
+			Names:        names,
+			Kind:         kind,
+			Exported:     exported,
+			StartLine:    start,
+			EndLine:      end,
+			SigStartLine: start,
+			SigEndLine:   end,
+			Signature:    printNode(fset, d),
+		}}
+	}
+	out := make([]goDeclInfo, 0, len(d.Specs))
+	for _, spec := range d.Specs {
+		ts, ok := spec.(*ast.TypeSpec)
+		if !ok {
+			continue
+		}
+		start := fset.Position(ts.Pos()).Line
+		end := fset.Position(ts.End()).Line
+		if d.Lparen.IsValid() {
+			start = fset.Position(d.Pos()).Line
+			end = fset.Position(d.End()).Line
+		}
+		out = append(out, goDeclInfo{
+			Name:         ts.Name.Name,
+			Names:        []string{ts.Name.Name},
+			Kind:         declKindType,
+			Exported:     ast.IsExported(ts.Name.Name),
+			StartLine:    start,
+			EndLine:      end,
+			SigStartLine: start,
+			SigEndLine:   end,
+			Signature:    printNode(fset, &ast.TypeSpec{Name: ts.Name, Type: ts.Type}),
+			Fields:       collectStructFields(ts.Type),
+		})
 	}
 	return out
 }

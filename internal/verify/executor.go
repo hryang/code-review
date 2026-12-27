@@ -167,7 +167,15 @@ func resolveVerificationTimeout(req *reviewer.VerificationRequest) time.Duration
 func runBaselineInDir(ctx context.Context, tmpDir string, req *reviewer.VerificationRequest) string {
 	useSeatbelt := canApplySeatbelt()
 	if !useSeatbelt {
-		unlinkRepoDepSymlinks(tmpDir)
+		out := reviewer.ReplyVerificationOutcome{
+			Status:         reviewer.ReplyVerifyEnvUnavailable,
+			EnvUnavailable: true,
+			Reason:         "OS kernel sandbox unavailable; refusing unsandboxed baseline verification execution",
+		}
+		report := FormatReplyVerificationBlock(&out)
+		report = strings.Replace(report, "<cr_empirical_test_run", "<cr_baseline_test_run", 1)
+		report = strings.Replace(report, "</cr_empirical_test_run>", "</cr_baseline_test_run>", 1)
+		return report
 	}
 	replyReq := &reviewer.ReplyVerificationRequest{
 		RepoRoot:     req.RepoRoot,

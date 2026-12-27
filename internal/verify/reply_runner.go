@@ -196,7 +196,12 @@ func (*Executor) RunReplyVerification(ctx context.Context, req *reviewer.ReplyVe
 
 	useSeatbelt := canApplySeatbelt()
 	if !useSeatbelt {
-		unlinkRepoDepSymlinks(tmpDir)
+		return reviewer.ReplyVerificationOutcome{
+			Status:         reviewer.ReplyVerifyEnvUnavailable,
+			EnvUnavailable: true,
+			Reason:         "OS kernel sandbox unavailable; refusing unsandboxed verification test execution",
+			Duration:       time.Since(start),
+		}
 	}
 
 	layers, missingRunners := buildReplyTestLayers(tmpDir, req)

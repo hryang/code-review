@@ -15,7 +15,7 @@ import (
 )
 
 var (
-	deletedDeclLinePattern = regexp.MustCompile(`^func\s+(?:\([^)]*\)\s*)?([A-Z]\w*)\s*\(|^type\s+([A-Z]\w*)\b|^var\s+([A-Z]\w*)\b|^const\s+([A-Z]\w*)\b`)
+	deletedDeclLinePattern = regexp.MustCompile(`^func\s+(?:\(([^)]*)\)\s*)?([A-Z]\w*)(?:\[[^\]]*\])?\s*\(|^type\s+([A-Z]\w*)\b|^var\s+([A-Z]\w*)\b|^const\s+([A-Z]\w*)\b`)
 	structFieldLinePattern = regexp.MustCompile(`^\s*([A-Z]\w*)\s+`)
 )
 
@@ -142,14 +142,15 @@ func deletedFileContractChanges(st *sourceFileState) []*contractChange {
 	}
 	var out []*contractChange
 	seen := make(map[string]bool)
-	for _, decl := range st.goInfo.Decls {
+	for i := range st.goInfo.Decls {
+		decl := &st.goInfo.Decls[i]
 		if !decl.Exported || seen[decl.Name] {
 			continue
 		}
 		seen[decl.Name] = true
 		out = append(out, &contractChange{
 			Path:       st.diff.Path,
-			Symbol:     declSymbol(&decl),
+			Symbol:     declSymbol(decl),
 			SearchName: decl.Name,
 			ChangeKind: "deleted",
 			IsMethod:   decl.Kind == declKindMethod,
@@ -163,7 +164,8 @@ func deletedFileContractChanges(st *sourceFileState) []*contractChange {
 func modifiedFileContractChanges(st *sourceFileState) []*contractChange {
 	var out []*contractChange
 	newExported := make(map[string]bool)
-	for _, decl := range st.goInfo.Decls {
+	for i := range st.goInfo.Decls {
+		decl := &st.goInfo.Decls[i]
 		if decl.Exported {
 			newExported[decl.Name] = true
 		}
@@ -184,6 +186,9 @@ func declContractChanges(st *sourceFileState, decl *goDeclInfo) []*contractChang
 	if len(hunks) == 0 {
 		return nil
 	}
+	if decl.Kind == declKindVar || decl.Kind == declKindConst {
+		return valueDeclContractChanges(st.diff.Path, decl)
+	}
 	if decl.Kind == declKindType && len(decl.Fields) > 0 {
 		if fields := changedStructFields(hunks, decl); len(fields) > 0 {
 			out := make([]*contractChange, 0, len(fields))
@@ -201,31 +206,59 @@ func declContractChanges(st *sourceFileState, decl *goDeclInfo) []*contractChang
 			return out
 		}
 	}
+	sigChanged := hunksIntersectSignature(st, hunks, decl)
+	if decl.Kind == declKindType {
+		sigChanged = hunksTouchTypeHeader(hunks, decl)
+		if !sigChanged {
+			return nil
+		}
+	}
 	switch {
-	case hunksIntersectSignature(hunks, decl):
+	case sigChanged:
 		return []*contractChange{newContractChange(st.diff.Path, decl, "signature", true, 1)}
-	case decl.ErrorReturn && hunksHaveBodyChange(hunks, decl):
+	case decl.ErrorReturn && hunksChangeErrorContract(st, hunks, decl):
 		return []*contractChange{newContractChange(st.diff.Path, decl, "error_contract", true, 1)}
 	case decl.Kind == declKindFunc || decl.Kind == declKindMethod:
 		return []*contractChange{newContractChange(st.diff.Path, decl, "body", false, 2)}
-	case decl.Kind == declKindType || decl.Kind == declKindVar || decl.Kind == declKindConst:
-		return []*contractChange{newContractChange(st.diff.Path, decl, "signature", true, 1)}
 	default:
 		return nil
 	}
 }
 
+func valueDeclContractChanges(relPath string, decl *goDeclInfo) []*contractChange {
+	names := decl.Names
+	if len(names) == 0 {
+		names = []string{decl.Name}
+	}
+	var out []*contractChange
+	for _, name := range names {
+		if !ast.IsExported(name) {
+			continue
+		}
+		out = append(out, &contractChange{
+			Path:       relPath,
+			Symbol:     name,
+			SearchName: name,
+			ChangeKind: "signature",
+			Contract:   true,
+			Risk:       1,
+		})
+	}
+	return out
+}
+
 func deletedContractChanges(st *sourceFileState, newExported map[string]bool) []*contractChange {
 	var out []*contractChange
-	for _, name := range deletedExportedNames(st) {
-		if newExported[name] {
+	for _, sym := range deletedExportedSymbols(st) {
+		if newExported[sym.Name] {
 			continue
 		}
 		out = append(out, &contractChange{
 			Path:       st.diff.Path,
-			Symbol:     name,
-			SearchName: name,
+			Symbol:     sym.Symbol,
+			SearchName: sym.Name,
 			ChangeKind: "deleted",
+			IsMethod:   sym.IsMethod,
 			Contract:   true,
 			Risk:       0,
 		})
@@ -248,53 +281,103 @@ func newContractChange(relPath string, decl *goDeclInfo, kind string, contract b
 func hunksTouchingDecl(hunks []diffHunk, start, end int) []diffHunk {
 	var out []diffHunk
 	for _, h := range hunks {
-		hs, he := hunkNewRange(h)
-		if he < start || hs > end {
-			continue
+		for _, line := range h.Lines {
+			if line.Kind == 0 {
+				continue
+			}
+			if lineInDeclRange(line, start, end) {
+				out = append(out, h)
+				break
+			}
 		}
-		out = append(out, h)
 	}
 	return out
 }
 
-func hunksIntersectSignature(hunks []diffHunk, decl *goDeclInfo) bool {
+func lineInDeclRange(line hunkLine, start, end int) bool {
+	switch line.Kind {
+	case '+':
+		return line.NewLine >= start && line.NewLine <= end
+	case '-':
+		return line.OldLine >= start && line.OldLine <= end
+	default:
+		return false
+	}
+}
+
+func hunksIntersectSignature(st *sourceFileState, hunks []diffHunk, decl *goDeclInfo) bool {
+	singleLine := (decl.Kind == declKindFunc || decl.Kind == declKindMethod) &&
+		decl.SigStartLine == decl.EndLine
+	if singleLine {
+		return singleLineSignatureChanged(st, hunks, decl)
+	}
 	for _, h := range hunks {
 		for _, line := range h.Lines {
-			switch line.Kind {
-			case '+':
-				if line.NewLine >= decl.SigStartLine && line.NewLine <= decl.SigEndLine {
-					return true
-				}
-			case '-':
-				if line.OldLine >= decl.SigStartLine && line.OldLine <= decl.SigEndLine {
-					return true
-				}
+			if line.Kind == '+' && line.NewLine >= decl.SigStartLine && line.NewLine <= decl.SigEndLine {
+				return true
+			}
+			if line.Kind == '-' && line.OldLine >= decl.SigStartLine && line.OldLine <= decl.SigEndLine {
+				return true
 			}
 		}
 	}
 	return false
 }
 
-func hunksHaveBodyChange(hunks []diffHunk, decl *goDeclInfo) bool {
-	if !decl.ErrorReturn {
-		return false
+func singleLineSignatureChanged(st *sourceFileState, hunks []diffHunk, decl *goDeclInfo) bool {
+	newHeader := ""
+	if st != nil && decl.StartLine >= 1 && decl.StartLine <= len(st.lines) {
+		newHeader = signatureHeader(st.lines[decl.StartLine-1])
 	}
+	sawChanged := false
+	changedSig := false
 	for _, h := range hunks {
-		hs, he := hunkNewRange(h)
-		if he < decl.StartLine || hs > decl.EndLine {
-			continue
+		for _, line := range h.Lines {
+			if !lineInDeclRange(line, decl.StartLine, decl.EndLine) {
+				continue
+			}
+			sawChanged = true
+			if (line.Kind == '-' && signatureHeader(line.Text) != newHeader) ||
+				(line.Kind == '+' && signatureHeader(line.Text) != newHeader) {
+				changedSig = true
+			}
 		}
-		if hunkHasChange(h) {
-			return true
+	}
+	return sawChanged && changedSig
+}
+
+func signatureHeader(text string) string {
+	if idx := strings.IndexByte(text, '{'); idx >= 0 {
+		text = text[:idx]
+	}
+	return strings.Join(strings.Fields(text), " ")
+}
+
+func hunksTouchTypeHeader(hunks []diffHunk, decl *goDeclInfo) bool {
+	for _, h := range hunks {
+		for _, line := range h.Lines {
+			if line.Kind == 0 || !lineInDeclRange(line, decl.StartLine, decl.EndLine) {
+				continue
+			}
+			if strings.HasPrefix(strings.TrimSpace(line.Text), "type ") {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func hunkHasChange(h diffHunk) bool {
-	for _, line := range h.Lines {
-		if line.Kind == '+' || line.Kind == '-' {
-			return true
+func hunksChangeErrorContract(st *sourceFileState, hunks []diffHunk, decl *goDeclInfo) bool {
+	_ = st
+	for _, h := range hunks {
+		for _, line := range h.Lines {
+			if line.Kind == 0 || !lineInDeclRange(line, decl.StartLine, decl.EndLine) {
+				continue
+			}
+			text := line.Text
+			if strings.Contains(text, "return") || strings.Contains(text, "error") || strings.Contains(text, "Error") {
+				return true
+			}
 		}
 	}
 	return false
@@ -307,16 +390,13 @@ func changedStructFields(hunks []diffHunk, decl *goDeclInfo) []string {
 			if line.Kind != '+' && line.Kind != '-' {
 				continue
 			}
-			m := structFieldLinePattern.FindStringSubmatch(line.Text)
-			if len(m) != 2 {
-				continue
-			}
-			field := m[1]
-			if !ast.IsExported(field) {
-				continue
-			}
-			if _, ok := decl.Fields[field]; ok || line.Kind == '-' {
-				seen[field] = true
+			for _, field := range structFieldsInLine(line.Text) {
+				if !ast.IsExported(field) {
+					continue
+				}
+				if _, ok := decl.Fields[field]; ok || line.Kind == '-' {
+					seen[field] = true
+				}
 			}
 		}
 	}
@@ -328,8 +408,33 @@ func changedStructFields(hunks []diffHunk, decl *goDeclInfo) []string {
 	return fields
 }
 
-func deletedExportedNames(st *sourceFileState) []string {
-	seen := make(map[string]bool)
+func structFieldsInLine(text string) []string {
+	var fields []string
+	if m := structFieldLinePattern.FindStringSubmatch(text); len(m) == 2 {
+		fields = append(fields, m[1])
+	}
+	for rest := range strings.SplitSeq(text, "{") {
+		for part := range strings.SplitSeq(rest, ";") {
+			part = strings.TrimSpace(part)
+			if idx := strings.Index(part, "}"); idx >= 0 {
+				part = part[:idx]
+			}
+			if m := structFieldLinePattern.FindStringSubmatch(part); len(m) == 2 && !slices.Contains(fields, m[1]) {
+				fields = append(fields, m[1])
+			}
+		}
+	}
+	return fields
+}
+
+type deletedSymbol struct {
+	Name     string
+	Symbol   string
+	IsMethod bool
+}
+
+func deletedExportedSymbols(st *sourceFileState) []deletedSymbol {
+	seen := make(map[string]deletedSymbol)
 	for _, h := range st.diff.Hunks {
 		for _, line := range h.Lines {
 			if line.Kind != '-' {
@@ -337,22 +442,48 @@ func deletedExportedNames(st *sourceFileState) []string {
 			}
 			trimmed := strings.TrimSpace(line.Text)
 			m := deletedDeclLinePattern.FindStringSubmatch(trimmed)
-			if len(m) != 5 {
+			if len(m) != 6 {
 				continue
 			}
-			for _, candidate := range m[1:] {
-				if candidate != "" {
-					seen[candidate] = true
+			var sym deletedSymbol
+			switch {
+			case m[2] != "":
+				sym.Name = m[2]
+				if strings.TrimSpace(m[1]) != "" {
+					recv := receiverTypeFromText(m[1])
+					sym.IsMethod = true
+					sym.Symbol = "(" + recv + ")." + m[2]
+				} else {
+					sym.Symbol = m[2]
 				}
+			case m[3] != "":
+				sym.Name, sym.Symbol = m[3], m[3]
+			case m[4] != "":
+				sym.Name, sym.Symbol = m[4], m[4]
+			case m[5] != "":
+				sym.Name, sym.Symbol = m[5], m[5]
+			default:
+				continue
+			}
+			if sym.Name != "" {
+				seen[sym.Name] = sym
 			}
 		}
 	}
-	out := make([]string, 0, len(seen))
-	for name := range seen {
-		out = append(out, name)
+	out := make([]deletedSymbol, 0, len(seen))
+	for _, sym := range seen {
+		out = append(out, sym)
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, func(a, b deletedSymbol) int { return strings.Compare(a.Name, b.Name) })
 	return out
+}
+
+func receiverTypeFromText(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(fields[len(fields)-1])
 }
 
 func listSnapshotGoFiles(src fs.FS) (goFiles []string, modulePath string) {

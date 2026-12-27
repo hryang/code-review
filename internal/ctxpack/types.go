@@ -4,13 +4,14 @@
 package ctxpack
 
 const (
-	formHunkWindow = "hunk_window"
-	formFull       = "full"
-	declKindFunc   = "func"
-	declKindMethod = "method"
-	declKindType   = "type"
-	declKindVar    = "var"
-	declKindConst  = "const"
+	formHunkWindow  = "hunk_window"
+	formFull        = "full"
+	declKindFunc    = "func"
+	declKindMethod  = "method"
+	declKindType    = "type"
+	declKindVar     = "var"
+	declKindConst   = "const"
+	pointerKindFile = "file"
 )
 
 // Pack is the rendered, budget-bounded context for one Review Shard.

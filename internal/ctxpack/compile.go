@@ -26,6 +26,7 @@ type renderedSelection struct {
 	scopesFull   []bool
 	callersShown []int
 	includeDiff  bool
+	omitScopes   bool
 	diffContent  string
 }
 
@@ -42,18 +43,20 @@ type upgradeUnit struct {
 }
 
 type compileState struct {
-	files          []diffFile
-	states         []*sourceFileState
-	scopes         []*scopeCandidate
-	generated      []generatedScopeSummary
-	changes        []*contractChange
-	readFailures   []*sourceFileState
-	excludedLocks  int
-	deletedCount   int
-	parseFallbacks int
-	readFallbacks  int
-	diffContent    string
-	budget         int
+	files             []diffFile
+	states            []*sourceFileState
+	scopes            []*scopeCandidate
+	generated         []generatedScopeSummary
+	changes           []*contractChange
+	readFailures      []*sourceFileState
+	excludedLockPaths []string
+	deletedPaths      []string
+	excludedLocks     int
+	deletedCount      int
+	parseFallbacks    int
+	readFallbacks     int
+	diffContent       string
+	budget            int
 }
 
 func compileInternal(src fs.FS, netDiff string, budget int, degrade bool) Pack {
@@ -61,7 +64,13 @@ func compileInternal(src fs.FS, netDiff string, budget int, degrade bool) Pack {
 	if cs.budget = max(0, budget); cs.budget == 0 && strings.TrimSpace(cs.diffContent) != "" {
 		return fallbackPack(cs, 0)
 	}
-	if diffpack.EffectivePromptBytes(renderDiffBlock(cs.diffContent)) > cs.budget {
+	diffEff := diffpack.EffectivePromptBytes(renderDiffBlock(cs.diffContent))
+	if diffEff > cs.budget {
+		if !degrade && len(cs.states) > 1 {
+			pack := Pack{NeedsSplit: true, Complete: false}
+			pack.Usage = Usage{DiffBytes: diffEff, ParseFallbacks: cs.parseFallbacks, ReadFallbacks: cs.readFallbacks}
+			return pack
+		}
 		return fallbackPack(cs, cs.budget)
 	}
 	sel := cs.initialSelection()
@@ -200,10 +209,18 @@ func applyUpgradeStep(sel renderedSelection, step *upgradeStep) func() {
 
 func (cs *compileState) degradeSelection() renderedSelection {
 	sel := cs.initialSelection()
-	if diffpack.EffectivePromptBytes(cs.render(sel)) > cs.budget {
-		sel.includeDiff = false
-		sel.diffContent = ""
+	for i := range sel.callersShown {
+		sel.callersShown[i] = 0
 	}
+	if diffpack.EffectivePromptBytes(cs.render(sel)) <= cs.budget {
+		return sel
+	}
+	sel.omitScopes = true
+	if diffpack.EffectivePromptBytes(cs.render(sel)) <= cs.budget {
+		return sel
+	}
+	sel.includeDiff = false
+	sel.diffContent = ""
 	return sel
 }
 
@@ -229,6 +246,7 @@ func buildCompileState(src fs.FS, netDiff string) *compileState {
 		f := &cs.files[i]
 		if isLockfileFile(f) {
 			cs.excludedLocks++
+			cs.excludedLockPaths = append(cs.excludedLockPaths, f.Path)
 			continue
 		}
 		st := cs.analyzeSourceFile(src, f)
@@ -239,6 +257,7 @@ func buildCompileState(src fs.FS, netDiff string) *compileState {
 		st := cs.states[i]
 		if st.diff.Status == "D" {
 			cs.deletedCount++
+			cs.deletedPaths = append(cs.deletedPaths, st.diff.Path)
 			diffParts = append(diffParts, buildDeletedFileSkeleton(&st.diff))
 			continue
 		}
@@ -361,12 +380,24 @@ func baseSymbol(symbol string) string {
 }
 
 func fallbackPack(cs *compileState, budget int) Pack {
-	body := "<cr_shard_context complete=\"false\">\n<cr_diff omitted=\"budget\">\n</cr_diff>\n</cr_shard_context>\n"
-	usage := Usage{DiffBytes: 0, ParseFallbacks: cs.parseFallbacks, ReadFallbacks: cs.readFallbacks}
+	pointers := make([]Pointer, 0, 1+len(cs.excludedLockPaths)+len(cs.deletedPaths))
+	pointers = append(pointers, Pointer{
+		Kind:   "diff",
+		Detail: "diff omitted because it exceeds budget; read snapshot_patch_path by line ranges",
+		Count:  1,
+	})
+	for _, p := range cs.excludedLockPaths {
+		pointers = append(pointers, Pointer{Kind: pointerKindFile, Path: p, Detail: "lockfile " + p + " not inlined; inspect snapshot_patch_path if needed", Count: 1})
+	}
+	for _, p := range cs.deletedPaths {
+		pointers = append(pointers, Pointer{Kind: pointerKindFile, Path: p, Detail: "deleted file " + p + " shown as skeleton; full patch at snapshot_patch_path", Count: 1})
+	}
+	body := "<cr_shard_context complete=\"false\">\n<cr_diff omitted=\"budget\">\n</cr_diff>\n" + renderUnexpanded(pointers) + "</cr_shard_context>\n"
 	if budget > 0 && diffpack.EffectivePromptBytes(body) > budget {
 		body = "<cr_shard_context complete=\"false\">\n</cr_shard_context>\n"
 	}
-	return Pack{Body: body, Complete: false, Usage: usage}
+	usage := Usage{ParseFallbacks: cs.parseFallbacks, ReadFallbacks: cs.readFallbacks, Unexpanded: len(pointers), Folded: len(pointers)}
+	return Pack{Body: body, Complete: false, Unexpanded: pointers, Usage: usage}
 }
 
 func (cs *compileState) render(sel renderedSelection) string {
@@ -375,11 +406,13 @@ func (cs *compileState) render(sel renderedSelection) string {
 	if sel.includeDiff {
 		b.WriteString(renderDiffBlock(sel.diffContent))
 	}
-	for i, scope := range cs.scopes {
-		b.WriteString(renderScopeBlock(scope, i < len(sel.scopesFull) && sel.scopesFull[i]))
-	}
-	for i := range cs.generated {
-		b.WriteString(renderGeneratedBlock(&cs.generated[i]))
+	if !sel.omitScopes {
+		for i, scope := range cs.scopes {
+			b.WriteString(renderScopeBlock(scope, i < len(sel.scopesFull) && sel.scopesFull[i]))
+		}
+		for i := range cs.generated {
+			b.WriteString(renderGeneratedBlock(&cs.generated[i]))
+		}
 	}
 	for i, ch := range cs.changes {
 		shown := 0
@@ -479,6 +512,19 @@ func renderUnexpanded(pointers []Pointer) string {
 
 func (cs *compileState) collectUnexpanded(sel renderedSelection) []Pointer {
 	var pointers []Pointer
+	if !sel.includeDiff && strings.TrimSpace(cs.diffContent) != "" {
+		pointers = append(pointers, Pointer{
+			Kind:   "diff",
+			Detail: "diff omitted because it exceeds budget; read snapshot_patch_path by line ranges",
+			Count:  1,
+		})
+	}
+	for _, p := range cs.excludedLockPaths {
+		pointers = append(pointers, Pointer{Kind: pointerKindFile, Path: p, Detail: "lockfile " + p + " not inlined; inspect snapshot_patch_path if needed", Count: 1})
+	}
+	for _, p := range cs.deletedPaths {
+		pointers = append(pointers, Pointer{Kind: pointerKindFile, Path: p, Detail: "deleted file " + p + " shown as skeleton; full patch at snapshot_patch_path", Count: 1})
+	}
 	for i, scope := range cs.scopes {
 		if i < len(sel.scopesFull) && sel.scopesFull[i] && scope.FullBody != "" {
 			continue
@@ -677,9 +723,11 @@ func (cs *compileState) isComplete(sel renderedSelection) bool {
 
 func (cs *compileState) usage(sel renderedSelection, pointers []Pointer) Usage {
 	usage := Usage{
-		DiffBytes:      diffpack.EffectivePromptBytes(renderDiffBlock(sel.diffContent)),
 		ParseFallbacks: cs.parseFallbacks,
 		ReadFallbacks:  cs.readFallbacks,
+	}
+	if sel.includeDiff {
+		usage.DiffBytes = diffpack.EffectivePromptBytes(renderDiffBlock(sel.diffContent))
 	}
 	for i, scope := range cs.scopes {
 		if scopeSelected(sel, i) && scope.FullBody != "" {
@@ -700,12 +748,12 @@ func (cs *compileState) usage(sel renderedSelection, pointers []Pointer) Usage {
 			usage.R1Bytes += diffpack.EffectivePromptBytes(renderCallersBlock(ch, shown))
 		}
 	}
-	if pointers != nil {
-		usage.Unexpanded = len(pointers)
-		usage.Folded = len(pointers)
-	} else {
-		usage.Unexpanded = len(cs.collectUnexpanded(sel))
-		usage.Folded = usage.Unexpanded
+	if pointers == nil {
+		pointers = cs.collectUnexpanded(sel)
+	}
+	usage.Unexpanded = len(pointers)
+	for i := range pointers {
+		usage.Folded += max(1, pointers[i].Count)
 	}
 	return usage
 }

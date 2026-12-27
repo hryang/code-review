@@ -389,7 +389,7 @@ func writeArchitectureLensPrompt(b *strings.Builder, in *LensPromptInput) {
 	writeLensContextBody(b, in.Lens, ctx, true, &archPacked, authBlock, omittedAuthDocs)
 	b.WriteString("</cr_context>\n")
 	writePromptInstructions(b, in.Lens)
-	writeExecutionOverride(b, true, archPacked.Complete, authComplete, nil, false, false)
+	writeExecutionOverride(b, true, archPacked.Complete, authComplete, nil, false, false, false)
 }
 
 func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
@@ -421,7 +421,7 @@ func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
 	WriteStringList(b, "asset_dirs", in.AssetDirs)
 	writeLensSpecificLocks(b, in.Lens)
 	if isSpec {
-		writeSpecTurnBudget(b, specPromptComplete(ctx))
+		writeSpecTurnBudget(b, specPromptComplete(ctx), ctx != nil && ctx.SpecDiffComplete)
 	} else {
 		writeShardPackTurnBudget(b, pack)
 	}
@@ -430,7 +430,7 @@ func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
 	}
 	b.WriteString("</cr_context>\n")
 	writePromptInstructions(b, in.Lens)
-	writeExecutionOverride(b, false, false, false, pack, isSpec, specPromptComplete(ctx))
+	writeExecutionOverride(b, false, false, false, pack, isSpec, specPromptComplete(ctx), ctx != nil && ctx.SpecDiffComplete)
 }
 
 func shardPackForPrompt(ctx *RepoContextSummary, l *lens.ResolvedLens) *ctxpack.Pack {
@@ -462,9 +462,13 @@ func writeShardPackTurnBudget(b *strings.Builder, pack *ctxpack.Pack) {
 	b.WriteString("- HARD TURN BUDGET: " + promptContextIncomplete + "\n")
 }
 
-func writeSpecTurnBudget(b *strings.Builder, complete bool) {
+func writeSpecTurnBudget(b *strings.Builder, complete, diffComplete bool) {
 	if complete {
 		b.WriteString("- HARD TURN BUDGET: " + promptContextComplete + "\n")
+		return
+	}
+	if diffComplete {
+		b.WriteString("- HARD TURN BUDGET: " + promptSpecDocsOnly + "\n")
 		return
 	}
 	b.WriteString("- HARD TURN BUDGET: " + promptSpecIncomplete + "\n")
@@ -520,7 +524,7 @@ func writePromptInstructions(b *strings.Builder, l *lens.ResolvedLens) {
 	WriteCompanionPrinciples(b, l.CompanionSkills)
 }
 
-func writeExecutionOverride(b *strings.Builder, isArch, archDiffComplete, authComplete bool, pack *ctxpack.Pack, isSpec, specComplete bool) {
+func writeExecutionOverride(b *strings.Builder, isArch, archDiffComplete, authComplete bool, pack *ctxpack.Pack, isSpec, specComplete, specDiffComplete bool) {
 	b.WriteString("\n<cr_execution_override>\n")
 	b.WriteString("- Headless read-only single-process review: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")
 	b.WriteString("- Do NOT spawn nested subagents or workflows (invoke_subagent, define_subagent, run_workflow).\n")
@@ -530,7 +534,7 @@ func writeExecutionOverride(b *strings.Builder, isArch, archDiffComplete, authCo
 	case isArch:
 		writeArchTurnBudget(b, archDiffComplete, authComplete)
 	case isSpec:
-		writeSpecTurnBudget(b, specComplete)
+		writeSpecTurnBudget(b, specComplete, specDiffComplete)
 	case pack != nil:
 		writeShardPackTurnBudget(b, pack)
 	default:

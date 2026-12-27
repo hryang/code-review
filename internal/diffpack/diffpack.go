@@ -16,12 +16,6 @@ const (
 	MaxArchInlineDiffBytes = 160 * 1024
 	// MaxArchInlineDiffRawBytes is the 240 KiB (1.5x) physical UTF-8 byte ceiling for inline architecture diffs.
 	MaxArchInlineDiffRawBytes = 240 * 1024
-	// BatchDeferArchMaxBytes is the 128 KiB effective-byte threshold (80% of 160 KiB) below which pure-code
-	// package batches defer architecture review to holistic_final.
-	BatchDeferArchMaxBytes = 128 * 1024
-	// BatchDeferArchMaxRawBytes is the 192 KiB physical UTF-8 byte threshold (80% of 240 KiB) paired with
-	// BatchDeferArchMaxBytes for defer_arch_to_holistic evaluation.
-	BatchDeferArchMaxRawBytes = 192 * 1024
 	// MaxArchAuthorityDocsBytes is the 32 KiB effective-byte inline budget for unchanged binding canonical docs and ADRs.
 	MaxArchAuthorityDocsBytes = 32 * 1024
 	// MaxArchAuthorityDocsRawBytes is the 48 KiB (1.5x) physical UTF-8 byte ceiling for unchanged authority docs.

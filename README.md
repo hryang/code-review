@@ -44,7 +44,7 @@ flowchart LR
 - **Built-In Runners & Heterogeneous Model Routing**: First-class headless runners support `agy` (default), `codex`, `qoder` (accepts the `qodercli` alias; binary lookup prefers `qodercli` and falls back to `qoder`), and `claude`. `models.heavy` routes `architecture` + **Lead Reviewer** (default `agy` + `gemini-4-carbon-high`), while `models.light` routes the remaining six built-in **Review Lenses** (default `agy` + `gemini-helium-high`); per-role `runner`/`model` and `lenses.<id>.tier` override tiers. Inference effort is scheduled internally (all seven built-in lenses default to `high`; custom lenses `medium`). Switching `runner` away from `agy` or configuring a native `command` without `model` clears inherited `agy` model slugs; explicit `model: ""` uses the Runner CLI default model.
 - **Wave Sweep for Large Diffs**: Round 1 partitions changes into tier-isolated, dependency-ordered `64 KiB` **Review Shards** executed concurrently (`concurrency: 10`) with prefix-aligned inline shard diffs, followed by a stateless **Lead Reviewer** arbitration round; per-snapshot wave checkpoints live under `wave_checkpoint/`.
 - **Authoritative Verification Levels & Ephemeral Sandbox Runner**: The **Lead Reviewer** assigns `verification_level` (`new_regression_test`, `existing_checks`, or `none`) on every **Finding**, and `cr reply` executes narrow changed tests and impacted packages inside an isolated, networkless `/tmp/cr-verify-*` worktree (`<cr_empirical_test_run>`) before accepting fixes.
-- **Ephemeral Session Hygiene & Hard Tool Lockdown**: With `session.keep_runner_sessions: false` (default), `cr` automatically deletes one-shot headless `agy` conversations (Review Lenses, `cr learn`, `cr doctor --probe-runners`, schema-retry orphans) and retired **Lead Reviewer** conversations upon batch transition or terminal session completion (`APPROVED` / `cr resolve`). For `qoder` (`qodercli`), `cr` runs with `--strict-mcp-config`, `--permission-mode dont_ask`, and explicit `--tools`/`--allowed-tools`/`--disallowed-tools` lockdown (`Read,Grep,Glob` in `repo-read-only`; `ephemeral-worktree-exec` fails closed with `runner.ErrSandboxUnavailable` mapped to `verification_env_unavailable` because `qodercli` lacks a native OS sandbox), passes `--no-session-persistence` for one-shot ephemeral calls (never invoking `--delete-session`), validates `--resume <token>` against a strict allowlist, and surfaces empty-`stderr` `stdout` diagnostics (e.g., `Not logged in · Please run /login`).
+- **Ephemeral Session Hygiene & Hard Tool Lockdown**: With `session.keep_runner_sessions: false` (default), `cr` automatically deletes one-shot headless `agy` conversations (Review Lenses, `cr learn`, `cr doctor --probe-runners`, schema-retry orphans) and retired **Lead Reviewer** conversations upon terminal session completion (`APPROVED` / `cr resolve`). For `qoder` (`qodercli`), `cr` runs with `--strict-mcp-config`, `--permission-mode dont_ask`, and explicit `--tools`/`--allowed-tools`/`--disallowed-tools` lockdown (`Read,Grep,Glob` in `repo-read-only`; `ephemeral-worktree-exec` fails closed with `runner.ErrSandboxUnavailable` mapped to `verification_env_unavailable` because `qodercli` lacks a native OS sandbox), passes `--no-session-persistence` for one-shot ephemeral calls (never invoking `--delete-session`), validates `--resume <token>` against a strict allowlist, and surfaces empty-`stderr` `stdout` diagnostics (e.g., `Not logged in · Please run /login`).
 
 ---
 
@@ -105,15 +105,15 @@ When resolving a configured `skill: <name>` **Review Lens**, `cr` searches in or
 | Command | Purpose |
 | :--- | :--- |
 | `cr guide` | Print the **Author Agent** protocol, exit codes, workflow loop, and `ReplyPayload` schema (`--json`) |
-| `cr start` | Start a new **Review Session** (auto-batches large diffs; supports `--base`, `--spec`, `--no-exec-verify`, `--batch`) |
+| `cr start` | Start a new **Review Session** (supports `--base`, `--spec`, `--no-exec-verify`, `--no-cache`) |
 | `cr reply` | Submit structured **Author Agent** fix/rebuttal responses for the next round |
 | `cr status` | Inspect the active or specified **Review Session** |
 | `cr resolve` | Human arbitration (`uphold` / `overrule` / `exempt`) for an escalated **Finding** |
-| `cr learn` | Mine merged PRs or `list\|accept\|reject\|rm` staged **Precedents** and candidates (`--runner <agy\|codex\|qoder>`) |
+| `cr learn` | Mine merged PRs or `list\|accept\|reject\|rm` staged **Precedents** and candidates (`--runner <agy\|codex\|qoder\|claude>`) |
 | `cr lens` | Inspect resolved **Review Lenses**, sources, and compatibility warnings |
 | `cr stats` | Show local **Review Session** telemetry and attribution metrics |
 | `cr doctor` | Diagnose local runner CLIs (canonicalizing `qodercli` → `qoder`, preferring `qodercli` on `PATH`; `--probe-runners` checks deduplicated `(runner, model)` pairs), config, and environment health |
-| `cr eval` | Run the offline golden evaluation suite against regression thresholds (`--runner <agy\|codex\|qoder>`) |
+| `cr eval` | Run the offline golden evaluation suite against regression thresholds (`--runner <agy\|codex\|qoder\|claude>`) |
 | `cr upgrade` | Check or self-upgrade `cr` with mandatory SHA-256 verification |
 | `cr version` | Print CLI version, commit, build date, and JSON schema version (`--json`) |
 
@@ -154,7 +154,7 @@ spec_paths: []
 concurrency: 10
 lead_reviewer:
   runner: agy                         # agy | codex | qoder (accepts qodercli alias)
-  model: gemini-4-carbon-high         # built-in default on agy (inherited by cr learn); auto-cleared on non-agy runner unless set; "" uses CLI default
+  model: gemini-4-carbon-medium       # built-in default on agy (inherited by cr learn); auto-cleared on non-agy runner unless set; "" uses CLI default
   timeout: 600s
 lenses:
   spec:

@@ -535,3 +535,90 @@ func TestCompileNeedsSplitWhenFloorsExceedBudget(t *testing.T) {
 		t.Fatal("NeedsSplit pack must not be Complete")
 	}
 }
+
+func TestCompileReviewRegressionFixes(t *testing.T) {
+	t.Run("one-line body edit is body upgrade not signature contract", func(t *testing.T) {
+		oldLines := []string{"package a", "func A() int { return 1 }"}
+		newLines := slicesClone(oldLines)
+		newLines[1] = "func A() int { return 2 }"
+		aPath := "pkg/a/a.go"
+		src := fstest.MapFS{
+			"go.mod":     {Data: []byte("module example.com/m\n\ngo 1.24\n")},
+			aPath:        {Data: []byte(strings.Join(newLines, "\n") + "\n")},
+			"pkg/c/c.go": {Data: []byte("package c\n\nimport \"example.com/m/pkg/a\"\n\nfunc use() int { return a.A() }\n")},
+		}
+		pack := ctxpack.Compile(src, makeReplaceLineDiff(aPath, oldLines, newLines, 2), 32*1024)
+		if strings.Contains(pack.Body, `change="signature"`) {
+			t.Fatalf("one-line body edit must not be classified as signature change:\n%s", pack.Body)
+		}
+		if !strings.Contains(pack.Body, `change="body"`) {
+			t.Fatalf("one-line body edit should be ordinary body upgrade:\n%s", pack.Body)
+		}
+	})
+
+	t.Run("adjacent error-returning function context is not a contract change", func(t *testing.T) {
+		oldLines := []string{
+			"package a",
+			"",
+			"func A() error {",
+			"\treturn nil",
+			"}",
+			"",
+			"func B() error {",
+			"\treturn nil",
+			"}",
+		}
+		newLines := slicesClone(oldLines)
+		newLines[3] = "\treturn error(nil)"
+		aPath := "pkg/a/a.go"
+		src := fstest.MapFS{
+			"go.mod":     {Data: []byte("module example.com/m\n\ngo 1.24\n")},
+			aPath:        {Data: []byte(strings.Join(newLines, "\n") + "\n")},
+			"pkg/c/c.go": {Data: []byte("package c\n\nimport \"example.com/m/pkg/a\"\n\nfunc use() error { _ = a.A(); return a.B() }\n")},
+		}
+		pack := ctxpack.Compile(src, makeReplaceLineDiff(aPath, oldLines, newLines, 4), 32*1024)
+		if !strings.Contains(pack.Body, `<cr_callers symbol="A" change="error_contract"`) {
+			t.Fatalf("changed A should be error_contract:\n%s", pack.Body)
+		}
+		if strings.Contains(pack.Body, `<cr_callers symbol="B"`) {
+			t.Fatalf("untouched adjacent B must not inherit contract change:\n%s", pack.Body)
+		}
+	})
+
+	t.Run("grouped const block renders R0 scope for block", func(t *testing.T) {
+		oldLines := []string{"package p", "", "const (", "\tA = 1", "\tB = 2", ")"}
+		newLines := slicesClone(oldLines)
+		newLines[3] = "\tA = 10"
+		path := "pkg/c.go"
+		src := fstest.MapFS{path: {Data: []byte(strings.Join(newLines, "\n") + "\n")}}
+		pack := ctxpack.Compile(src, makeReplaceLineDiff(path, oldLines, newLines, 4), 32*1024)
+		scope := scopeSection(pack.Body)
+		for _, want := range []string{"const (", "A = 10", "B = 2"} {
+			if !strings.Contains(scope, want) {
+				t.Fatalf("grouped const scope missing %q:\n%s", want, scope)
+			}
+		}
+	})
+
+	t.Run("multi-file diff over budget requests split", func(t *testing.T) {
+		mk := func(name string) (string, string) {
+			oldLines := make([]string, 0, 45)
+			oldLines = append(oldLines, "package p", "", "func work() int {")
+			for i := range 40 {
+				oldLines = append(oldLines, fmt.Sprintf("\tx += %d", i))
+			}
+			oldLines = append(oldLines, "\treturn x", "}")
+			newLines := slicesClone(oldLines)
+			newLines[20] = "\tx += 999"
+			path := "pkg/" + name + ".go"
+			return makeReplaceLineDiff(path, oldLines, newLines, 21), strings.Join(newLines, "\n") + "\n"
+		}
+		diffA, srcA := mk("a")
+		diffB, srcB := mk("b")
+		src := fstest.MapFS{"pkg/a.go": {Data: []byte(srcA)}, "pkg/b.go": {Data: []byte(srcB)}}
+		pack := ctxpack.Compile(src, diffA+diffB, 80)
+		if !pack.NeedsSplit {
+			t.Fatalf("expected NeedsSplit for multi-file diff over budget, got complete=%t body=%s", pack.Complete, pack.Body)
+		}
+	})
+}

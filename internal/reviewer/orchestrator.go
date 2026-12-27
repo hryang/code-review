@@ -686,11 +686,12 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 		}
 	}()
 	var treeFS *snapshot.TreeFS
-	if strings.TrimSpace(req.TreeSHA) != "" {
+	if looksLikeGitObjectSHA(req.TreeSHA) {
 		opened, openErr := snapshot.OpenTreeFS(ctx, repoRoot, req.TreeSHA)
-		if openErr == nil {
-			treeFS = opened
+		if openErr != nil {
+			return nil, fmt.Errorf("open snapshot TreeFS for %s: %w", req.TreeSHA, openErr)
 		}
+		treeFS = opened
 	}
 	closeTreeOnErr := true
 	defer func() {
@@ -774,8 +775,9 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 	repoCtx.SpecDocsComplete = specDocsComplete
 	repoCtx.SpecDocsBytes = specDocsBytes
 	repoCtx.SpecDocsOmitted = len(omittedSpecDocs)
-	if diffpack.EffectivePromptBytes(req.NetDiff) <= inlineCapForModel(specModel) {
-		repoCtx.SpecInlineDiff = req.NetDiff
+	specDiffBody, _, _ := buildInlineShardDiff(req.NetDiff)
+	if diffpack.EffectivePromptBytes(specDiffBody) <= inlineCapForModel(specModel) {
+		repoCtx.SpecInlineDiff = specDiffBody
 		repoCtx.SpecDiffComplete = true
 	}
 
@@ -1311,7 +1313,7 @@ func (o *Orchestrator) executeSkillLens(
 			return o.executeArchZeroToolRetry(ctx, req, prep, r, l, readOnlyDirs, prompt, runnerName, dur, timeout, err)
 		}
 		if o.canRetryMaxTurns(ctx, l, err) {
-			return o.executeMaxTurnsZeroToolRetry(ctx, req, prep, r, l, readOnlyDirs, prompt, runnerName, dur, timeout, maxTurns, repoCtx, err)
+			return o.executeMaxTurnsZeroToolRetry(ctx, req, prep, r, l, readOnlyDirs, prompt, runnerName, dur, timeout, maxTurns, res.Tokens, repoCtx, err)
 		}
 		return o.recordLensFailure(prep, req.SessionID, l, runnerName, dur, int64(len(prompt)), maxTurns, repoCtx, err)
 	}
@@ -1777,4 +1779,18 @@ func elapsedMs(d time.Duration) int64 {
 		return 0
 	}
 	return d.Milliseconds()
+}
+
+func looksLikeGitObjectSHA(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) != 40 && len(trimmed) != 64 {
+		return false
+	}
+	for i := range len(trimmed) {
+		c := trimmed[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
