@@ -1,6 +1,6 @@
 # 20: Shard Context Pack 确定性上下文预编译、`spec` 透镜规格文档内联与分类轮次上限
 
-**Status:** ready-for-agent
+**Status:** implemented（1x 真实评审验收按决定延后，见文末收口记录）
 
 ## Problem Statement
 
@@ -180,3 +180,13 @@
 - **[P3 规模算账与最坏退化]**：1x Gross Input `20.3M → 5.5M～7.2M`、5x `101M → 36M`；保底 + 共享池 + 轮转防止巨型函数抢占，指针按包聚合（`200` 处 ≈ `8` 包 ≈ `0.3 KiB`），单文件降级保证拆分终止；统一上限 `4` 会误杀 `verification`（实测 `11`/`23` 轮）与未内联规格的 `spec`（实测 `50` 轮），故分类取值；`spec` 的根因是规格正文未内联，仅放宽上限不解决问题，故同时内联规格并在完整时收紧到 `4`。
 - **[P4 故障隔离与可诊断性]**：单文件读取 / 解析失败降级为指针并计数；`ctxpack_*` 与 `max_turns` 遥测可定位折叠与降级原因；不支持 `MaxTurns` 的 Runner 安全忽略。
 - **已免疫显式权衡（Fixed Point）**：接受 shard 数可能增至 `1.3x` 换取平均 `<= 4` 轮；接受收尾重试丢弃触顶前探查结果换取无状态；接受非 Go 文件暂只有 hunk 窗口换取不引入启发式截错风险。
+
+## 收口记录（2026-12-27）
+
+- **交付提交**：`b018081`（Spec 20 实现）、`6e250ca` 与 `8f1eab0`（审查修复）、`fd1719e`（真实 `claude` 触顶冒烟测试）、`9ce96d3`（DeepSeek 官方价格更新）。
+- **静态验收**：`make lint` 0 issues；`make test`（含 `-race`）全绿；`CGO_ENABLED=0` 六平台构建通过（`darwin` / `linux` / `windows` × `amd64` / `arm64`）；未新增 Spec 20 `config.yaml` 键。
+- **实验 E1（无 Pack，DeepSeek Flash 4.1）**：`baseline`、`cap8`、`cap4` 召回均为 `90.91%`，纯截断未造成召回损失，成本/输入无显著节省，触顶率 `0%`；结论与原始日志保存在 `.scratch/20-shard-context-pack-and-turn-caps/e1-results/`。
+- **当前 Pack 版 live eval 预检**：召回仍为 `90.91%`，较 E1 baseline 每调用平均 `num_turns` `-42.6%`（静态透镜 `1.0–1.38`，Pack 完整率 `78/84 = 92.9%`），`spec` 平均单次输入 `-71.1%`，总输入 `-26.2%`，成本 `-10.8%`，触顶率 `0/158`；未出现相对 baseline 的召回或红线回退。
+- **延后项（按决定跳过 1x 真实评审）**：1x Gross Input `-60%`、1x 真实平均轮次 `<=4`、墙钟耗时与按 p99 的最终上限校准未验证；上限保留初值（静态完整 `4` / 不完整 `8`，`spec` 完整 `4` / 否则 `12`）。
+- **后续复测输入**：大 diff 已固定为 tag `spec20-base`（`0fd065c`）与 `spec20-fixture` / branch `fixture/spec20-large-diff`（`9ce96d3`），记录与 patch 在 `.scratch/20-shard-context-pack-and-turn-caps/fixtures/` 与 `~/cr-fixtures/`。
+- **遗留 live 模型问题（baseline 已存在，非 Pack 回退）**：exemption precedent 未抑制（`abl-01/02`、`learn-02`）、`adv-03` Round 1 漏报导致 rebuttal 级联失败、`adv-02` Round 2 `partial`/delta、`arch-03`/`neg-02` 误报、`pos-05` 动态探针漏报；另 `learn-01` 在 Pack 下已可预先检出导致闭环 lift 判定不成立。建议另开后续工单处理 Architecture/Lead Reviewer 质量与评测假设。
