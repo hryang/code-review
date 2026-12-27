@@ -161,19 +161,20 @@ type LearnCaseSpec struct {
 
 // LearnDelta captures distillation and closed-loop scoring details for a SubsetLearn case.
 type LearnDelta struct {
-	CandidatesDrafted    int      `json:"candidates_drafted"`
-	MustLearnTotal       int      `json:"must_learn_total"`
-	MustLearnHit         int      `json:"must_learn_hit"`
-	PolarityInversions   int      `json:"polarity_inversions"`
-	MustIgnoreTotal      int      `json:"must_ignore_total"`
-	MustIgnoreRejected   int      `json:"must_ignore_rejected"`
-	ScopeChecks          int      `json:"scope_checks"`
-	ScopeTightHits       int      `json:"scope_tight_hits"`
-	ClosedLoopChecks     int      `json:"closed_loop_checks"`
-	ClosedLoopLiftHits   int      `json:"closed_loop_lift_hits"`
-	DraftedIDs           []string `json:"drafted_ids,omitempty"`
-	AcceptedPrecedentIDs []string `json:"accepted_precedent_ids,omitempty"`
-	Passed               bool     `json:"passed"`
+	CandidatesDrafted       int      `json:"candidates_drafted"`
+	MustLearnTotal          int      `json:"must_learn_total"`
+	MustLearnHit            int      `json:"must_learn_hit"`
+	PolarityInversions      int      `json:"polarity_inversions"`
+	MustIgnoreTotal         int      `json:"must_ignore_total"`
+	MustIgnoreRejected      int      `json:"must_ignore_rejected"`
+	ScopeChecks             int      `json:"scope_checks"`
+	ScopeTightHits          int      `json:"scope_tight_hits"`
+	ClosedLoopChecks        int      `json:"closed_loop_checks"`
+	ClosedLoopLiftHits      int      `json:"closed_loop_lift_hits"`
+	ClosedLoopAlreadyCaught int      `json:"closed_loop_already_caught,omitempty"`
+	DraftedIDs              []string `json:"drafted_ids,omitempty"`
+	AcceptedPrecedentIDs    []string `json:"accepted_precedent_ids,omitempty"`
+	Passed                  bool     `json:"passed"`
 }
 
 // Case represents a single declarative YAML golden evaluation case.

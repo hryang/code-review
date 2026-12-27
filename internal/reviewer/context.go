@@ -598,9 +598,6 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 		writeStringList(b, "linter_configs", ctx.LinterConfigs)
 		b.WriteString("rule: Repository canonical docs and active Precedents override generic baselines. Skip style/formatting issues enforced by the listed linter_configs.\n")
 		writePrecedentsSection(b, ctx.MatchedPrecedents, "")
-		if len(exemptionPrecedents(ctx.MatchedPrecedents)) > 0 {
-			b.WriteString("rule: Active exemption Precedents suppress matching findings in scope; do not report a finding covered by an exemption.\n")
-		}
 
 	case lensIDArchitecture:
 		signals := ctx.Architecture.Signals
@@ -624,7 +621,9 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 		writeDepHighlights(b, &ctx.DiffManifest)
 		writePrecedentsSection(b, ctx.MatchedPrecedents, "")
 		b.WriteString("rule: unchanged_adrs, canonical_docs, and active Precedents are binding authority. modified_design_docs are subjects under audit and MUST NOT self-exempt broken invariants or falsified [P1..P4] flaws.\n")
-		b.WriteString("rule: Unchanged ADR trade-off immunity: an unchanged ADR that explicitly chooses a trade-off within its stated envelope is binding authority; do NOT report inherent downsides of that declared trade-off as findings.\n")
+		if len(ctx.Architecture.UnchangedADRs) > 0 {
+			b.WriteString("rule: Unchanged ADR trade-off immunity: an unchanged ADR that explicitly chooses a trade-off within its stated envelope is binding authority; do NOT report inherent downsides of that declared trade-off as findings.\n")
+		}
 
 	case "correctness":
 		writeCommitLogSection(b, ctx.CommitLog)
@@ -654,9 +653,6 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 		writeDepHighlights(b, &ctx.DiffManifest)
 		writePrecedentsSection(b, ctx.MatchedPrecedents, protocol.PrecedentKindExemption)
 		b.WriteString("rule: Report blocking findings only with a concrete Untrusted Source -> unescaped -> Sensitive Sink reachable dataflow or hardcoded secret.\n")
-		if len(exemptionPrecedents(ctx.MatchedPrecedents)) > 0 {
-			b.WriteString("rule: Active exemption Precedents suppress matching findings in scope; do not report a finding covered by an exemption.\n")
-		}
 		b.WriteString("note: Security references/ directory (when present) is mounted read-only via --add-dir.\n")
 
 	case lensIDVerification:

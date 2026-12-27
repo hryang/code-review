@@ -320,7 +320,7 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 	if precErr != nil {
 		return protocol.ReplyRoundResult{}, precErr
 	}
-	matchedPrecedents := matchPrecedentsForFindings(allPrecedents, req.Findings)
+	matchedPrecedents := matchPrecedentsForReplyRound(allPrecedents, &req)
 
 	replyVerify := o.maybeRunReplyVerification(ctx, rec, &req, &cfg)
 	if replyVerify.Report != "" {
@@ -1650,14 +1650,21 @@ func (o *Orchestrator) warnCleanupFailure(op string, err error) {
 	_, _ = fmt.Fprintf(o.stderr, "warning: runner conversation cleanup (%s): %v\n", op, err)
 }
 
-func matchPrecedentsForFindings(all []memory.Precedent, findings []protocol.Finding) []memory.Precedent {
-	if len(all) == 0 || len(findings) == 0 {
+func matchPrecedentsForReplyRound(all []memory.Precedent, req *protocol.ReplyRoundRequest) []memory.Precedent {
+	if len(all) == 0 || req == nil {
 		return nil
 	}
-	files := make([]string, 0, len(findings))
-	for i := range findings {
-		if findings[i].File != "" {
-			files = append(files, findings[i].File)
+	files := make([]string, 0, len(req.Findings))
+	for i := range req.Findings {
+		if req.Findings[i].File != "" {
+			files = append(files, req.Findings[i].File)
+		}
+	}
+	for _, diff := range []string{req.NetDiff, req.DeltaDiff, req.TestVerifyDiff} {
+		for _, sl := range diffpack.SplitUnifiedDiff(diff, nil) {
+			if p := normalizeRepoPath(sl.Path); p != "" {
+				files = append(files, p)
+			}
 		}
 	}
 	return memory.MatchPrecedents(all, files)

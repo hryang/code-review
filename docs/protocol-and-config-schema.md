@@ -201,7 +201,7 @@ telemetry:
     }
   ],
   "suppressed_by_precedent": [
-    { "precedent_id": "hot-path-manual-sql", "lens": "standards", "reason": "命中作用域豁免判例" }
+    { "precedent_id": "hot-path-manual-sql", "lens": "standards", "reason": "命中作用域豁免判例", "file": "src/hot-path/query.go", "start_line": 4, "end_line": 6 }
   ],
   "candidate_precedents": [
     { "id": "cand_001", "kind": "exemption", "scope": ["src/hot-path/**"], "source": "rebuttal" }
@@ -313,7 +313,7 @@ Round 2..N 实证预跑与后置确定性钳制（Spec 12）：未开启 `--no-e
       }
     ],
     "suppressed_by_precedent": [
-      { "precedent_id": "...", "lens": "...", "reason": "..." }
+      { "precedent_id": "...", "lens": "...", "reason": "...", "file": "path/to/file.go", "start_line": 10, "end_line": 20 }
     ]
   }
   ```

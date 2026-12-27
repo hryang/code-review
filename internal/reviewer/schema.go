@@ -51,7 +51,10 @@ const LeadRound1JSONSchema = `{
         "properties": {
           "precedent_id": { "type": "string" },
           "lens": { "type": "string" },
-          "reason": { "type": "string" }
+          "reason": { "type": "string" },
+          "file": { "type": "string" },
+          "start_line": { "type": "integer" },
+          "end_line": { "type": "integer" }
         }
       }
     }
@@ -120,7 +123,10 @@ const LeadRound2JSONSchema = `{
         "properties": {
           "precedent_id": { "type": "string" },
           "lens": { "type": "string" },
-          "reason": { "type": "string" }
+          "reason": { "type": "string" },
+          "file": { "type": "string" },
+          "start_line": { "type": "integer" },
+          "end_line": { "type": "integer" }
         }
       }
     }
@@ -260,7 +266,7 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	b.WriteString("\n[ROUND 2..N REVIEW RULES]\n")
 	b.WriteString("1. Precedence hierarchy: repo canonical docs & active Precedents > Spec > generic baselines.\n")
 	b.WriteString("2. Verify every eligible fix or evidence-backed Rebuttal in author_responses and emit finding_updates[].\n")
-	b.WriteString("3. Only accept a fix when the patch and verification evidence actually resolve the root cause; use 'partial' when the author made a concrete improvement but the root cause or a regression remains, and 'open' only when no meaningful progress was made or verification evidence is invalid.\n")
+	b.WriteString("3. Only accept a fix when the patch and verification evidence actually resolve the root cause; use 'partial' when the author made a concrete improvement OR required verification evidence is missing/invalid, and 'open' only when no meaningful progress was made.\n")
 	b.WriteString("4. For accepted Rebuttals representing a durable repo convention or exception, populate nominate_precedent.\n")
 	b.WriteString("5. When final_check=false, emit delta_new_findings ('blocking' regressions or 'advisory' items passing [ADVISORY QUALITY BAR]) ONLY for lines modified in delta_diff or spillover_diff (when present), or broken callers outside those lines with is_downstream_breakage: true; NEVER emit belated findings on untouched Round 1 lines. When final_check=true, inspect all of net_diff.\n")
 	b.WriteString("6. Scan every modified line in delta_diff for regressions (including removed guards/nil checks) before emitting the verdict.\n")

@@ -572,13 +572,17 @@ func evaluateLearnClosedLoop(
 	var failures []string
 	for i := range spec.ClosedLoopMustCatch {
 		a := &spec.ClosedLoopMustCatch[i]
-		delta.ClosedLoopChecks++
 		beforeHit := MatchAnchor(a, withoutEnv.Findings)
 		afterHit := MatchAnchor(a, withEnv.Findings)
-		if afterHit {
-			delta.ClosedLoopLiftHits++
-		} else {
+		switch {
+		case !afterHit:
+			delta.ClosedLoopChecks++
 			failures = append(failures, fmt.Sprintf("closed_loop_must_catch %q failed (before=%t, after=%t)", a.ID, beforeHit, afterHit))
+		case beforeHit:
+			delta.ClosedLoopAlreadyCaught++
+		default:
+			delta.ClosedLoopChecks++
+			delta.ClosedLoopLiftHits++
 		}
 	}
 	for i := range spec.ClosedLoopMustSuppress {

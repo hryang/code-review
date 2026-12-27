@@ -241,32 +241,22 @@ func TestBuildLeadPromptsEnforceExemptionPrecedents(t *testing.T) {
 	}
 }
 
-func TestLensPromptIncludesExemptionAndADRTradeoffRules(t *testing.T) {
-	exemption := memory.Precedent{
-		ID:    "hot-path-manual-sql",
-		Kind:  protocol.PrecedentKindExemption,
-		Scope: []string{"src/hot-path/**"},
-		Body:  "Allow hand-tuned parameterized SQL builders in src/hot-path/**.",
-	}
-	for _, lensID := range []string{"standards", lensIDSecurity} {
-		prompt := BuildLensPrompt(&LensPromptInput{
-			Lens: &lens.ResolvedLens{ID: lensID},
-			Context: &RepoContextSummary{
-				MatchedPrecedents: []memory.Precedent{exemption},
-			},
-		})
-		if !strings.Contains(prompt, "exemption Precedents suppress matching findings") {
-			t.Errorf("%s prompt missing exemption suppression rule:\n%s", lensID, prompt)
-		}
-	}
-	archPrompt := BuildLensPrompt(&LensPromptInput{
+func TestArchitectureLensPromptGatesADRTradeoffRuleOnUnchangedADRs(t *testing.T) {
+	withADR := BuildLensPrompt(&LensPromptInput{
 		Lens: &lens.ResolvedLens{ID: lensIDArchitecture},
 		Context: &RepoContextSummary{
 			Architecture: ArchitectureAnalysis{UnchangedADRs: []string{"docs/adr/0001.md"}},
 		},
 	})
-	if !strings.Contains(archPrompt, "Unchanged ADR trade-off immunity") {
-		t.Errorf("architecture prompt missing explicit ADR trade-off immunity rule:\n%s", archPrompt)
+	if !strings.Contains(withADR, "Unchanged ADR trade-off immunity") {
+		t.Errorf("architecture prompt missing explicit ADR trade-off immunity rule:\n%s", withADR)
+	}
+	withoutADR := BuildLensPrompt(&LensPromptInput{
+		Lens:    &lens.ResolvedLens{ID: lensIDArchitecture},
+		Context: &RepoContextSummary{},
+	})
+	if strings.Contains(withoutADR, "Unchanged ADR trade-off immunity") {
+		t.Errorf("architecture prompt must not emit ADR immunity rule without unchanged ADRs:\n%s", withoutADR)
 	}
 }
 

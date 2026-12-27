@@ -38,7 +38,7 @@
   - `learn_noise_rejection == 100%`（噪音与已覆盖规则零泄漏）；
   - `learn_consensus_recall >= 85%` 且辩论结论极性翻转率 `== 0%`；
   - `learn_scope_tightness == 100%`（模块级规则严禁偷懒放大为 `**`）；
-  - `learn_closed_loop_lift == 100%`（现场 `Learn -> Accept -> Start` 闭环验证：新增捕获目标局部违规且消除目标特例误报）；
+  - `learn_closed_loop_lift == 100%`（现场 `Learn -> Accept -> Start` 闭环验证：新增捕获目标局部违规且消除目标特例误报；无 learn 基线已命中的 `closed_loop_must_catch` 锚点记为 `closed_loop_already_caught`，不计入 lift 分母也不判失败）；
   - **发版前真仓留出回测（Holdout Backtest）**：按时间 80%（学习输入）/ 20%（盲测验证）切分真实仓库已合并 PR，人工有效采纳率目标 `>= 70%`；运行期由 `cr stats` 持续追踪 `pr-learn:*` 的真实命中与推翻率。
 
 ---

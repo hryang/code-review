@@ -363,6 +363,9 @@ type SuppressedFinding struct {
 	PrecedentID string `json:"precedent_id"`
 	Lens        string `json:"lens"`
 	Reason      string `json:"reason"`
+	File        string `json:"file,omitempty"`
+	StartLine   int    `json:"start_line,omitempty"`
+	EndLine     int    `json:"end_line,omitempty"`
 }
 
 // CandidatePrecedent summarizes a drafted Precedent candidate awaiting human review.

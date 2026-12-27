@@ -471,7 +471,7 @@ from diff (+ and − lines):
 
 ## 八、删除文件骨架
 
-沿用 ADR-0010 已有机制（[`buildDeletedFileSkeleton`](../internal/reviewer/shard_inline.go)）：整文件删除时不内联全部 `-` 行，只保留顶层声明（`≤ 2 KiB`），完整补丁仍在 `snapshot_patch_path` 中可查。本设计将其迁入 `ctxpack`，并将被删除的导出符号自动加入 R1 的“必须找调用方”清单——这正是“删除符号但调用方在其他 shard”的反例所需要的。
+沿用 ADR-0010 已有机制（共享实现见 [`diffpack.BuildDeletedFileSkeleton`](../internal/diffpack/deleted_skeleton.go)，最初位于 `reviewer/shard_inline.go`）：整文件删除时不内联全部 `-` 行，只保留顶层声明（`≤ 2 KiB`），完整补丁仍在 `snapshot_patch_path` 中可查。`ctxpack` 与被删文件骨架共享该实现，并将被删除的导出符号自动加入 R1 的“必须找调用方”清单——这正是“删除符号但调用方在其他 shard”的反例所需要的。
 
 ---
 

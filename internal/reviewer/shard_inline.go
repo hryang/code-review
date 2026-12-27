@@ -65,7 +65,12 @@ func buildInlineShardDiff(netDiff string) (body string, excludedLockfiles int, h
 		}
 		if sl.Status == "D" {
 			hasDeleted = true
-			b.WriteString(diffpack.BuildDeletedFileSkeleton(sl.Path, sl.RawPatch, sl.StartLine, sl.EndLine))
+			b.WriteString(diffpack.BuildDeletedFileSkeleton(diffpack.DeletedFilePatch{
+				Path:      sl.Path,
+				RawPatch:  sl.RawPatch,
+				StartLine: sl.StartLine,
+				EndLine:   sl.EndLine,
+			}))
 			continue
 		}
 		b.WriteString(sl.RawPatch)
