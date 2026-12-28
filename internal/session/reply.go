@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/reviewer"
 	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
@@ -72,6 +74,11 @@ func BuildOutcome(state *State, endedAt time.Time) *telemetry.Outcome {
 		}
 	}
 
+	metrics := telemetry.ComputeOutcomeMetrics(state.Findings)
+	nearPairs := metrics.NearDuplicatePairs
+	nearRate := metrics.NearDuplicateRate
+	archCrossRate := metrics.ArchCrossBoundaryRate
+	lateBlocking := metrics.LateBlockingFindings
 	return &telemetry.Outcome{
 		SchemaVersion:              protocol.SchemaVersion,
 		SessionID:                  state.SessionID,
@@ -82,6 +89,10 @@ func BuildOutcome(state *State, endedAt time.Time) *telemetry.Outcome {
 		CandidatePrecedentsDrafted: len(state.CandidatePrecedents),
 		Findings:                   findings,
 		PrecedentHits:              hits,
+		NearDuplicatePairs:         &nearPairs,
+		NearDuplicateRate:          &nearRate,
+		ArchCrossBoundaryRate:      &archCrossRate,
+		LateBlockingFindings:       &lateBlocking,
 	}
 }
 
@@ -133,7 +144,7 @@ func Reply(ctx context.Context, opts *ReplyOptions) (env protocol.SessionEnvelop
 		return protocol.SessionEnvelope{}, valErr
 	}
 
-	return executeReplyRound(ctx, stateRoot, root, rec, opts, state, &cfg.Session, findingByID, nextRound, nowFn, &abortClass)
+	return executeReplyRound(ctx, stateRoot, root, rec, opts, state, &cfg, findingByID, nextRound, nowFn, &abortClass)
 }
 
 func executeReplyRound(
@@ -143,7 +154,7 @@ func executeReplyRound(
 	rec *telemetry.Recorder,
 	opts *ReplyOptions,
 	state *State,
-	cfg *config.SessionConfig,
+	cfg *config.Config,
 	findingByID map[string]*protocol.Finding,
 	nextRound int,
 	nowFn func() time.Time,
@@ -151,11 +162,15 @@ func executeReplyRound(
 ) (protocol.SessionEnvelope, error) {
 	preflight := applyPreflightGates(rec, state.SessionID, nextRound, findingByID, opts.Payload.Responses)
 
-	captured, abortCode, err := captureReplySnapshot(ctx, stateRoot, root, state, nextRound, cfg.MaxUntrackedFileBytes, nowFn)
+	captured, abortCode, err := captureReplySnapshot(ctx, stateRoot, root, state, nextRound, cfg.Session.MaxUntrackedFileBytes, nowFn)
 	if err != nil {
 		*abortClass = abortCode
 		return protocol.SessionEnvelope{}, err
 	}
+	specDelta, specWarnings := detectSpecDelta(ctx, root, state, captured.prevTreeSHA, captured.treeSHA, captured.deltaDiff, cfg)
+	captured.specDelta = specDelta
+	state.Warnings = append(state.Warnings, specWarnings...)
+	applySpecDeltaToState(state, specDelta)
 
 	escalateReasons := append([]string(nil), preflight.escalateReasons...)
 	budgetExceeded := false
@@ -171,24 +186,24 @@ func executeReplyRound(
 
 	if !budgetExceeded {
 		var sweepExceeded bool
-		if sweepExceeded, err = maybeRunHeavyRewriteSweep(ctx, rec, opts, state, cfg, &captured.netDiff, &captured.deltaDiff, captured.netPath); err != nil {
+		if sweepExceeded, err = maybeRunHeavyRewriteSweep(ctx, rec, opts, state, &cfg.Session, &captured, &captured.netDiff, &captured.deltaDiff, captured.netPath); err != nil {
 			*abortClass = "final_check_failed"
 			return protocol.SessionEnvelope{}, err
 		}
 		budgetExceeded = sweepExceeded
 	}
 
-	stallReasons := applyStallBreaker(rec, state, nextRound, cfg)
+	stallReasons := applyStallBreaker(rec, state, nextRound, &cfg.Session)
 	escalateReasons = append(escalateReasons, stallReasons...)
 
 	finalizeReplyState(state, escalateReasons)
-	if (budgetExceeded || (cfg.MaxInputTokens > 0 && state.CumulativeInputTokens > cfg.MaxInputTokens)) && state.SessionStatus != protocol.SessionStatusApproved {
-		applyTokenBudgetEscalation(state, cfg.MaxInputTokens)
+	if (budgetExceeded || (cfg.Session.MaxInputTokens > 0 && state.CumulativeInputTokens > cfg.Session.MaxInputTokens)) && state.SessionStatus != protocol.SessionStatusApproved {
+		applyTokenBudgetEscalation(state, cfg.Session.MaxInputTokens)
 	}
 
 	endedAt := nowFn().UTC()
 	state.UpdatedAt = endedAt
-	return persistReplyOutcome(ctx, stateRoot, root, rec, opts.Orchestrator, state, cfg.KeepRunnerSessions, &captured, nextRound, endedAt, abortClass)
+	return persistReplyOutcome(ctx, stateRoot, root, rec, opts.Orchestrator, state, cfg.Session.KeepRunnerSessions, &captured, nextRound, endedAt, abortClass)
 }
 
 func persistReplyOutcome(
@@ -222,7 +237,7 @@ func persistReplyOutcome(
 		DiffAddedLines:            captured.deltaDiff.TotalAdded,
 		DiffDeletedLines:          captured.deltaDiff.TotalDeleted,
 		SkippedLargeOrBinaryCount: len(captured.skipped),
-		ResolvedSpecFound:         state.ResolvedSpecPath != "",
+		ResolvedSpecFound:         len(EffectiveResolvedSpecPaths(state.ResolvedSpecPath, state.ResolvedSpecPaths)) > 0,
 	})
 	if state.SessionStatus == protocol.SessionStatusApproved {
 		rec.RecordOutcome(BuildOutcome(state, endedAt))
@@ -234,12 +249,15 @@ func persistReplyOutcome(
 }
 
 type replySnapshot struct {
-	treeSHA    string
-	netPath    string
-	netDiff    snapshot.DiffResult
-	deltaDiff  snapshot.DiffResult
-	skipped    []snapshot.SkippedFile
-	snapshotMs int64
+	treeSHA         string
+	prevTreeSHA     string
+	netPath         string
+	netDiff         snapshot.DiffResult
+	deltaDiff       snapshot.DiffResult
+	skipped         []snapshot.SkippedFile
+	snapshotMs      int64
+	specDelta       *specDeltaInfo
+	specRerunReport string
 }
 
 func captureReplySnapshot(
@@ -281,6 +299,7 @@ func captureReplySnapshot(
 	state.Round = nextRound
 	state.TreeSHA = snap.TreeSHA
 	state.RoundTreeSHAs = append(state.RoundTreeSHAs, snap.TreeSHA)
+	state.FilesChangedAfterRound1 = appendUniquePaths(state.FilesChangedAfterRound1, deltaDiff.ChangedPaths())
 	state.CumulativeDeltaLines += deltaDiff.TotalChangedLines()
 	state.SkippedFiles = snap.SkippedFiles
 	if len(snap.SkippedFiles) > 0 {
@@ -288,12 +307,13 @@ func captureReplySnapshot(
 	}
 
 	return replySnapshot{
-		treeSHA:    snap.TreeSHA,
-		netPath:    netPath,
-		netDiff:    netDiff,
-		deltaDiff:  deltaDiff,
-		skipped:    snap.SkippedFiles,
-		snapshotMs: snapshotMs,
+		treeSHA:     snap.TreeSHA,
+		prevTreeSHA: prevTreeSHA,
+		netPath:     netPath,
+		netDiff:     netDiff,
+		deltaDiff:   deltaDiff,
+		skipped:     snap.SkippedFiles,
+		snapshotMs:  snapshotMs,
 	}, "", nil
 }
 
@@ -304,7 +324,7 @@ func runEligibleReplyRound(
 	rec *telemetry.Recorder,
 	opts *ReplyOptions,
 	state *State,
-	cfg *config.SessionConfig,
+	cfg *config.Config,
 	findingByID map[string]*protocol.Finding,
 	preflight *preflightResult,
 	captured *replySnapshot,
@@ -313,6 +333,7 @@ func runEligibleReplyRound(
 		return nil, false, "reply_orchestrator_missing", errors.New("review orchestrator not configured")
 	}
 	findingTestTouched, testVerifyDiff := computeFindingTestTouched(ctx, root, state, findingByID, preflight.eligible, captured)
+	specPaths, rerunPaths, specDeltaPatch := specDeltaRequestFields(captured.specDelta, state)
 	res, err := opts.Orchestrator.ReplyRound(ctx, protocol.ReplyRoundRequest{
 		RepoRoot:           root,
 		SessionID:          state.SessionID,
@@ -323,6 +344,9 @@ func runEligibleReplyRound(
 		DeltaDiff:          captured.deltaDiff.Patch,
 		PatchPath:          captured.netPath,
 		ResolvedSpecPath:   state.ResolvedSpecPath,
+		ResolvedSpecPaths:  specPaths,
+		SpecRerunPaths:     rerunPaths,
+		SpecDeltaDiff:      specDeltaPatch,
 		Findings:           snapshotFindings(state.Findings),
 		Responses:          preflight.eligible,
 		ResumeToken:        "",
@@ -331,13 +355,14 @@ func runEligibleReplyRound(
 		TestVerifyDiff:     testVerifyDiff,
 		FindingTestTouched: findingTestTouched,
 		PriorInputTokens:   state.CumulativeInputTokens,
-		MaxInputTokens:     cfg.MaxInputTokens,
+		MaxInputTokens:     cfg.Session.MaxInputTokens,
 	})
 	if err != nil {
 		return nil, false, "reply_round_failed", fmt.Errorf("round %d review: %w", state.Round, err)
 	}
 
 	mergeReplyMetadata(state, &res)
+	captured.specRerunReport = res.SpecRerunReport
 	updateReasons := applyFindingUpdates(
 		stateRoot,
 		state,
@@ -347,7 +372,7 @@ func runEligibleReplyRound(
 		res.Output.FindingUpdates,
 		opts.DraftCandidateFn,
 	)
-	applyDeltaNewFindings(rec, state, captured.deltaDiff, res.Output.DeltaNewFindings, true)
+	applyDeltaNewFindings(rec, state, captured.deltaDiff, res.Output.DeltaNewFindings, true, captured.specDelta, nil)
 	return updateReasons, res.BudgetExceeded, "", nil
 }
 
@@ -696,29 +721,157 @@ func appendFindingHistory(f *protocol.Finding, round int, action protocol.ReplyA
 	})
 }
 
+type lateDowngradePolicy struct {
+	round1Files  map[string]bool
+	changedAfter map[string]bool
+}
+
+func finalCheckLateDowngradePolicy(state *State) *lateDowngradePolicy {
+	if state == nil {
+		return nil
+	}
+	round1 := make(map[string]bool, len(state.Round1Files))
+	for _, p := range state.Round1Files {
+		if norm := diffpack.NormalizeRepoPath(p); norm != "" {
+			round1[norm] = true
+		}
+	}
+	if len(round1) == 0 {
+		return nil
+	}
+	changed := make(map[string]bool, len(state.FilesChangedAfterRound1))
+	for _, p := range state.FilesChangedAfterRound1 {
+		if norm := diffpack.NormalizeRepoPath(p); norm != "" {
+			changed[norm] = true
+		}
+	}
+	return &lateDowngradePolicy{round1Files: round1, changedAfter: changed}
+}
+
+func (p *lateDowngradePolicy) shouldDowngrade(df *protocol.LeadDeltaFinding, severity protocol.FindingSeverity) bool {
+	if p == nil || df == nil || severity != protocol.SeverityBlocking {
+		return false
+	}
+	norm := diffpack.NormalizeRepoPath(df.File)
+	if norm == "" || !p.round1Files[norm] || p.changedAfter[norm] {
+		return false
+	}
+	return !lateFindingIsSecurityOrDataLoss(df)
+}
+
+var lateDowngradeExemptTokens = []string{
+	"security", "vulnerab", "cve-", "secret", "credential", "authentication",
+	"authorization", "authn", "authz", "auth bypass", "injection", "xss", "csrf", "ssrf",
+	"path traversal", "privilege", "permission bypass", "sandbox escape",
+	"data loss", "data-loss", "lose data", "lost data", "data corruption",
+	"corrupt", "\u6570\u636e\u4e22\u5931", "\u5b89\u5168", "\u6cc4\u9732", "\u8d8a\u6743",
+}
+
+func lateFindingIsSecurityOrDataLoss(df *protocol.LeadDeltaFinding) bool {
+	if df == nil {
+		return false
+	}
+	for _, lens := range df.Lenses {
+		if strings.EqualFold(strings.TrimSpace(lens), "security") {
+			return true
+		}
+	}
+	haystack := strings.ToLower(strings.Join([]string{
+		df.Title, df.Summary, df.Evidence, df.RuleOrSpecRef,
+	}, "\n"))
+	haystack = strings.ReplaceAll(haystack, "non-security", " ")
+	haystack = strings.ReplaceAll(haystack, "non-data-loss", " ")
+	haystack = strings.ReplaceAll(haystack, "non-data loss", " ")
+	for _, tok := range lateDowngradeExemptTokens {
+		if strings.Contains(haystack, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniquePaths(existing, additions []string) []string {
+	seen := make(map[string]bool, len(existing)+len(additions))
+	out := make([]string, 0, len(existing)+len(additions))
+	for _, raw := range slices.Concat(existing, additions) {
+		norm := diffpack.NormalizeRepoPath(raw)
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
 func applyDeltaNewFindings(
 	rec *telemetry.Recorder,
 	state *State,
 	deltaDiff snapshot.DiffResult,
 	raw []protocol.LeadDeltaFinding,
 	enforceScopeLock bool,
+	specDelta *specDeltaInfo,
+	latePolicy *lateDowngradePolicy,
 ) {
+	type pendingFinding struct {
+		finding      protocol.LeadDeltaFinding
+		severity     protocol.FindingSeverity
+		lateBlocking bool
+	}
+	pending := make([]pendingFinding, 0, len(raw))
 	for i := range raw {
 		df := &raw[i]
 		severity := df.Severity
 		if !severity.Valid() {
 			severity = protocol.SeverityAdvisory
 		}
-		if enforceScopeLock && !df.IsDownstreamBreakage {
-			ranges := deltaDiff.RangesForFile(df.File)
-			if !rangesOverlap(df.StartLine, df.EndLine, ranges) {
-				rec.RecordGuardrail(state.SessionID, state.Round, telemetry.GuardrailPayload{
-					Guardrail: telemetry.GuardrailDeltaScopeLockFiltered,
-					Count:     1,
-				})
-				continue
-			}
+		if enforceScopeLock && !deltaFindingInScope(df, deltaDiff, specDelta) {
+			rec.RecordGuardrail(state.SessionID, state.Round, telemetry.GuardrailPayload{
+				Guardrail: telemetry.GuardrailDeltaScopeLockFiltered,
+				Count:     1,
+			})
+			continue
 		}
+		lateBlocking := latePolicy.shouldDowngrade(df, severity)
+		if lateBlocking {
+			severity = protocol.SeverityAdvisory
+		}
+		pending = append(pending, pendingFinding{finding: *df, severity: severity, lateBlocking: lateBlocking})
+	}
+
+	remaining := max(0, reviewer.AdvisorySessionCap-reviewer.CountAdvisoryFindings(state.Findings))
+	advisoryIndices := make([]int, 0, len(pending))
+	candidates := make([]reviewer.AdvisoryCandidate, 0, len(pending))
+	for i := range pending {
+		if pending[i].severity != protocol.SeverityAdvisory || pending[i].lateBlocking {
+			continue
+		}
+		advisoryIndices = append(advisoryIndices, i)
+		df := &pending[i].finding
+		candidates = append(candidates, reviewer.AdvisoryCandidate{
+			Lenses:        df.Lenses,
+			File:          df.File,
+			StartLine:     df.StartLine,
+			EndLine:       df.EndLine,
+			Title:         df.Title,
+			Evidence:      df.Evidence,
+			RuleOrSpecRef: df.RuleOrSpecRef,
+		})
+	}
+	keep, _ := reviewer.SelectAdvisoryCandidates(candidates, remaining)
+	keepByIndex := make(map[int]bool, len(advisoryIndices))
+	for j, idx := range advisoryIndices {
+		if keep[j] {
+			keepByIndex[idx] = true
+		}
+	}
+
+	for i := range pending {
+		item := &pending[i]
+		if item.severity == protocol.SeverityAdvisory && !item.lateBlocking && !keepByIndex[i] {
+			continue
+		}
+		df := &item.finding
 		lenses := df.Lenses
 		if lenses == nil {
 			lenses = []string{}
@@ -726,7 +879,7 @@ func applyDeltaNewFindings(
 		lvl, reqVerify := protocol.NormalizeVerification(df.VerificationLevel, df.RequiresVerification)
 		state.Findings = append(state.Findings, protocol.Finding{
 			ID:                   FormatFindingID(state.NextFindingSeq),
-			Severity:             severity,
+			Severity:             item.severity,
 			Status:               protocol.FindingStatusOpen,
 			Lenses:               lenses,
 			File:                 df.File,
@@ -739,6 +892,7 @@ func applyDeltaNewFindings(
 			RequiresVerification: reqVerify,
 			VerificationLevel:    lvl,
 			OpenedRound:          max(1, state.Round),
+			LateBlocking:         item.lateBlocking,
 		})
 		state.NextFindingSeq++
 	}
@@ -768,6 +922,7 @@ func maybeRunHeavyRewriteSweep(
 	opts *ReplyOptions,
 	state *State,
 	cfg *config.SessionConfig,
+	captured *replySnapshot,
 	netDiff, deltaDiff *snapshot.DiffResult,
 	patchPath string,
 ) (bool, error) {
@@ -793,24 +948,36 @@ func maybeRunHeavyRewriteSweep(
 		return false, errors.New("review orchestrator not configured for final sweep")
 	}
 
+	specPaths, rerunPaths, specDeltaPatch := specDeltaRequestFields(captured.specDelta, state)
+	var carriedReport string
+	if captured != nil {
+		if captured.specRerunReport != "" {
+			rerunPaths = nil
+		}
+		carriedReport = captured.specRerunReport
+	}
 	finalRes, err := opts.Orchestrator.ReplyRound(ctx, protocol.ReplyRoundRequest{
-		RepoRoot:         filepath.Clean(opts.RepoRoot),
-		SessionID:        state.SessionID,
-		Round:            state.Round,
-		BaseRef:          state.BaseRef,
-		TreeSHA:          state.TreeSHA,
-		NetDiff:          netDiff.Patch,
-		DeltaDiff:        deltaDiff.Patch,
-		PatchPath:        patchPath,
-		ResolvedSpecPath: state.ResolvedSpecPath,
-		Findings:         snapshotFindings(state.Findings),
-		Responses:        []protocol.FindingResponse{},
-		ResumeToken:      "",
-		IsFinalCheck:     true,
-		NoExecVerify:     state.NoExecVerify,
-		TestVerifyDiff:   netDiff.Patch,
-		PriorInputTokens: state.CumulativeInputTokens,
-		MaxInputTokens:   cfg.MaxInputTokens,
+		RepoRoot:          filepath.Clean(opts.RepoRoot),
+		SessionID:         state.SessionID,
+		Round:             state.Round,
+		BaseRef:           state.BaseRef,
+		TreeSHA:           state.TreeSHA,
+		NetDiff:           netDiff.Patch,
+		DeltaDiff:         deltaDiff.Patch,
+		PatchPath:         patchPath,
+		ResolvedSpecPath:  state.ResolvedSpecPath,
+		ResolvedSpecPaths: specPaths,
+		SpecRerunPaths:    rerunPaths,
+		SpecDeltaDiff:     specDeltaPatch,
+		SpecRerunReport:   carriedReport,
+		Findings:          snapshotFindings(state.Findings),
+		Responses:         []protocol.FindingResponse{},
+		ResumeToken:       "",
+		IsFinalCheck:      true,
+		NoExecVerify:      state.NoExecVerify,
+		TestVerifyDiff:    netDiff.Patch,
+		PriorInputTokens:  state.CumulativeInputTokens,
+		MaxInputTokens:    cfg.MaxInputTokens,
 	})
 	if err != nil {
 		return false, fmt.Errorf("heavy-rewrite final sweep: %w", err)
@@ -818,7 +985,7 @@ func maybeRunHeavyRewriteSweep(
 
 	mergeReplyMetadata(state, &finalRes)
 	// Final sweep reviews the entire latest NetDiff, so skip Delta Scope Lock.
-	applyDeltaNewFindings(rec, state, *deltaDiff, finalRes.Output.DeltaNewFindings, false)
+	applyDeltaNewFindings(rec, state, *deltaDiff, finalRes.Output.DeltaNewFindings, false, nil, finalCheckLateDowngradePolicy(state))
 	return finalRes.BudgetExceeded, nil
 }
 

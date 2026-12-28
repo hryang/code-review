@@ -111,11 +111,17 @@ func appendMergedWindow(windows []scopeWindowRange, next scopeWindowRange) []sco
 }
 
 func renderWindows(lines []string, hunks []diffHunk, windows []scopeWindowRange) string {
+	return renderWindowsWith(windows, func(start, end int) string {
+		return renderMarkedRange(lines, hunks, start, end)
+	})
+}
+
+func renderWindowsWith(windows []scopeWindowRange, render func(start, end int) string) string {
 	if len(windows) == 0 {
 		return ""
 	}
 	if len(windows) == 1 {
-		return renderMarkedRange(lines, hunks, windows[0].Start, windows[0].End)
+		return render(windows[0].Start, windows[0].End)
 	}
 	var b strings.Builder
 	for i, w := range windows {
@@ -126,7 +132,7 @@ func renderWindows(lines []string, hunks []diffHunk, windows []scopeWindowRange)
 				fmt.Fprintf(&b, "... (lines %d-%d omitted) ...\n", gapStart, gapEnd)
 			}
 		}
-		b.WriteString(renderMarkedRange(lines, hunks, w.Start, w.End))
+		b.WriteString(render(w.Start, w.End))
 	}
 	return b.String()
 }

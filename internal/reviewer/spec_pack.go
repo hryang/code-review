@@ -96,8 +96,21 @@ func writeSpecDocsAndDiff(b *strings.Builder, ctx *RepoContextSummary) {
 		}
 		b.WriteString("</cr_diff>\n")
 	}
+	if delta := strings.TrimSpace(ctx.SpecDeltaDiff); delta != "" {
+		b.WriteString("<spec_delta_diff>\n")
+		b.WriteString(delta)
+		if !strings.HasSuffix(delta, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteString("</spec_delta_diff>\n")
+		b.WriteString("rule: Round 2 Spec delta re-review: focus on newly added or modified Spec clauses in <spec_delta_diff> and verify conformance against the latest <cr_spec_docs> and latest <cr_diff>; every finding MUST cite an exact spec_path:start-end clause (for example docs/spec.md:12-18) in rule_or_spec_ref and evidence.\n")
+	}
 }
 
 func specPromptComplete(ctx *RepoContextSummary) bool {
 	return ctx != nil && ctx.SpecDocsComplete && ctx.SpecDiffComplete
+}
+
+func specPromptDocsOnly(ctx *RepoContextSummary) bool {
+	return ctx != nil && ctx.SpecDiffComplete && !ctx.SpecDocsComplete && len(ctx.OmittedSpecDocs) > 0
 }

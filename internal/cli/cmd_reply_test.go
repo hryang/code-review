@@ -987,6 +987,9 @@ func TestReplyArgsBeforeAndAfterSessionIDAndHelp(t *testing.T) {
 }
 
 func TestReplyVerificationLevelGatesAndEmpiricalSandbox(t *testing.T) {
+	if os.Getenv("CR_VERIFY_SANDBOX") == "1" {
+		t.Skip("requires real OS sandbox execution; cannot run nested inside cr verification sandbox")
+	}
 	f := testutil.NewRepoFixture(t)
 	f.WriteFile("go.mod", []byte("module example.com/vgate\n\ngo 1.24\n"))
 	f.WriteFile("calc/calc.go", []byte("package calc\n\nfunc Double(x int) int { return x }\n"))

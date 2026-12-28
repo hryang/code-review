@@ -95,7 +95,7 @@ func TestSpec20SpecDocsInlineMaxTurnsAndOmission(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized spec docs omitted whole and MaxTurns 12", func(t *testing.T) {
+	t.Run("oversized spec docs omitted whole with complete diff and MaxTurns 6", func(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
 		bigSpec := "# Big Spec\n\nSENTINEL_OMITTED_BIG_SPEC\n" + strings.Repeat("spec filler line\n", 3000)
 		f.WriteFile("docs/big.md", []byte(bigSpec))
@@ -119,8 +119,11 @@ func TestSpec20SpecDocsInlineMaxTurnsAndOmission(t *testing.T) {
 			t.Fatalf("spec calls=%d, want 1", len(specReqs))
 		}
 		req := specReqs[0]
-		if req.MaxTurns != 12 {
-			t.Errorf("spec MaxTurns=%d, want 12", req.MaxTurns)
+		if req.MaxTurns != 6 {
+			t.Errorf("spec MaxTurns=%d, want 6", req.MaxTurns)
+		}
+		if !strings.Contains(req.Prompt, "`1` \u8f6e\u5e76\u884c `Read`") {
+			t.Errorf("spec docs-only prompt must allow at most 1 parallel Read:\n%s", req.Prompt)
 		}
 		if !strings.Contains(req.Prompt, `omitted_spec_docs:`) || !strings.Contains(req.Prompt, "docs/big.md") {
 			t.Fatalf("spec prompt missing omitted docs list:\n%s", req.Prompt)

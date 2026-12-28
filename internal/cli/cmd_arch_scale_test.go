@@ -171,8 +171,9 @@ func TestSpec15Polyglot72FileLosslessInliningAndCompactBudget(t *testing.T) {
 		`SENTINEL_PY_BODY`,
 		`[cycle] internal/p00 <-> internal/p01`,
 		`internal/p21 -> [os/exec]`,
-		`at most 2 parallel read-only tool turns`,
-		`by turn 3 at the latest`,
+		`ZERO tool turns (MaxTurns=2)`,
+		`<cr_arch_global_skeleton>`,
+		`<cr_arch_shard_payload>`,
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("architecture prompt missing %q", want)

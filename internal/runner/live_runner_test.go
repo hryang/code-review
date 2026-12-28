@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -61,6 +62,35 @@ func TestLiveAgyAndCodexReadOnlySmoke(t *testing.T) {
 				t.Fatalf("sample.txt was modified by read-only runner: got %q", string(afterBytes))
 			}
 		})
+	}
+}
+
+func TestLiveClaudeDisableToolsJSONSchemaSmoke(t *testing.T) {
+	if _, err := exec.LookPath(DefaultClaudeBinary); err != nil {
+		t.Skipf("claude binary not available in PATH: %v", err)
+	}
+	workDir := t.TempDir()
+	r := NewClaudeRunner("")
+	const schema = `{"type":"object","additionalProperties":false,"required":["ok"],"properties":{"ok":{"type":"boolean"}}}`
+	res, err := r.Run(t.Context(), protocol.RunRequest{
+		Role:         "smoke",
+		WorkDir:      workDir,
+		SandboxMode:  protocol.SandboxRepoReadOnly,
+		Prompt:       "Respond with a JSON object containing only {\"ok\": true}. Do not call any tools.",
+		JSONSchema:   schema,
+		MaxTurns:     0,
+		DisableTools: true,
+		Timeout:      90 * time.Second,
+		Ephemeral:    true,
+	})
+	if err != nil {
+		t.Fatalf("claude disable-tools json-schema smoke failed: %v", err)
+	}
+	var got struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(res.JSON, &got); err != nil || !got.OK {
+		t.Fatalf("unexpected structured output JSON=%q err=%v", string(res.JSON), err)
 	}
 }
 

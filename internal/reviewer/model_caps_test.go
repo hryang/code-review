@@ -21,37 +21,37 @@ func TestArchInlineCapsAndInlineCapTables(t *testing.T) {
 		{
 			name:      "200k or larger keeps full caps",
 			model:     "gemini-4-carbon-high",
-			wantArch:  archInlineCaps{InlineEff: 160 * kb, InlineRaw: 240 * kb, ShardEff: 140 * kb, ShardRaw: 210 * kb, AuthorityEff: 32 * kb, AuthorityRaw: 48 * kb},
+			wantArch:  archInlineCaps{InlineEff: 160 * kb, InlineRaw: 240 * kb, ShardEff: 120 * kb, ShardRaw: 180 * kb, AuthorityEff: 32 * kb, AuthorityRaw: 48 * kb, SkeletonEff: 24 * kb, SkeletonRaw: 36 * kb, R1Eff: 12 * kb},
 			wantLight: 64 * kb,
 		},
 		{
 			name:      "200k claude keeps full caps",
 			model:     "claude-sonnet-4-5",
-			wantArch:  archInlineCaps{InlineEff: 160 * kb, InlineRaw: 240 * kb, ShardEff: 140 * kb, ShardRaw: 210 * kb, AuthorityEff: 32 * kb, AuthorityRaw: 48 * kb},
+			wantArch:  archInlineCaps{InlineEff: 160 * kb, InlineRaw: 240 * kb, ShardEff: 120 * kb, ShardRaw: 180 * kb, AuthorityEff: 32 * kb, AuthorityRaw: 48 * kb, SkeletonEff: 24 * kb, SkeletonRaw: 36 * kb, R1Eff: 12 * kb},
 			wantLight: 64 * kb,
 		},
 		{
 			name:      "128k deepseek downclamps",
 			model:     "deepseek-reasoner",
-			wantArch:  archInlineCaps{InlineEff: 96 * kb, InlineRaw: 144 * kb, ShardEff: 84 * kb, ShardRaw: 126 * kb, AuthorityEff: 24 * kb, AuthorityRaw: 36 * kb},
+			wantArch:  archInlineCaps{InlineEff: 96 * kb, InlineRaw: 144 * kb, ShardEff: 72 * kb, ShardRaw: 108 * kb, AuthorityEff: 20 * kb, AuthorityRaw: 30 * kb, SkeletonEff: 14 * kb, SkeletonRaw: 21 * kb, R1Eff: 8 * kb},
 			wantLight: 64 * kb,
 		},
 		{
 			name:      "unknown model conservatively downclamps to 128k row",
 			model:     "custom-private-model",
-			wantArch:  archInlineCaps{InlineEff: 96 * kb, InlineRaw: 144 * kb, ShardEff: 84 * kb, ShardRaw: 126 * kb, AuthorityEff: 24 * kb, AuthorityRaw: 36 * kb},
+			wantArch:  archInlineCaps{InlineEff: 96 * kb, InlineRaw: 144 * kb, ShardEff: 72 * kb, ShardRaw: 108 * kb, AuthorityEff: 20 * kb, AuthorityRaw: 30 * kb, SkeletonEff: 14 * kb, SkeletonRaw: 21 * kb, R1Eff: 8 * kb},
 			wantLight: 64 * kb,
 		},
 		{
 			name:      "64k model downclamps further",
 			model:     "custom-64k",
-			wantArch:  archInlineCaps{InlineEff: 48 * kb, InlineRaw: 72 * kb, ShardEff: 42 * kb, ShardRaw: 63 * kb, AuthorityEff: 16 * kb, AuthorityRaw: 24 * kb},
+			wantArch:  archInlineCaps{InlineEff: 48 * kb, InlineRaw: 72 * kb, ShardEff: 36 * kb, ShardRaw: 54 * kb, AuthorityEff: 12 * kb, AuthorityRaw: 18 * kb, SkeletonEff: 8 * kb, SkeletonRaw: 12 * kb, R1Eff: 4 * kb},
 			wantLight: 32 * kb,
 		},
 		{
 			name:      "32k light shard clamps to 16 KiB",
 			model:     "custom-32k",
-			wantArch:  archInlineCaps{InlineEff: 48 * kb, InlineRaw: 72 * kb, ShardEff: 42 * kb, ShardRaw: 63 * kb, AuthorityEff: 16 * kb, AuthorityRaw: 24 * kb},
+			wantArch:  archInlineCaps{InlineEff: 48 * kb, InlineRaw: 72 * kb, ShardEff: 36 * kb, ShardRaw: 54 * kb, AuthorityEff: 12 * kb, AuthorityRaw: 18 * kb, SkeletonEff: 8 * kb, SkeletonRaw: 12 * kb, R1Eff: 4 * kb},
 			wantLight: 16 * kb,
 		},
 	}

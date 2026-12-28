@@ -94,4 +94,21 @@ func TestValidateWaveCircuitBreakersArchDocLockfileAndShardCap(t *testing.T) {
 			t.Fatalf("repacked 3x80KiB arch shards tripped breaker: %v", err)
 		}
 	})
+
+	t.Run("breaker 3 rejects planned arch shard count above cap", func(t *testing.T) {
+		smallDiff := "diff --git a/pkg/a/a.go b/pkg/a/a.go\n@@ -1 +1 @@\n+" + strings.Repeat("a", 50*1024) + "\n"
+		archTask := waveTask{
+			lens:    lens.ResolvedLens{ID: lensIDArchitecture, Runner: "agy", Model: "gemini-4-carbon-high"},
+			repoCtx: &RepoContextSummary{NetDiff: smallDiff, ArchPackedDiff: &diffpack.PackedDiff{InlineBody: smallDiff, Complete: true}},
+		}
+		prep := &round1Prep{
+			repoRoot:              t.TempDir(),
+			repoCtx:               RepoContextSummary{NetDiff: smallDiff},
+			archPlannedShardCount: 2,
+			tasks:                 []waveTask{archTask, archTask},
+		}
+		if err := validateWaveCircuitBreakers(prep); err == nil || !strings.Contains(err.Error(), "planned shard count 2 exceeds cap 1") {
+			t.Fatalf("expected breaker 3 planned count cap error, got %v", err)
+		}
+	})
 }

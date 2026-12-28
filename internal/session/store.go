@@ -26,35 +26,38 @@ var ErrSessionNotFound = errors.New("review session not found")
 
 // State is the full persisted Review Session ledger stored in session.json.
 type State struct {
-	SchemaVersion         int                           `json:"schema_version"`
-	SessionID             string                        `json:"session_id"`
-	SessionStatus         protocol.SessionStatus        `json:"session_status"`
-	ExitCode              int                           `json:"exit_code"`
-	Round                 int                           `json:"round"`
-	BaseRef               string                        `json:"base_ref"`
-	BaseTreeSHA           string                        `json:"base_tree_sha"`
-	TreeSHA               string                        `json:"tree_sha"`
-	RoundTreeSHAs         []string                      `json:"round_tree_shas"`
-	Round1NetLines        int                           `json:"round1_net_lines"`
-	CumulativeDeltaLines  int                           `json:"cumulative_delta_lines"`
-	FinalCheckDone        bool                          `json:"final_check_done"`
-	EmptyDiff             bool                          `json:"empty_diff"`
-	ResolvedSpecPath      string                        `json:"resolved_spec_path"`
-	NoExecVerify          bool                          `json:"no_exec_verify"`
-	ResumeToken           string                        `json:"resume_token"`
-	RunnerConversations   []string                      `json:"runner_conversations,omitempty"`
-	EscalationReason      *string                       `json:"escalation_reason"`
-	Findings              []protocol.Finding            `json:"findings"`
-	SuppressedByPrecedent []protocol.SuppressedFinding  `json:"suppressed_by_precedent"`
-	CandidatePrecedents   []protocol.CandidatePrecedent `json:"candidate_precedents"`
-	LensRuns              []protocol.LensRunSummary     `json:"lens_runs"`
-	Warnings              []protocol.Warning            `json:"warnings"`
-	SkippedFiles          []snapshot.SkippedFile        `json:"skipped_files"`
-	NextFindingSeq        int                           `json:"next_finding_seq"`
-	NextActionHint        string                        `json:"next_action_hint"`
-	CumulativeInputTokens int64                         `json:"cumulative_input_tokens,omitempty"`
-	CreatedAt             time.Time                     `json:"created_at"`
-	UpdatedAt             time.Time                     `json:"updated_at"`
+	SchemaVersion           int                           `json:"schema_version"`
+	SessionID               string                        `json:"session_id"`
+	SessionStatus           protocol.SessionStatus        `json:"session_status"`
+	ExitCode                int                           `json:"exit_code"`
+	Round                   int                           `json:"round"`
+	BaseRef                 string                        `json:"base_ref"`
+	BaseTreeSHA             string                        `json:"base_tree_sha"`
+	TreeSHA                 string                        `json:"tree_sha"`
+	RoundTreeSHAs           []string                      `json:"round_tree_shas"`
+	Round1NetLines          int                           `json:"round1_net_lines"`
+	Round1Files             []string                      `json:"round1_files,omitempty"`
+	FilesChangedAfterRound1 []string                      `json:"files_changed_after_round1,omitempty"`
+	CumulativeDeltaLines    int                           `json:"cumulative_delta_lines"`
+	FinalCheckDone          bool                          `json:"final_check_done"`
+	EmptyDiff               bool                          `json:"empty_diff"`
+	ResolvedSpecPath        string                        `json:"resolved_spec_path"`
+	ResolvedSpecPaths       []string                      `json:"resolved_spec_paths,omitempty"`
+	NoExecVerify            bool                          `json:"no_exec_verify"`
+	ResumeToken             string                        `json:"resume_token"`
+	RunnerConversations     []string                      `json:"runner_conversations,omitempty"`
+	EscalationReason        *string                       `json:"escalation_reason"`
+	Findings                []protocol.Finding            `json:"findings"`
+	SuppressedByPrecedent   []protocol.SuppressedFinding  `json:"suppressed_by_precedent"`
+	CandidatePrecedents     []protocol.CandidatePrecedent `json:"candidate_precedents"`
+	LensRuns                []protocol.LensRunSummary     `json:"lens_runs"`
+	Warnings                []protocol.Warning            `json:"warnings"`
+	SkippedFiles            []snapshot.SkippedFile        `json:"skipped_files"`
+	NextFindingSeq          int                           `json:"next_finding_seq"`
+	NextActionHint          string                        `json:"next_action_hint"`
+	CumulativeInputTokens   int64                         `json:"cumulative_input_tokens,omitempty"`
+	CreatedAt               time.Time                     `json:"created_at"`
+	UpdatedAt               time.Time                     `json:"updated_at"`
 }
 
 // Rel returns the RepoStateDir-relative path for the given session ID.
@@ -143,6 +146,10 @@ func Load(root *statefs.RepoRoot, sessionID string) (*State, error) {
 	for i := range state.Findings {
 		f := &state.Findings[i]
 		f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
+	}
+	state.ResolvedSpecPaths = EffectiveResolvedSpecPaths(state.ResolvedSpecPath, state.ResolvedSpecPaths)
+	if state.ResolvedSpecPath == "" && len(state.ResolvedSpecPaths) > 0 {
+		state.ResolvedSpecPath = state.ResolvedSpecPaths[0]
 	}
 	return &state, nil
 }
@@ -293,6 +300,7 @@ func ToEnvelope(state *State) protocol.SessionEnvelope {
 		TreeSHA:               state.TreeSHA,
 		EmptyDiff:             state.EmptyDiff,
 		ResolvedSpecPath:      state.ResolvedSpecPath,
+		ResolvedSpecPaths:     EffectiveResolvedSpecPaths(state.ResolvedSpecPath, state.ResolvedSpecPaths),
 		Counts:                ComputeCounts(findings),
 		EscalationReason:      state.EscalationReason,
 		Findings:              findings,
@@ -302,6 +310,42 @@ func ToEnvelope(state *State) protocol.SessionEnvelope {
 		Warnings:              warnings,
 		NextActionHint:        state.NextActionHint,
 	}
+}
+
+// EffectiveResolvedSpecPaths returns the normalized resolved Spec path list,
+// falling back to the legacy single resolved_spec_path value for older sessions.
+func EffectiveResolvedSpecPaths(single string, many []string) []string {
+	out := make([]string, 0, len(many)+1)
+	seen := make(map[string]bool, len(many)+1)
+	add := func(raw string) {
+		norm := normalizeSpecPath(raw)
+		if norm == "" || seen[norm] {
+			return
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	for _, p := range many {
+		add(p)
+	}
+	add(single)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeSpecPath(raw string) string {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimPrefix(trimmed, "./")
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned
 }
 
 func isNewerState(candidate, current *State) bool {

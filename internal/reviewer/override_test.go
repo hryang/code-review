@@ -115,14 +115,14 @@ func TestBuildLensPromptExecutionOverride(t *testing.T) {
 	})
 }
 
-func TestBuildLeadRound1PromptTruncatesLargeDiff(t *testing.T) {
+func TestBuildLeadRound1PromptOmitsNetDiffAndZeroTools(t *testing.T) {
 	smallDiff := "diff --git a/a.go b/a.go\n+ok\n"
 	smallPrompt := BuildLeadRound1Prompt(&LeadRound1PromptInput{
 		BaseRef: "main",
 		NetDiff: smallDiff,
 	})
-	if strings.Contains(smallPrompt, "diff truncated at 64 KiB") || !strings.Contains(smallPrompt, smallDiff) {
-		t.Fatalf("small diff should remain intact")
+	if strings.Contains(smallPrompt, "<net_diff>") || strings.Contains(smallPrompt, smallDiff) {
+		t.Fatalf("round 1 prompt must not inline <net_diff>:\n%s", smallPrompt)
 	}
 
 	line := "+this is a moderately long diff line for truncation testing purposes\n"
@@ -131,14 +131,32 @@ func TestBuildLeadRound1PromptTruncatesLargeDiff(t *testing.T) {
 		BaseRef: "main",
 		NetDiff: largeDiff,
 	})
-	if !strings.Contains(largePrompt, "diff truncated at 64 KiB") {
-		t.Fatalf("expected truncation notice for %d-byte diff", len(largeDiff))
+	if strings.Contains(largePrompt, "<net_diff>") || strings.Contains(largePrompt, "diff truncated at 64 KiB") {
+		t.Fatalf("round 1 prompt must remove <net_diff> entirely:\n%s", largePrompt)
 	}
-	if !strings.Contains(largePrompt, "Hard turn budget") {
-		t.Fatalf("expected hard turn budget rule in Lead Round 1 prompt")
+	if !strings.Contains(largePrompt, "Hard turn budget") || !strings.Contains(largePrompt, "ZERO tool turns") || !strings.Contains(largePrompt, "DisableTools=true") {
+		t.Fatalf("expected zero-tool hard turn budget rule in Lead Round 1 prompt")
+	}
+	if strings.Contains(largePrompt, "at most 1-2 batched read_file turns") {
+		t.Fatalf("round 1 prompt must not invite workspace tool turns:\n%s", largePrompt)
 	}
 	if len(largePrompt) >= len(largeDiff) {
-		t.Fatalf("expected truncated prompt (%d) smaller than raw diff (%d)", len(largePrompt), len(largeDiff))
+		t.Fatalf("expected prompt (%d) smaller than raw diff (%d)", len(largePrompt), len(largeDiff))
+	}
+	for _, marker := range []string{
+		"[BLOCKING ADMISSION REQUIREMENTS — ALL THREE REQUIRED]",
+		"1x–10x workload envelope",
+		"Non-empty source, documentation, or execution evidence line",
+		"data loss/corruption, security exposure, silent false-green, crash, or contract/spec/ADR break",
+		"[SINGLE-ROOT-CAUSE COMPACTNESS CONTRACT]",
+		"one root cause per finding",
+		"title <= 80 characters",
+		"summary <= 400 bytes",
+		"<= 2 evidence reference segments",
+	} {
+		if !strings.Contains(smallPrompt, marker) {
+			t.Errorf("round 1 prompt missing contract marker %q", marker)
+		}
 	}
 }
 
@@ -269,8 +287,10 @@ func TestBuildLeadRound2PromptClarifiesPartialDeltaAndSuppressionRules(t *testin
 	}, nil, nil)
 	for _, marker := range []string{
 		"use 'partial' when",
-		"Scan every modified line in delta_diff",
+		"Scan every modified line in the verification packets and unowned delta summary",
 		"When an active exemption Precedent contradicts a new finding",
+		"[BLOCKING ADMISSION REQUIREMENTS — ALL THREE REQUIRED]",
+		"[SINGLE-ROOT-CAUSE COMPACTNESS CONTRACT]",
 	} {
 		if !strings.Contains(prompt, marker) {
 			t.Errorf("round2 prompt missing %q:\n%s", marker, prompt)
@@ -423,5 +443,26 @@ func TestBuildLeadRound1PromptCircularAuthorityGuard(t *testing.T) {
 	})
 	if strings.Contains(nativePrompt, "asset_dirs:") {
 		t.Fatalf("expected no duplicate asset_dirs when AssetDirs is empty:\n%s", nativePrompt)
+	}
+}
+
+func TestBuildLeadPromptsFilterSimplificationConflictsByAuthorityPrecedence(t *testing.T) {
+	round1 := BuildLeadRound1Prompt(&LeadRound1PromptInput{
+		BaseRef: "main",
+		NetDiff: "diff --git a/pkg/a.go b/pkg/a.go\n+ok\n",
+	})
+	round2 := BuildLeadRound2Prompt(&protocol.ReplyRoundRequest{
+		SessionID: "sess_1",
+		Round:     2,
+		BaseRef:   "main",
+		DeltaDiff: "diff --git a/pkg/a.go b/pkg/a.go\n+ok2\n",
+	}, nil, nil)
+	for name, prompt := range map[string]string{"round1": round1, "round2": round2} {
+		if !strings.Contains(prompt, "unchanged authority docs & active Precedents > Spec > generic simplification baseline") {
+			t.Errorf("%s prompt missing authority precedence order:\n%s", name, prompt)
+		}
+		if !strings.Contains(prompt, "Residual 'simplification'") && !strings.Contains(prompt, "residual 'simplification'") {
+			t.Errorf("%s prompt missing residual simplification conflict drop rule:\n%s", name, prompt)
+		}
 	}
 }

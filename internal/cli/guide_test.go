@@ -135,3 +135,33 @@ func TestRepoRootFromDeps(t *testing.T) {
 		t.Fatalf("repoRootFromDeps(empty) = (%q, %v), want non-empty cwd", cwd, err)
 	}
 }
+
+func TestGuideRebuttalAndEscalationGuidance(t *testing.T) {
+	ctx := t.Context()
+	var stdout, stderr bytes.Buffer
+	if code := Execute(ctx, []string{"guide", "--json"}, nil, &stdout, &stderr, DefaultDependencies()); code != protocol.ExitApproved {
+		t.Fatalf("guide --json exit = %d stderr=%s", code, stderr.String())
+	}
+	var env guideEnvelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("invalid guide JSON: %v", err)
+	}
+	joined := strings.ToLower(strings.Join(env.WorkflowLoop, "\n"))
+	stdout.Reset()
+	stderr.Reset()
+	if code := Execute(ctx, []string{"guide"}, nil, &stdout, &stderr, DefaultDependencies()); code != protocol.ExitApproved {
+		t.Fatalf("guide text exit = %d stderr=%s", code, stderr.String())
+	}
+	text := stdout.String()
+	for name, content := range map[string]string{"json": joined, "text": strings.ToLower(text)} {
+		for _, needle := range []string{"rebut", "unchanged adr", "authoritative", "spec", "escalate", "trade-off"} {
+			if !strings.Contains(content, needle) {
+				t.Errorf("guide %s missing explicit Author Agent rebuttal guidance keyword %q:\n%s", name, needle, content)
+			}
+		}
+	}
+	// Ensure the JSON output still exposes workflow_loop (where guidance lives).
+	if len(env.WorkflowLoop) == 0 {
+		t.Fatal("workflow_loop empty")
+	}
+}

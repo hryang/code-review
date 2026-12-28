@@ -1,22 +1,18 @@
 package reviewer
 
 import (
-	"fmt"
+	"io/fs"
+	"os"
 	"path"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/ctxpack"
 	"github.com/hryang/code-review/internal/depgraph"
 	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/protocol"
-)
-
-const (
-	leadReportChunkTriggerBytes = 96 * 1024
-	leadReportChunkMaxBytes     = 80 * 1024
 )
 
 func buildArchExplicitT0(ctx *RepoContextSummary) map[string]bool {
@@ -149,39 +145,134 @@ func resolvedArchitectureModel(lensesList []lens.ResolvedLens, cfg *config.Confi
 	return config.DefaultArchitectureModel
 }
 
+func prepArchSourceFS(prep *round1Prep) fs.FS {
+	if prep == nil {
+		return nil
+	}
+	if prep.treeFS != nil {
+		return prep.treeFS
+	}
+	if prep.repoCtx.SnapshotFS != nil {
+		return prep.repoCtx.SnapshotFS
+	}
+	root := prep.repoRoot
+	if strings.TrimSpace(root) == "" {
+		root = prep.repoCtx.RepoRoot
+	}
+	if strings.TrimSpace(root) != "" && dirExists(root) {
+		return os.DirFS(root)
+	}
+	return nil
+}
+
+func archManifestPaths(manifest *DiffManifest) []string {
+	paths := make([]string, 0, len(manifest.Files))
+	for i := range manifest.Files {
+		if norm := normalizeRepoPath(manifest.Files[i].Path); norm != "" {
+			paths = append(paths, norm)
+		}
+	}
+	return paths
+}
+
+func prepareArchSharedContext(
+	base *RepoContextSummary,
+	caps archInlineCaps,
+	src fs.FS,
+	hubSummaries []string,
+) (skeleton, authBlock string, omittedAuth []string) {
+	authBlock, omittedAuth = archAuthorityForContext(base, caps)
+	skeleton = buildArchGlobalSkeleton(base, caps, hubSummaries, src)
+	return skeleton, authBlock, omittedAuth
+}
+
+func prepareArchSingleContext(
+	base *RepoContextSummary,
+	model string,
+	caps archInlineCaps,
+	src fs.FS,
+) RepoContextSummary {
+	copied := *base
+	packed := copied.ArchPackedDiff
+	if packed == nil {
+		computed := BuildArchitectureDiffPackForModel(&copied, model)
+		packed = &computed
+	}
+	copied.ArchPackedDiff = packed
+	authBlock, omittedAuth := archAuthorityForContext(&copied, caps)
+	copied.ArchAuthorityBlock = authBlock
+	copied.ArchOmittedAuthorityDocs = slices.Clone(omittedAuth)
+	copied.ArchAuthorityCapsEff = caps.AuthorityEff
+	copied.ArchGlobalSkeleton = buildArchGlobalSkeleton(&copied, caps, nil, src)
+	copied.ArchSkeletonCapsEff = caps.SkeletonEff
+	copied.ArchHubSummaries = nil
+	manifest := archWaveManifest(&copied)
+	copied.ArchCrossShardR1 = buildArchSingleCallR1(&copied, archManifestPaths(&manifest), src, caps.R1Eff)
+	return copied
+}
+
 func buildArchShardContextsForModel(prep *round1Prep, model string) []RepoContextSummary {
 	if prep == nil {
 		return nil
 	}
-	if prep.repoCtx.ArchPackedDiff == nil || prep.repoCtx.ArchPackedDiff.Complete {
-		return []RepoContextSummary{prep.repoCtx}
-	}
-	cs := collectArchCandidates(&prep.repoCtx)
-	if len(cs.candidates) == 0 {
-		return []RepoContextSummary{prep.repoCtx}
-	}
-
 	caps := archInlineCapsForModel(model)
-	rawShards := packArchShardsGreedy(cs.candidates, caps)
-	maxShards := archMaxShards(cs.totalEff, cs.totalRaw, caps)
-	if len(rawShards) > maxShards {
-		rawShards = repackArchShardsToCap(cs.candidates, maxShards, caps)
+	src := prepArchSourceFS(prep)
+	base := prep.repoCtx
+	manifest := archWaveManifest(&base)
+	if len(manifest.Files) > 0 {
+		base.WaveManifest = manifest
+		base.DiffManifest = manifest
 	}
-
-	out := make([]RepoContextSummary, 0, len(rawShards))
-	for idx := range rawShards {
-		rs := &rawShards[idx]
-		patchStr := rs.patch.String()
-		copied := prep.repoCtx
+	if len(base.WaveChangedSymbols) == 0 {
+		base.WaveChangedSymbols = archWaveChangedSymbols(&base, src)
+	}
+	if base.SnapshotFS == nil {
+		base.SnapshotFS = src
+	}
+	if len(base.Architecture.PackageImports) == 0 && len(manifest.Files) > 0 {
+		root := base.RepoRoot
+		if strings.TrimSpace(root) == "" {
+			root = prep.repoRoot
+		}
+		if strings.TrimSpace(root) != "" {
+			base.Architecture.PackageImports = ExtractPackageImportSummary(root, manifest.Files)
+		}
+	}
+	computed := BuildArchitectureDiffPackForModel(&base, model)
+	packed := &computed
+	base.ArchPackedDiff = packed
+	if packed.Complete && len(packed.Omitted) == 0 && len(base.NetDiff) <= archSingleCallMaxDiffBytes &&
+		archAuthorityComplete(&base, caps) {
+		return []RepoContextSummary{prepareArchSingleContext(&base, model, caps, src)}
+	}
+	cs := collectArchCandidates(&base)
+	if len(cs.candidates) == 0 {
+		return []RepoContextSummary{prepareArchSingleContext(&base, model, caps, src)}
+	}
+	var edges []ctxpack.CallEdge
+	if src != nil && strings.TrimSpace(base.NetDiff) != "" {
+		edges = ctxpack.WaveCallEdges(src, base.NetDiff)
+	}
+	plan := planArchLayout(prep, cs, caps, src)
+	if len(plan.shards) == 0 {
+		return []RepoContextSummary{prepareArchSingleContext(&base, model, caps, src)}
+	}
+	skeleton, authBlock, omittedAuth := prepareArchSharedContext(&base, caps, src, plan.hubSummaries)
+	out := make([]RepoContextSummary, 0, len(plan.shards))
+	for idx := range plan.shards {
+		planned := &plan.shards[idx]
+		patchStr := planned.patchString()
+		copied := base
 		copied.NetDiff = patchStr
-		copied.DiffManifest = BuildDiffManifest(patchStr, rs.files)
+		copied.DiffManifest = archWaveManifest(&base)
+		copied.WaveManifest = archWaveManifest(&base)
 		copied.ShardIndex = idx + 1
-		copied.TotalShards = len(rawShards)
-		copied.ShardFiles = slices.Clone(rs.files)
+		copied.TotalShards = len(plan.shards)
+		copied.ShardFiles = append([]string(nil), planned.files...)
 
-		var packed diffpack.PackedDiff
-		if rs.eff <= caps.ShardEff && rs.raw <= caps.ShardRaw {
-			packed = diffpack.PackedDiff{
+		var shardPacked diffpack.PackedDiff
+		if fitsDualPromptCaps(patchStr, caps.ShardEff, caps.ShardRaw) {
+			shardPacked = diffpack.PackedDiff{
 				InlineBody:        patchStr,
 				Complete:          true,
 				ExcludedLockfiles: cs.excludedLocks,
@@ -189,18 +280,26 @@ func buildArchShardContextsForModel(prep *round1Prep, model string) []RepoContex
 				ExcludedDocs:      cs.excludedDocs,
 			}
 		} else {
-			packed = diffpack.PackArchitectureDiff(patchStr, &diffpack.PackOptions{
+			shardPacked = diffpack.PackArchitectureDiff(patchStr, &diffpack.PackOptions{
 				MaxBytes:      caps.ShardEff,
 				MaxRawBytes:   caps.ShardRaw,
 				ExplicitT0:    cs.explicitT0,
-				PriorityDirs:  extractPriorityDirsFromImports(prep.repoCtx.Architecture.PackageImports),
-				PriorityFiles: normalizePathSet(prep.repoCtx.Architecture.ContractFiles),
+				PriorityDirs:  extractPriorityDirsFromImports(base.Architecture.PackageImports),
+				PriorityFiles: normalizePathSet(base.Architecture.ContractFiles),
 			})
-			packed.ExcludedLockfiles = cs.excludedLocks
-			packed.ExcludedTests = cs.excludedTests
-			packed.ExcludedDocs = cs.excludedDocs
+			shardPacked.ExcludedLockfiles = cs.excludedLocks
+			shardPacked.ExcludedTests = cs.excludedTests
+			shardPacked.ExcludedDocs = cs.excludedDocs
 		}
-		copied.ArchPackedDiff = &packed
+		copied.ArchPackedDiff = &shardPacked
+		copied.ArchGlobalSkeleton = skeleton
+		copied.ArchSkeletonCapsEff = caps.SkeletonEff
+		copied.ArchAuthorityBlock = authBlock
+		copied.ArchOmittedAuthorityDocs = slices.Clone(omittedAuth)
+		copied.ArchAuthorityCapsEff = caps.AuthorityEff
+		copied.ArchHubSummaries = slices.Clone(plan.hubSummaries)
+		copied.ArchShardPath = true
+		copied.ArchCrossShardR1 = buildArchCrossShardR1(planned.files, edges, caps.R1Eff)
 		out = append(out, copied)
 	}
 	return out
@@ -339,42 +438,6 @@ func extractDiffHeader(rawPatch string) string {
 	return b.String()
 }
 
-func renderedReportLen(rep *LensReport) int {
-	return len(fmt.Sprintf("<lens_report id=%q source=%q>\n%s\n</lens_report>\n",
-		rep.LensID, rep.Source, strings.TrimSpace(rep.Report)))
-}
-
-func chunkLensReports(reports []LensReport) [][]LensReport {
-	if len(reports) == 0 {
-		return [][]LensReport{{}}
-	}
-	total := 0
-	for i := range reports {
-		total += renderedReportLen(&reports[i])
-	}
-	if total <= leadReportChunkTriggerBytes {
-		return [][]LensReport{reports}
-	}
-
-	var chunks [][]LensReport
-	var cur []LensReport
-	curBytes := 0
-	for i := range reports {
-		rLen := renderedReportLen(&reports[i])
-		if len(cur) > 0 && curBytes+rLen > leadReportChunkMaxBytes {
-			chunks = append(chunks, cur)
-			cur = nil
-			curBytes = 0
-		}
-		cur = append(cur, reports[i])
-		curBytes += rLen
-	}
-	if len(cur) > 0 {
-		chunks = append(chunks, cur)
-	}
-	return chunks
-}
-
 func mergeLeadRound1Outputs(outputs []protocol.LeadRound1Output) protocol.LeadRound1Output {
 	merged := protocol.LeadRound1Output{
 		NewFindings:           make([]protocol.LeadNewFinding, 0),
@@ -384,10 +447,6 @@ func mergeLeadRound1Outputs(outputs []protocol.LeadRound1Output) protocol.LeadRo
 	for i := range outputs {
 		for j := range outputs[i].NewFindings {
 			cand := outputs[i].NewFindings[j]
-			if idx := findMatchingFinding(merged.NewFindings, &cand); idx >= 0 {
-				mergeFindingInto(&merged.NewFindings[idx], &cand)
-				continue
-			}
 			cand.Lenses = dedupeSortStrings(cand.Lenses)
 			cand.VerificationLevel, cand.RequiresVerification = protocol.NormalizeVerification(cand.VerificationLevel, cand.RequiresVerification)
 			merged.NewFindings = append(merged.NewFindings, cand)
@@ -401,104 +460,6 @@ func mergeLeadRound1Outputs(outputs []protocol.LeadRound1Output) protocol.LeadRo
 		}
 	}
 	return merged
-}
-
-func findMatchingFinding(existing []protocol.LeadNewFinding, cand *protocol.LeadNewFinding) int {
-	candFile := normalizeRepoPath(cand.File)
-	candTitle := normalizeFindingTitle(cand.Title)
-	for i := range existing {
-		ex := &existing[i]
-		if normalizeRepoPath(ex.File) != candFile {
-			continue
-		}
-		if normalizeFindingTitle(ex.Title) != candTitle {
-			continue
-		}
-		if lineRangesOverlap(ex.StartLine, ex.EndLine, cand.StartLine, cand.EndLine) {
-			return i
-		}
-	}
-	return -1
-}
-
-func lineRangesOverlap(s1, e1, s2, e2 int) bool {
-	if s1 <= 0 && e1 <= 0 && s2 <= 0 && e2 <= 0 {
-		return true
-	}
-	if s1 <= 0 {
-		s1 = e1
-	}
-	if e1 < s1 {
-		e1 = s1
-	}
-	if s2 <= 0 {
-		s2 = e2
-	}
-	if e2 < s2 {
-		e2 = s2
-	}
-	return s1 <= e2 && s2 <= e1
-}
-
-func normalizeFindingTitle(title string) string {
-	var b strings.Builder
-	b.Grow(len(title))
-	prevSpace := false
-	for _, r := range strings.ToLower(title) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-			prevSpace = false
-			continue
-		}
-		if !prevSpace && b.Len() > 0 {
-			b.WriteByte(' ')
-			prevSpace = true
-		}
-	}
-	return strings.TrimSpace(b.String())
-}
-
-func mergeFindingInto(dst, src *protocol.LeadNewFinding) {
-	dst.Lenses = dedupeSortStrings(slices.Concat(dst.Lenses, src.Lenses))
-	if src.Severity == protocol.SeverityBlocking {
-		dst.Severity = protocol.SeverityBlocking
-	}
-	dstLvl, _ := protocol.NormalizeVerification(dst.VerificationLevel, dst.RequiresVerification)
-	srcLvl, _ := protocol.NormalizeVerification(src.VerificationLevel, src.RequiresVerification)
-	if verificationRank(srcLvl) > verificationRank(dstLvl) {
-		dst.VerificationLevel = srcLvl
-		dst.RequiresVerification = srcLvl != protocol.VerificationLevelNone
-	}
-	if src.StartLine > 0 && (dst.StartLine <= 0 || src.StartLine < dst.StartLine) {
-		dst.StartLine = src.StartLine
-	}
-	if src.EndLine > dst.EndLine {
-		dst.EndLine = src.EndLine
-	}
-	if len(strings.TrimSpace(src.Summary)) > len(strings.TrimSpace(dst.Summary)) {
-		dst.Summary = src.Summary
-	}
-	if srcEv := strings.TrimSpace(src.Evidence); srcEv != "" && !strings.Contains(dst.Evidence, srcEv) {
-		if strings.TrimSpace(dst.Evidence) == "" {
-			dst.Evidence = srcEv
-		} else {
-			dst.Evidence += "\n" + srcEv
-		}
-	}
-	if strings.TrimSpace(dst.RuleOrSpecRef) == "" && strings.TrimSpace(src.RuleOrSpecRef) != "" {
-		dst.RuleOrSpecRef = src.RuleOrSpecRef
-	}
-}
-
-func verificationRank(lvl protocol.VerificationLevel) int {
-	switch lvl {
-	case protocol.VerificationLevelNewRegressionTest:
-		return 2
-	case protocol.VerificationLevelExistingChecks:
-		return 1
-	default:
-		return 0
-	}
 }
 
 func dedupeSortStrings(in []string) []string {

@@ -54,17 +54,15 @@ func inlineShardWeight(netDiff string) int {
 	return total
 }
 
-func buildInlineShardDiff(netDiff string) (body string, excludedLockfiles int, hasDeleted bool) {
+func buildInlineShardDiff(netDiff string) string {
 	slicesList := diffpack.SplitUnifiedDiff(netDiff, nil)
 	var b strings.Builder
 	for i := range slicesList {
 		sl := &slicesList[i]
 		if sl.Tier == diffpack.TierT2ALockfile || diffpack.IsLockfilePath(sl.Path) {
-			excludedLockfiles++
 			continue
 		}
 		if sl.Status == "D" {
-			hasDeleted = true
 			b.WriteString(diffpack.BuildDeletedFileSkeleton(diffpack.DeletedFilePatch{
 				Path:      sl.Path,
 				RawPatch:  sl.RawPatch,
@@ -78,5 +76,5 @@ func buildInlineShardDiff(netDiff string) (body string, excludedLockfiles int, h
 			b.WriteByte('\n')
 		}
 	}
-	return b.String(), excludedLockfiles, hasDeleted
+	return b.String()
 }

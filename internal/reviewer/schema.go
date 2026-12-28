@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -135,9 +136,10 @@ const LeadRound2JSONSchema = `{
 
 // LensReport stores the raw Markdown report returned by one successful Review Lens.
 type LensReport struct {
-	LensID string                      `json:"lens_id"`
-	Source protocol.LensResolvedSource `json:"source"`
-	Report string                      `json:"report"`
+	LensID          string                      `json:"lens_id"`
+	Source          protocol.LensResolvedSource `json:"source"`
+	Report          string                      `json:"report"`
+	UnverifiedRetry bool                        `json:"unverified_retry,omitempty"`
 }
 
 // LeadRound1PromptInput aggregates inputs sent to Lead Reviewer on Round 1.
@@ -153,6 +155,9 @@ type LeadRound1PromptInput struct {
 	CanonicalDocs      memory.CanonicalDocs
 	Precedents         []memory.Precedent
 	Reports            []LensReport
+	Clusters           []CandidateCluster
+	BatchIndex         int
+	BatchTotal         int
 	LensRuns           []protocol.LensRunSummary
 }
 
@@ -173,84 +178,132 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	}
 
 	b.WriteString("\n[ARBITRATION PRIORITY & GRADING RULES]\n")
-	b.WriteString("1. Precedence hierarchy: repo canonical docs & active Precedents > Spec > generic best practices & Fowler smell baselines.\n")
+	b.WriteString("1. Precedence hierarchy: unchanged repo canonical docs, unchanged ADRs & active Precedents > Spec > generic best practices & generic simplification baseline.\n")
 	b.WriteString("2. Non-empty evidence is MANDATORY for every finding; unsupported speculation MUST NOT be graded 'blocking'.\n")
-	b.WriteString("3. Deduplicate overlapping root causes across lenses into a single finding, merging all contributing lens IDs into lenses[].\n")
-	b.WriteString("4. Undocumented Fowler code smells and 'simplification' lens findings default to 'advisory'; upgrade to 'blocking' only when violating canonical docs, ADRs, rule Precedents, or Spec Out of Scope.\n")
+	b.WriteString("3. Deduplicate overlapping root causes across lenses into a single finding, merging all contributing lens IDs into lenses[]. Inside each <candidate_cluster>, semantically merge same-root-cause candidates even when their titles differ, preserving every contributing lens in lenses[]; never require identical titles for merging.\n")
+	b.WriteString("4. Undocumented Fowler code smells and 'simplification' lens findings default to 'advisory'; upgrade to 'blocking' only when violating canonical docs, ADRs, rule Precedents, or Spec Out of Scope. Residual 'simplification' candidates that conflict with explicit Spec requirements MUST be dropped by authority order (unchanged authority docs & active Precedents > Spec > generic simplification baseline).\n")
 	b.WriteString("5. Assign authoritative verification_level on every finding (and keep requires_verification = verification_level != 'none'): 'new_regression_test' for any logic, boundary, state-machine, concurrency, security, fault-recovery bug or core missing behavior that slipped past existing tests; 'existing_checks' for fixing an already-failing test or compiler/lint/config wiring; 'none' for pure docs, comments, dead-code removal, or mechanical refactors.\n")
-	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, you MUST drop the finding from new_findings and record it in suppressed_by_precedent; NEVER leave the same issue in both new_findings and suppressed_by_precedent.\n")
+	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, you MUST drop the finding from new_findings and record it in suppressed_by_precedent; NEVER leave the same issue in both new_findings and suppressed_by_precedent. Apply only the matched precedents bound to that candidate cluster.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
-	b.WriteString("8. Hard turn budget: rely primarily on <lens_reports> and <net_diff>; use at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output the JSON object immediately.\n")
+	b.WriteString("8. Hard turn budget: ZERO tool turns (DisableTools=true, MaxTurns=0). Rely solely on <candidate_clusters> (each with its local R0 snippet in <r0_snippet>) and the lens/document lists; do NOT call any tool; output the JSON object immediately. Any candidate marked citation_unverified=true or unverified_retry=true is unverified context, never fabricated evidence.\n")
 	writeArchitecturalArbitrationGuard(&b)
+	writeBlockingAdmissionAndCompactnessContract(&b)
 	writeAdvisoryQualityBar(&b)
 	writeVerificationQualityBar(&b)
 
-	if allDocs := filterModifiedCanonicalDocs(in.CanonicalDocs.All(), slices.Concat(in.ModifiedDesignDocs, in.ExcludedPaths), in.NetDiff); len(allDocs) > 0 {
-		b.WriteString("\n<canonical_docs>\n")
-		for _, doc := range allDocs {
-			_, _ = fmt.Fprintf(&b, "- %s\n", doc)
-		}
-		b.WriteString("</canonical_docs>\n")
+	writeLeadRound1DocumentLists(&b, in)
+	writeLeadRound1LensStatus(&b, in.LensRuns)
+	writeLeadRound1CandidateInput(&b, in)
+	if len(in.Clusters) == 0 {
+		writeExemptionPrecedentEnforcement(&b, in.Precedents, "new_findings")
 	}
-
-	if len(in.SpecPaths) > 0 {
-		b.WriteString("\n<spec_paths>\n")
-		for _, sp := range in.SpecPaths {
-			_, _ = fmt.Fprintf(&b, "- %s\n", sp)
-		}
-		b.WriteString("</spec_paths>\n")
-	}
-
-	if len(in.ModifiedDesignDocs) > 0 {
-		b.WriteString("\n<modified_design_docs>\n")
-		for _, doc := range in.ModifiedDesignDocs {
-			_, _ = fmt.Fprintf(&b, "- %s\n", doc)
-		}
-		b.WriteString("</modified_design_docs>\n")
-	}
-
-	if len(in.Precedents) > 0 {
-		b.WriteString("\n<matched_precedents>\n")
-		writePrecedentsSection(&b, in.Precedents, "")
-		b.WriteString("</matched_precedents>\n")
-	}
-
-	b.WriteString("\n<lens_run_status>\n")
-	for _, run := range in.LensRuns {
-		if run.SkipReason != "" {
-			_, _ = fmt.Fprintf(&b, "- %s: status=%s source=%s duration_ms=%d skip_reason=%s\n",
-				run.Lens, run.Status, run.ResolvedSource, run.DurationMs, run.SkipReason)
-			continue
-		}
-		_, _ = fmt.Fprintf(&b, "- %s: status=%s source=%s duration_ms=%d\n",
-			run.Lens, run.Status, run.ResolvedSource, run.DurationMs)
-	}
-	b.WriteString("</lens_run_status>\n")
-
-	b.WriteString("\n<lens_reports>\n")
-	for i := range in.Reports {
-		rep := &in.Reports[i]
-		_, _ = fmt.Fprintf(&b, "<lens_report id=%q source=%q>\n%s\n</lens_report>\n",
-			rep.LensID, rep.Source, strings.TrimSpace(rep.Report))
-	}
-	b.WriteString("</lens_reports>\n")
-
-	writeLeadNetDiff(&b, in.NetDiff, in.SnapshotPatchPath)
-	writeExemptionPrecedentEnforcement(&b, in.Precedents, "new_findings")
 	b.WriteString("</cr_lead_reviewer>\n")
 
 	return b.String()
 }
 
+func writeLeadRound1DocumentLists(b *strings.Builder, in *LeadRound1PromptInput) {
+	if allDocs := filterModifiedCanonicalDocs(in.CanonicalDocs.All(), slices.Concat(in.ModifiedDesignDocs, in.ExcludedPaths), in.NetDiff); len(allDocs) > 0 {
+		b.WriteString("\n<canonical_docs>\n")
+		for _, doc := range allDocs {
+			_, _ = fmt.Fprintf(b, "- %s\n", doc)
+		}
+		b.WriteString("</canonical_docs>\n")
+	}
+	if len(in.SpecPaths) > 0 {
+		b.WriteString("\n<spec_paths>\n")
+		for _, sp := range in.SpecPaths {
+			_, _ = fmt.Fprintf(b, "- %s\n", sp)
+		}
+		b.WriteString("</spec_paths>\n")
+	}
+	if len(in.ModifiedDesignDocs) > 0 {
+		b.WriteString("\n<modified_design_docs>\n")
+		for _, doc := range in.ModifiedDesignDocs {
+			_, _ = fmt.Fprintf(b, "- %s\n", doc)
+		}
+		b.WriteString("</modified_design_docs>\n")
+	}
+	if len(in.Clusters) == 0 && len(in.Precedents) > 0 {
+		b.WriteString("\n<matched_precedents>\n")
+		writePrecedentsSection(b, in.Precedents, "")
+		b.WriteString("</matched_precedents>\n")
+	}
+}
+
+func writeLeadRound1LensStatus(b *strings.Builder, runs []protocol.LensRunSummary) {
+	b.WriteString("\n<lens_run_status>\n")
+	for i := range runs {
+		run := &runs[i]
+		if run.SkipReason != "" {
+			_, _ = fmt.Fprintf(b, "- %s: status=%s source=%s duration_ms=%d skip_reason=%s\n",
+				run.Lens, run.Status, run.ResolvedSource, run.DurationMs, run.SkipReason)
+			continue
+		}
+		_, _ = fmt.Fprintf(b, "- %s: status=%s source=%s duration_ms=%d\n",
+			run.Lens, run.Status, run.ResolvedSource, run.DurationMs)
+	}
+	b.WriteString("</lens_run_status>\n")
+}
+
+func writeLeadRound1CandidateInput(b *strings.Builder, in *LeadRound1PromptInput) {
+	if len(in.Clusters) > 0 {
+		batchIndex := max(1, in.BatchIndex)
+		batchTotal := max(in.BatchTotal, batchIndex)
+		b.WriteString("\n")
+		b.WriteString(RenderLeadCandidateClusters(in.Clusters, batchIndex, batchTotal))
+		b.WriteString("\n")
+		return
+	}
+	if len(in.Reports) > 0 {
+		b.WriteString("\n<lens_reports>\n")
+		for i := range in.Reports {
+			rep := &in.Reports[i]
+			_, _ = fmt.Fprintf(b, "<lens_report id=%q source=%q>\n%s\n</lens_report>\n",
+				rep.LensID, rep.Source, strings.TrimSpace(rep.Report))
+		}
+		b.WriteString("</lens_reports>\n")
+		return
+	}
+	if in.BatchTotal > 0 {
+		batchIndex := max(1, in.BatchIndex)
+		batchTotal := max(in.BatchTotal, batchIndex)
+		b.WriteString("\n")
+		_, _ = fmt.Fprintf(b, "<candidate_clusters batch=%q total=%q></candidate_clusters>",
+			strconv.Itoa(batchIndex), strconv.Itoa(batchTotal))
+		b.WriteString("\n")
+	}
+}
+
+// LeadRound2PromptPlan carries the rendered Round 2..N prompt together with the
+// deterministic tool policy derived from verification packet completeness.
+type LeadRound2PromptPlan struct {
+	Prompt          string
+	EnableTools     bool
+	Truncated       bool
+	PendingFindings int
+}
+
 // BuildLeadRound2Prompt renders the Lead Reviewer Round 2..N incremental verification prompt.
 func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.CanonicalDocs, precedents []memory.Precedent) string {
+	return PlanLeadRound2Prompt(req, docs, precedents).Prompt
+}
+
+// PlanLeadRound2Prompt renders the Round 2..N prompt and reports whether tools
+// must stay enabled (IsFinalCheck or any verification-packet/unowned-delta truncation).
+func PlanLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.CanonicalDocs, precedents []memory.Precedent) LeadRound2PromptPlan {
+	if req == nil {
+		req = &protocol.ReplyRoundRequest{}
+	}
+	verification := buildLeadRound2VerificationPlan(req)
+	enableTools := req.IsFinalCheck || verification.truncated
 	var b strings.Builder
 
 	_, _ = fmt.Fprintf(&b, "<cr_lead_reviewer round=\"%d\" final_check=\"%t\">\n", req.Round, req.IsFinalCheck)
 	if req.IsFinalCheck {
 		b.WriteString("You are performing the ONE-TIME heavy-rewrite final sweep across the entire latest Net Diff.\n")
 	} else {
-		b.WriteString("You are the Lead Reviewer evaluating Author Agent responses and Delta Diff changes against the active Findings ledger.\n")
+		b.WriteString("You are the Lead Reviewer evaluating per-Finding verification packets against the active Findings ledger.\n")
 	}
 	_, _ = fmt.Fprintf(&b, "session_id: %s\nbase_ref: %s\ntree_sha: %s\n", req.SessionID, req.BaseRef, req.TreeSHA)
 	if req.ResumeToken != "" {
@@ -264,21 +317,29 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	}
 
 	b.WriteString("\n[ROUND 2..N REVIEW RULES]\n")
-	b.WriteString("1. Precedence hierarchy: repo canonical docs & active Precedents > Spec > generic baselines.\n")
-	b.WriteString("2. Verify every eligible fix or evidence-backed Rebuttal in author_responses and emit finding_updates[].\n")
+	b.WriteString("1. Precedence hierarchy: unchanged authority docs & active Precedents > Spec > generic simplification baseline. Drop residual 'simplification' findings that conflict with explicit Spec requirements.\n")
+	b.WriteString("2. Verify every eligible fix or evidence-backed Rebuttal inside its matching <verification_packet>. Emit finding_updates[] ONLY for this round's pending blocking Findings (status open or partial) whose status changes; omit unchanged Findings and never emit updates for advisory or already-closed Findings.\n")
 	b.WriteString("3. Only accept a fix when the patch and verification evidence actually resolve the root cause; use 'partial' when the author made a concrete improvement OR required verification evidence is missing/invalid, and 'open' only when no meaningful progress was made.\n")
 	b.WriteString("4. For accepted Rebuttals representing a durable repo convention or exception, populate nominate_precedent.\n")
-	b.WriteString("5. When final_check=false, emit delta_new_findings ('blocking' regressions or 'advisory' items passing [ADVISORY QUALITY BAR]) ONLY for lines modified in delta_diff or spillover_diff (when present), or broken callers outside those lines with is_downstream_breakage: true; NEVER emit belated findings on untouched Round 1 lines. When final_check=true, inspect all of net_diff.\n")
-	b.WriteString("6. Scan every modified line in delta_diff for regressions (including removed guards/nil checks) before emitting the verdict.\n")
+	b.WriteString("5. When final_check=false, emit delta_new_findings ('blocking' regressions or 'advisory' items passing [ADVISORY QUALITY BAR]) ONLY for lines modified in the verification packet delta hunks or unowned delta summary (or spillover_diff when present), or broken callers outside those lines with is_downstream_breakage: true; NEVER emit belated findings on untouched Round 1 lines. When final_check=true, inspect all of net_diff.\n")
+	b.WriteString("6. Scan every modified line in the verification packets and unowned delta summary (and net_diff on final_check) for regressions (including removed guards/nil checks) before emitting the verdict.\n")
 	b.WriteString("7. When an active exemption Precedent contradicts a new finding, drop it from delta_new_findings and record it in suppressed_by_precedent; NEVER leave the same issue in both delta_new_findings and suppressed_by_precedent.\n")
-	b.WriteString("8. Respond with ONLY a valid JSON object matching the required Round 2 schema.\n")
+	b.WriteString("8. Advisory Findings never appear in the ledger or closed anchors; when final_check=true, advisory dedupe hints list only file:line | title so you do not re-file an existing advisory.\n")
+	b.WriteString("9. Respond with ONLY a valid JSON object matching the required Round 2 schema.\n")
+	nextRule := 10
+	if specRerunTriggered(req) {
+		_, _ = fmt.Fprintf(&b, "%d. A Spec delta re-review ran this round because a resolved Spec blob changed (<spec_rerun_report>). You MAY emit delta_new_findings on unchanged code lines when they violate a newly added/modified Spec clause; cite the exact spec_path:start-end clause from the changed/affected section in BOTH rule_or_spec_ref and evidence (is_downstream_breakage: true may be set for unchanged downstream code). Findings citing unchanged old Spec clauses are hard-filtered by Delta Scope Lock even when is_downstream_breakage is true.\n", nextRule)
+		nextRule++
+	}
+	writeLeadRound2ToolBudgetRule(&b, nextRule, enableTools, req.IsFinalCheck)
 	writeArchitecturalArbitrationGuard(&b)
+	writeBlockingAdmissionAndCompactnessContract(&b)
 	writeAdvisoryQualityBar(&b)
 	writeVerificationQualityBar(&b)
 
 	writeRound2ContextBlocks(&b, req, docs, precedents)
 
-	closedFindings, activeFindings := partitionRound2Findings(req.Findings)
+	closedFindings, activeFindings, advisoryFindings := partitionRound2Findings(req.Findings)
 	if len(closedFindings) > 0 {
 		b.WriteString("\n<closed_findings_anchors>\n")
 		for i := range closedFindings {
@@ -296,37 +357,93 @@ func BuildLeadRound2Prompt(req *protocol.ReplyRoundRequest, docs *memory.Canonic
 	b.Write(findingsJSON)
 	b.WriteString("\n</findings_ledger>\n")
 
-	responsesJSON, err := json.MarshalIndent(req.Responses, "", "  ")
-	if err != nil {
-		responsesJSON = []byte("[]")
+	if req.IsFinalCheck && len(advisoryFindings) > 0 {
+		b.WriteString("\n<advisory_dedupe_hints>\n")
+		for i := range advisoryFindings {
+			f := &advisoryFindings[i]
+			_, _ = fmt.Fprintf(&b, "- %s\n", formatAdvisoryDedupeHint(f))
+		}
+		b.WriteString("</advisory_dedupe_hints>\n")
 	}
-	b.WriteString("\n<author_responses>\n")
-	b.Write(responsesJSON)
-	b.WriteString("\n</author_responses>\n")
 
-	writeRound2DeltaDiff(&b, req.Round, req.DeltaDiff, req.PatchPath)
+	writeVerificationPackets(&b, &verification, req.FindingTestTouched)
+	if verification.fullEmpiricalReport != "" {
+		WriteOptionalBlock(&b, verification.fullEmpiricalReport)
+	}
 
-	WriteOptionalBlock(&b, req.EmpiricalTestReport)
+	if req.IsFinalCheck {
+		writeRound2DeltaDiff(&b, req.Round, req.DeltaDiff, req.PatchPath)
+	}
+
+	if report := strings.TrimSpace(req.SpecRerunReport); report != "" {
+		b.WriteString("\n<spec_rerun_report>\n")
+		b.WriteString(report)
+		if !strings.HasSuffix(report, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteString("</spec_rerun_report>\n")
+	}
 
 	if req.IsFinalCheck {
 		writeLeadNetDiff(&b, req.NetDiff, req.PatchPath)
+	} else {
+		writeUnownedDeltaSummary(&b, &verification)
 	}
 	writeExemptionPrecedentEnforcement(&b, precedents, "delta_new_findings")
 	b.WriteString("</cr_lead_reviewer>\n")
 
-	return b.String()
+	return LeadRound2PromptPlan{
+		Prompt:          b.String(),
+		EnableTools:     enableTools,
+		Truncated:       verification.truncated,
+		PendingFindings: len(verification.packets),
+	}
 }
 
-func partitionRound2Findings(findings []protocol.Finding) (closed, active []protocol.Finding) {
+func writeLeadRound2ToolBudgetRule(b *strings.Builder, ruleNo int, enableTools, finalCheck bool) {
+	switch {
+	case finalCheck:
+		_, _ = fmt.Fprintf(b, "%d. Hard turn budget: final_check has tools enabled (DisableTools=false, MaxTurns=0). Use at most 1 parallel Read turn ONLY to inspect paths or line ranges not inlined in <net_diff>, verification packets, or omitted files; after at most 1 parallel Read turn, call NO tools and output the JSON object immediately.\n", ruleNo)
+	case enableTools:
+		_, _ = fmt.Fprintf(b, "%d. Hard turn budget: some verification input was truncated (DisableTools=false, MaxTurns=0). Use at most 1 parallel Read turn ONLY to inspect files referenced by the truncated <unowned_delta_summary> or omitted empirical output; after at most 1 parallel Read turn, call NO tools and output the JSON object immediately.\n", ruleNo)
+	default:
+		_, _ = fmt.Fprintf(b, "%d. Hard turn budget: ZERO tool turns (DisableTools=true, MaxTurns=0). All verification packets and deltas are complete and inlined; do NOT call any tool; output the JSON object immediately.\n", ruleNo)
+	}
+}
+
+func specRerunTriggered(req *protocol.ReplyRoundRequest) bool {
+	if req == nil {
+		return false
+	}
+	return len(req.SpecRerunPaths) > 0 || strings.TrimSpace(req.SpecRerunReport) != ""
+}
+
+func partitionRound2Findings(findings []protocol.Finding) (closed, active, advisories []protocol.Finding) {
 	active = make([]protocol.Finding, 0, len(findings))
 	for i := range findings {
-		if findings[i].Status.IsClosed() {
-			closed = append(closed, findings[i])
+		f := &findings[i]
+		if f.Severity == protocol.SeverityAdvisory {
+			advisories = append(advisories, *f)
 			continue
 		}
-		active = append(active, findings[i])
+		if f.Status.IsClosed() {
+			closed = append(closed, *f)
+			continue
+		}
+		active = append(active, *f)
 	}
-	return closed, active
+	return closed, active, advisories
+}
+
+func formatAdvisoryDedupeHint(f *protocol.Finding) string {
+	location := "-"
+	switch {
+	case f.File != "" && f.StartLine > 0:
+		location = fmt.Sprintf("%s:%d", f.File, f.StartLine)
+	case f.File != "":
+		location = f.File
+	}
+	return fmt.Sprintf("%s | %s", location, strings.Join(strings.Fields(f.Title), " "))
 }
 
 func formatAnchorLocation(f *protocol.Finding) string {

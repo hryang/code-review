@@ -45,7 +45,12 @@ func TestSpec20ClassifiedMaxTurns(t *testing.T) {
 			}
 		}
 	}
-	for _, role := range []string{"architecture", "verification", "lead_reviewer"} {
+	for i, req := range sr.RequestsForRole("architecture") {
+		if req.MaxTurns != 2 {
+			t.Errorf("architecture[%d] complete-context MaxTurns=%d, want 2", i, req.MaxTurns)
+		}
+	}
+	for _, role := range []string{"verification", "lead_reviewer"} {
 		for i, req := range sr.RequestsForRole(role) {
 			if req.MaxTurns != 0 {
 				t.Errorf("%s[%d] MaxTurns=%d, want 0 (unbounded)", role, i, req.MaxTurns)
@@ -105,6 +110,9 @@ func TestSpec20MaxTurnsTriggersZeroToolRetry(t *testing.T) {
 	}
 	if !strings.Contains(leadPrompt, "\u672a\u5b8c\u6210\u6838\u67e5") {
 		t.Fatalf("expected retry report annotation in lead prompt:\n%s", leadPrompt)
+	}
+	if !strings.Contains(leadPrompt, `unverified_retry="true"`) {
+		t.Fatalf("expected zero-tool finalize retry candidate marked unverified_retry=true:\n%s", leadPrompt)
 	}
 	correctnessReqs := sr.RequestsForRole("correctness")
 	if len(correctnessReqs) != 2 {

@@ -283,6 +283,7 @@ func (m SandboxMode) Valid() bool {
 // Standard warning codes emitted in warnings[].code.
 const (
 	WarningSpecSourceNotFound         = "spec_source_not_found"
+	WarningSpecBlobCompareFailed      = "spec_blob_compare_failed"
 	WarningLensTimeout                = "lens_timeout"
 	WarningLensFailed                 = "lens_failed"
 	WarningLensMaxTurns               = "lens_max_turns"
@@ -308,6 +309,7 @@ type SessionEnvelope struct {
 	TreeSHA               string               `json:"tree_sha"`
 	EmptyDiff             bool                 `json:"empty_diff"`
 	ResolvedSpecPath      string               `json:"resolved_spec_path"`
+	ResolvedSpecPaths     []string             `json:"resolved_spec_paths,omitempty"`
 	Counts                Counts               `json:"counts"`
 	EscalationReason      *string              `json:"escalation_reason"`
 	Findings              []Finding            `json:"findings"`
@@ -351,6 +353,7 @@ type Finding struct {
 	RequiresVerification bool                  `json:"requires_verification"`
 	VerificationLevel    VerificationLevel     `json:"verification_level"`
 	OpenedRound          int                   `json:"opened_round,omitempty"`
+	LateBlocking         bool                  `json:"late_blocking,omitempty"`
 	RebuttalRejectCount  int                   `json:"rebuttal_reject_count"`
 	StalledFixCount      int                   `json:"stalled_fix_count"`
 	HumanGuidance        *string               `json:"human_guidance"`
@@ -681,6 +684,7 @@ type Round1Result struct {
 	LensRuns            []LensRunSummary
 	Warnings            []Warning
 	ResolvedSpecPath    string
+	ResolvedSpecPaths   []string
 	ResumeToken         string
 	TotalInputTokens    int64
 	ContextCompileMs    int64
@@ -699,6 +703,10 @@ type ReplyRoundRequest struct {
 	DeltaDiff           string
 	PatchPath           string
 	ResolvedSpecPath    string
+	ResolvedSpecPaths   []string
+	SpecRerunPaths      []string
+	SpecDeltaDiff       string
+	SpecRerunReport     string
 	Findings            []Finding
 	Responses           []FindingResponse
 	ResumeToken         string
@@ -716,6 +724,7 @@ type ReplyRoundResult struct {
 	Output              LeadRound2Output
 	LensRuns            []LensRunSummary
 	Warnings            []Warning
+	SpecRerunReport     string
 	ResumeToken         string
 	TotalInputTokens    int64
 	BudgetExceeded      bool

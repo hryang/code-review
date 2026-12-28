@@ -2,7 +2,7 @@
 
 > **定位**：`cr` Token 与成本优化的设计蓝本，用于指导后续 `Spec 20` 与 `ADR-0011` 起草；二者定稿前，本文不构成对外行为契约。
 > **基线日期**：2026-12-27。
-> **事实来源**：`~/.cr/repos/code-review-b667d1bb/stats/events.jsonl`（604 次 `runner_invocation`，355 次 `ok`）。
+> **事实来源**：`github.com/hryang/code-review` 在 `fd7bfda..0fd065c` 及基于 `0fd065c` 的 `Spec 16–19` 变更（合入 `0fd065c..b018081`；完整大改动复测区间 `0fd065c..9ce96d3`）上的本地遥测记录（`604` 次 `runner_invocation`，`355` 次 `ok`）。重建命令见 [architecture-and-lead-reviewer-optimization.md](./architecture-and-lead-reviewer-optimization.md)。
 > **自包含说明**：本设计参考并修正了一份外部 Token 优化方案（下称“外部方案”）。其主张概括于“背景”一节，后文凡涉及之处均就地展开，读者无需阅读原文。
 
 ## 摘要
@@ -77,15 +77,15 @@
 
 ### 3. 会话级
 
-| 会话 | 调用 | Gross Input | prompt 合计 | 放大 |
+| 会话（`github.com/hryang/code-review` 变更区间） | 调用 | Gross Input | prompt 合计 | 放大 |
 | :--- | ---: | ---: | ---: | ---: |
-| `sess_20261223_02` | 50 | 5.74M | 1,605 KiB | 12.6x |
-| `sess_20261225_02` | 51 | 5.31M | 2,589 KiB | 7.2x |
-| `sess_20261226_01`（805 KiB diff，中止） | 34 | 3.69M | 395 KiB | 32.8x |
-| `sess_20261226_02` | 43 | 5.48M | 3,235 KiB | 6.0x |
-| `sess_20261226_03` | 56 | **21.07M** | 4,143 KiB | 17.9x |
+| `7b1c990..60086b9`（`Spec 10`，`15` 轮） | 50 | 5.74M | 1,605 KiB | 12.6x |
+| `c44c50a..0fd065c`（`Spec 14 & 15`，`16` 轮） | 51 | 5.31M | 2,589 KiB | 7.2x |
+| 基于 `0fd065c` 的 `Spec 16–18`（`78` 文件 / `805 KiB`，中止） | 34 | 3.69M | 395 KiB | 32.8x |
+| 基于 `0fd065c` 的 `Spec 16–19`（合入 `0fd065c..b018081`，Carbon 主审 / 5m 超时） | 43 | 5.48M | 3,235 KiB | 6.0x |
+| 基于 `0fd065c` 的 `Spec 16–19`（合入 `0fd065c..b018081`，Neon 主审 / 10m 超时） | 56 | **21.07M** | 4,143 KiB | 17.9x |
 
-`sess_20261226_03` 拆解：
+`Spec 16–19`（合入 `0fd065c..b018081`，Neon 主审 / 10m 超时）拆解：
 
 | 角色 | 后端 / 模型 | 调用 | turns | Gross Input | cached | 成本 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -743,7 +743,7 @@ CGO 的唯一实质收益是解析速度，而这个收益在 `cr` 的时间尺�
 
 ## 十三、定量估算
 
-### 1. 1x：`sess_20261226_03` 的 light 部分
+### 1. 1x：`Spec 16–19`（合入 `0fd065c..b018081`，Neon 主审基线）的 light 部分
 
 **Token**
 
@@ -862,6 +862,7 @@ CGO 的唯一实质收益是解析速度，而这个收益在 `cr` 的时间尺�
 - [ADR-0011](./adr/0011-deterministic-shard-context-pack-over-runtime-exploration.md)：确定性预编译 shard 上下文取代运行期模型自主探查；解析器分层，排除 CGO。
 - [Spec 20](./specs/20-shard-context-pack-and-turn-caps/spec.md)：本设计阶段 0–2（Go R0 / R1、分配器、分类轮次上限与收尾重试、遥测与评测字段），以及 `spec` 透镜规格文档内联（其缺的是规格正文而非函数作用域，不经过 `Compile`）。非 Go 文件在该规格中只提供 hunk 窗口，不实现启发式。
 - 待立规格：阶段 2.5 / 3（纯 Go Tree-sitter 运行时原型与多语言 adapter、启发式降级、跨界字面量锚点）。
+- 后续架构演进（[ADR-0012](./adr/0012-role-stratified-context-co-located-arch-shards-and-decision-tiered-arbitration.md) / [architecture-and-lead-reviewer-optimization.md](./architecture-and-lead-reviewer-optimization.md)）：分片静态透镜移除 `spec_paths` / `spec_boundary_paths`（`simplification` 采用 `0` 字节指令划界 + Lead 过滤）并置顶 `<= 4–6 KiB` 轻量全局头打通跨片缓存；`architecture` 升级为重型共享骨架头 + 规格-代码同片内聚全文分片 + 最多 `1` 轮并行 `Read`；**Lead Reviewer** 收口为 Go 按包聚类分批、`0` 轮工具仲裁、`advisory` 移出多轮账本与按决策分级路由。
 - `GLOSSARY.md`：不引入新领域概念（`ctxpack`、R0、R1 属实现细节），暂不修改。
 
 ## 自证伪回执

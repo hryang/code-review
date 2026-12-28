@@ -4,11 +4,11 @@
 
 ## Problem Statement
 
-基于本仓 `stats/events.jsonl` 的真实运行期遥测（累计 `261` 次非跳过调用，**`22,583,076` input + `4,088,512` output = `26.67M` Tokens**，总耗时 `31,441s`），在 `54` 文件 / `~3,500` 行规模的多 `Spec` 变更（`sess_20261225_03` 完整轨迹，对照已完成 `16` 轮收敛的 `sess_20261225_02` 实测 `59` 次调用 = **`6.44M` Tokens** / `8,166s`）上，评审开销被**四重结构性乘数**放大至 **`~9.0M` 内部 Tokens（外加外层 Agent 巡检与多批往返 `~2.5M` Tokens）与 `75～85 min` 端到端墙钟耗时**：
+基于本仓 `stats/events.jsonl` 的真实运行期遥测（累计 `261` 次非跳过调用，**`22,583,076` input + `4,088,512` output = `26.67M` Tokens**，总耗时 `31,441s`），在 `54` 文件 / `~3,500` 行规模的多 `Spec` 变更（本仓基于 `0fd065c` 的 `Spec 16–17` 阶段性变更，合入 `0fd065c..b018081`；对照已完成 `16` 轮收敛的 `c44c50a..0fd065c` 实测 `59` 次调用 = **`6.44M` Tokens** / `8,166s`）上，评审开销被**四重结构性乘数**放大至 **`~9.0M` 内部 Tokens（外加外层 Agent 巡检与多批往返 `~2.5M` Tokens）与 `75～85 min` 端到端墙钟耗时**：
 
 1. **串行停顿分批乘数（`Stop-Per-Batch`）**：原 [Spec 10](../10-tracked-batch-review-for-large-diffs/spec.md) 将 `20` 文件 / `1,200` 行的上下文切分单元同时当作与 **Author Agent** 交互停顿的单元，`54` 个文件被切为 `9` 个串行批次并停顿 `9` 次返回 `exit 10`——并发池在单批内大量闲置，前批修改公共函数还会触发后批 `spillover` 返工，同时引入了 `batch_coverage.json`、`defer_arch_to_holistic`、`holistic_final`、`pending_advance` 等逾 `1,500` 行高耦合双状态机。
-2. **主审 `--resume` 二次方历史重放与高价过度思考**：`lead_reviewer` 全历史独占 **`8.76M` Tokens（`32.8%`）**（在 `sess_20261225_02` 中占 **`36.9%`**，单次均值 `118k in / 31k out`）。[ADR-0002（已由 ADR-0009 替代）](../../adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md) 旧方案将领域状态绑定在底层 CLI `--conversation` / `--resume` 聊天历史上，而提示词又重复塞入 `<findings_ledger>` 与全量 `<net_diff>`，导致第 16 轮单次飙至 **`244k in / 45k out`**；更严重的是 `gemini-4-carbon-high` 仅做报告归并去重（可见 JSON 仅 `14.1 KB ≈ 3.5k tok`）却空想了 `~28k` 隐藏思考 Token，串行干等 **`388.7s`**。
-3. **重型透镜重复拉起与无约束工具轮次放大**：`4` 篇未固定 `Spec` + Go 代码超 `128 KiB` 将 `defer_arch_to_holistic` 单向锁死为 `false`，迫使后续每个纯代码小批重复串行拉起 Carbon `architecture`（`330～502s`/次）与完整 `/tmp/cr-verify-*` 沙箱 `verification`（`98～106s`/次）；同时纯文档批次仍在运行纯代码透镜（`correctness` + `simplification` 在 `sess_20261225_03` Round 1 白耗 **`261k` Tokens**），且常规只读透镜允许 `5` 轮工具探索导致 `10～17 KB` 提示词放大 **`34x～66x`**（如 `r5 correctness` 仅 `10.5 KiB` Prompt 却消耗 `178,457` input tokens）。
+2. **主审 `--resume` 二次方历史重放与高价过度思考**：`lead_reviewer` 全历史独占 **`8.76M` Tokens（`32.8%`）**（在 `c44c50a..0fd065c` 中占 **`36.9%`**，单次均值 `118k in / 31k out`）。[ADR-0002（已由 ADR-0009 替代）](../../adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md) 旧方案将领域状态绑定在底层 CLI `--conversation` / `--resume` 聊天历史上，而提示词又重复塞入 `<findings_ledger>` 与全量 `<net_diff>`，导致第 16 轮单次飙至 **`244k in / 45k out`**；更严重的是 `gemini-4-carbon-high` 仅做报告归并去重（可见 JSON 仅 `14.1 KB ≈ 3.5k tok`）却空想了 `~28k` 隐藏思考 Token，串行干等 **`388.7s`**。
+3. **重型透镜重复拉起与无约束工具轮次放大**：`4` 篇未固定 `Spec` + Go 代码超 `128 KiB` 将 `defer_arch_to_holistic` 单向锁死为 `false`，迫使后续每个纯代码小批重复串行拉起 Carbon `architecture`（`330～502s`/次）与完整 `/tmp/cr-verify-*` 沙箱 `verification`（`98～106s`/次）；同时纯文档批次仍在运行纯代码透镜（`correctness` + `simplification` 在基于 `0fd065c` 的 `Spec 16–17` 变更 Round 1 白耗 **`261k` Tokens**），且常规只读透镜允许 `5` 轮工具探索导致 `10～17 KB` 提示词放大 **`34x～66x`**（如 `r5 correctness` 仅 `10.5 KiB` Prompt 却消耗 `178,457` input tokens）。
 4. **外层 Agent 轮询空转**：缺少内置确定性结构硬护栏，外层 **Author Agent** 被迫每 `45～120s` 定时唤醒重发整段 `100k～200k` 主会话上下文巡检模型路由与异常文件泄露，白白叠加数百万监控 Token。
 
 ## Solution
@@ -121,7 +121,7 @@
 
 以下设想已在本轮 `/grill-with-docs` 中经实测数据与四平面自证伪明确证伪或拒绝，**严禁实施**：
 
-- **为常规透镜构建重型预打包 `Evidence Pack` 与纯 Go Tree-sitter（`gotreesitter`）K-Hop 调用图预切片**：`sess_20261225_03` 同批次实测对照表明，在 `agy` 自带 `~25～30k`/轮底座与 Prompt Cache 下，已全文内联 `69 KB` 的 `architecture`（`86,487 in`）与未内联仅传路径的 `simplification`（`88,556 in`）输入 Token 仅差 **`2.3%`**（Batch 1 中未内联 `correctness` `118,327 in` 甚至低于已内联 `architecture` `122,101 in`），预塞未用外围代码反而浪费未缓存首轮 Token。
+- **为常规透镜构建重型预打包 `Evidence Pack` 与纯 Go Tree-sitter（`gotreesitter`）K-Hop 调用图预切片**：基于 `0fd065c` 的 `Spec 16–17` 变更同批次实测对照表明，在 `agy` 自带 `~25～30k`/轮底座与 Prompt Cache 下，已全文内联 `69 KB` 的 `architecture`（`86,487 in`）与未内联仅传路径的 `simplification`（`88,556 in`）输入 Token 仅差 **`2.3%`**（Batch 1 中未内联 `correctness` `118,327 in` 甚至低于已内联 `architecture` `122,101 in`），预塞未用外围代码反而浪费未缓存首轮 Token。
 - **合并 `standards + simplification` 为单进程（修订 `ADR-0007`）**：在 `concurrency: 10` 并行池下墙钟收益为 **`0s`**，在 `54` 文件基准上相对 `~9.0M` 基线仅多省 **`1.8%` Token**，却将“捍卫规范红线（`Blocking`）”与“激进删减包装（`Advisory`）”两种相反指令极性混入同一窗口并破坏透镜级故障隔离与 `cr stats` 归因。
 - **新增 `--effort` 配置键或将 Helium 透镜降为 `gemini-helium-medium`**：实测 `agy models` 推理强度已编码于模型名中（新增键会产生 `2×2` 冗余冲突）；实测 `standards`/`simplification` 隐藏思考仅 `~9.5k` tokens，切 `medium` 在代码 PR 并行池上墙钟省 **`0s`**、整场 Token 仅省 **`~1.5%～2.1%`**。
 - **靠自由 Markdown 哨兵行（如 `CR_LENS_VERDICT: CLEAN`）跳过 `Lead Reviewer`**：外部挂载原生 `SKILL.md` 不认识私有哨兵，存在严重假绿漏报风险。

@@ -13,6 +13,7 @@ import (
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/reviewer"
 	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
@@ -229,33 +230,41 @@ func runStandardStartFlow(
 	budgetExceeded := res.BudgetExceeded || (cfg.MaxInputTokens > 0 && res.TotalInputTokens > cfg.MaxInputTokens)
 	endedAt := nowFn().UTC()
 
+	resolvedSpecPaths := EffectiveResolvedSpecPaths(res.ResolvedSpecPath, res.ResolvedSpecPaths)
+	resolvedSpecPath := res.ResolvedSpecPath
+	if resolvedSpecPath == "" && len(resolvedSpecPaths) > 0 {
+		resolvedSpecPath = resolvedSpecPaths[0]
+	}
 	state := &State{
-		SchemaVersion:         protocol.SchemaVersion,
-		SessionID:             sessionID,
-		SessionStatus:         status,
-		ExitCode:              exitCode,
-		Round:                 1,
-		BaseRef:               baseRef,
-		BaseTreeSHA:           baseTreeSHA,
-		TreeSHA:               snap.TreeSHA,
-		RoundTreeSHAs:         []string{snap.TreeSHA},
-		Round1NetLines:        diff.TotalChangedLines(),
-		CumulativeDeltaLines:  0,
-		FinalCheckDone:        false,
-		EmptyDiff:             false,
-		ResolvedSpecPath:      res.ResolvedSpecPath,
-		NoExecVerify:          opts.NoExecVerify,
-		Findings:              findings,
-		SuppressedByPrecedent: res.Output.SuppressedByPrecedent,
-		CandidatePrecedents:   []protocol.CandidatePrecedent{},
-		LensRuns:              res.LensRuns,
-		Warnings:              warnings,
-		SkippedFiles:          snap.SkippedFiles,
-		NextFindingSeq:        nextSeq,
-		NextActionHint:        hint,
-		CumulativeInputTokens: res.TotalInputTokens,
-		CreatedAt:             now,
-		UpdatedAt:             endedAt,
+		SchemaVersion:           protocol.SchemaVersion,
+		SessionID:               sessionID,
+		SessionStatus:           status,
+		ExitCode:                exitCode,
+		Round:                   1,
+		BaseRef:                 baseRef,
+		BaseTreeSHA:             baseTreeSHA,
+		TreeSHA:                 snap.TreeSHA,
+		RoundTreeSHAs:           []string{snap.TreeSHA},
+		Round1NetLines:          diff.TotalChangedLines(),
+		Round1Files:             diff.ChangedPaths(),
+		FilesChangedAfterRound1: []string{},
+		CumulativeDeltaLines:    0,
+		FinalCheckDone:          false,
+		EmptyDiff:               false,
+		ResolvedSpecPath:        resolvedSpecPath,
+		ResolvedSpecPaths:       resolvedSpecPaths,
+		NoExecVerify:            opts.NoExecVerify,
+		Findings:                findings,
+		SuppressedByPrecedent:   res.Output.SuppressedByPrecedent,
+		CandidatePrecedents:     []protocol.CandidatePrecedent{},
+		LensRuns:                res.LensRuns,
+		Warnings:                warnings,
+		SkippedFiles:            snap.SkippedFiles,
+		NextFindingSeq:          nextSeq,
+		NextActionHint:          hint,
+		CumulativeInputTokens:   res.TotalInputTokens,
+		CreatedAt:               now,
+		UpdatedAt:               endedAt,
 	}
 	if budgetExceeded && (state.SessionStatus != protocol.SessionStatusApproved || res.BudgetExceededCause != "") {
 		applyTokenBudgetEscalation(state, cfg.MaxInputTokens)
@@ -292,7 +301,7 @@ func recordStartTelemetry(
 		DiffAddedLines:            diff.TotalAdded,
 		DiffDeletedLines:          diff.TotalDeleted,
 		SkippedLargeOrBinaryCount: skippedCount,
-		ResolvedSpecFound:         state.ResolvedSpecPath != "",
+		ResolvedSpecFound:         len(EffectiveResolvedSpecPaths(state.ResolvedSpecPath, state.ResolvedSpecPaths)) > 0,
 	})
 	for _, w := range roundWarnings {
 		if w.Code == protocol.WarningSpecSourceNotFound {
@@ -373,6 +382,7 @@ func withLiveUnpromotedWarning(stateRoot *statefs.RepoRoot, repoRoot string, exi
 }
 
 func assignRound1Findings(raw []protocol.LeadNewFinding, startSeq, openRound int) (findings []protocol.Finding, nextSeq int) {
+	raw, _ = reviewer.TrimLeadNewFindingsAdvisories(raw, reviewer.AdvisorySessionCap)
 	findings = make([]protocol.Finding, 0, len(raw))
 	seq := max(1, startSeq)
 	effRound := max(1, openRound)

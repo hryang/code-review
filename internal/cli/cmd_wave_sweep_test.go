@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -98,7 +99,7 @@ func TestWaveSweepSingleRoundShardsPureDocSkipAndBaselineVerify(t *testing.T) {
 		}
 	})
 
-	t.Run("runs single-round shards with pure-doc skips, 1x global lenses, baseline verify, and stateless carbon-medium lead", func(t *testing.T) {
+	t.Run("runs single-round shards with pure-doc skips, 1x global lenses, baseline verify, and stateless heavy-tier lead", func(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
 		seedWaveSweepBaseRepo(t, f)
 		f.WriteConfig("session:\n  shard_max_files: 3\n")
@@ -196,13 +197,13 @@ func TestWaveSweepSingleRoundShardsPureDocSkipAndBaselineVerify(t *testing.T) {
 			t.Errorf("expected excluded_non_design_docs=\"1\" in architecture prompt")
 		}
 
-		// Lead reviewer runs 1x on gemini-4-carbon-medium, Ephemeral=true, ResumeToken="".
+		// Lead reviewer runs 1x on models.heavy (default agy gemini-4-carbon-high), Ephemeral=true, ResumeToken="".
 		leadReqs := sr.RequestsForRole("lead_reviewer")
 		if len(leadReqs) != 1 {
 			t.Fatalf("lead_reviewer calls = %d, want 1", len(leadReqs))
 		}
-		if leadReqs[0].Model != "gemini-4-carbon-medium" {
-			t.Errorf("lead_reviewer model = %q, want gemini-4-carbon-medium", leadReqs[0].Model)
+		if leadReqs[0].Model != "gemini-4-carbon-high" {
+			t.Errorf("lead_reviewer model = %q, want gemini-4-carbon-high", leadReqs[0].Model)
 		}
 		if !leadReqs[0].Ephemeral {
 			t.Errorf("lead_reviewer Ephemeral = false, want true")
@@ -321,7 +322,7 @@ func TestStatelessLeadReviewerFoldingHistoryAndRiskRouting(t *testing.T) {
 
 		startEnv := startTwoFindingSession(t, f, sr)
 
-		// Round 2: fix both; F-002 is architecture -> carbon-medium, omits <net_diff>.
+		// Round 2: fix both; F-002 is architecture -> models.heavy (default carbon-high), omits <net_diff>.
 		f.WriteFile("pkg/alpha/alpha.go", []byte("package alpha\n\nimport \"os/exec\"\n\nfunc Value() int {\n\t_ = exec.Command\n\t// fixed\n\treturn 1\n}\n"))
 		code2, r2Env := replyWithPayload(t, f, sr, startEnv.SessionID, protocol.ReplyPayload{
 			Responses: []protocol.FindingResponse{
@@ -345,7 +346,7 @@ func TestStatelessLeadReviewerFoldingHistoryAndRiskRouting(t *testing.T) {
 			t.Fatalf("expected Round 2 history on F-002, got %+v", r2Env.Findings[1].History)
 		}
 		r2Req := sr.RequestsForRole("lead_reviewer")[1]
-		if r2Req.Model != "gemini-4-carbon-medium" || !r2Req.Ephemeral || r2Req.ResumeToken != "" {
+		if r2Req.Model != "gemini-4-carbon-high" || !r2Req.Ephemeral || r2Req.ResumeToken != "" {
 			t.Fatalf("round 2 lead req mismatch: model=%q ephemeral=%t token=%q", r2Req.Model, r2Req.Ephemeral, r2Req.ResumeToken)
 		}
 		if strings.Contains(r2Req.Prompt, "<net_diff>") {
@@ -421,30 +422,30 @@ func TestStatelessLeadReviewerFoldingHistoryAndRiskRouting(t *testing.T) {
 				wantModel: "gemini-helium-high",
 			},
 			{
-				name: "tier0 doc touch routes to carbon-medium",
+				name: "tier0 doc touch routes to models.heavy",
 				mutate: func(f *testutil.RepoFixture) {
 					f.WriteFile("docs/specs/18-demo/spec.md", []byte("# Spec 18 Demo\n\n## Problem Statement\n\nUPDATED_TIER0\n"))
 				},
-				wantModel: "gemini-4-carbon-medium",
+				wantModel: "gemini-4-carbon-high",
 			},
 			{
-				name: "new arch signal routes to carbon-medium",
+				name: "new arch signal routes to models.heavy",
 				mutate: func(f *testutil.RepoFixture) {
 					f.WriteFile("pkg/beta/beta.go", []byte("package beta\n\ntype Runner interface { Run() int }\n\nfunc Sum(a, b int) int { return a + b }\n"))
 				},
-				wantModel: "gemini-4-carbon-medium",
+				wantModel: "gemini-4-carbon-high",
 			},
 			{
-				name:      "deleting test func routes to carbon-medium",
+				name:      "deleting test func routes to models.heavy",
 				mutate:    func(f *testutil.RepoFixture) { f.WriteFile("pkg/alpha/alpha_test.go", []byte("package alpha\n")) },
-				wantModel: "gemini-4-carbon-medium",
+				wantModel: "gemini-4-carbon-high",
 			},
 			{
-				name: "empirical test hard failure routes to carbon-medium",
+				name: "empirical test hard failure routes to models.heavy",
 				mutate: func(f *testutil.RepoFixture) {
 					f.WriteFile("pkg/beta/beta_test.go", []byte("package beta\n\nimport \"testing\"\n\nfunc TestSum(t *testing.T) { t.Fatal(\"boom\") }\n"))
 				},
-				wantModel: "gemini-4-carbon-medium",
+				wantModel: "gemini-4-carbon-high",
 			},
 			{
 				name: "heavy rewrite final_check routes to carbon-high and includes net_diff",
@@ -533,75 +534,75 @@ func TestLargeScaleConcurrentArchShardsAndLeadChunkedArbitration(t *testing.T) {
 	seedLargeScaleWaveRepo(t, f)
 
 	sr := testutil.NewScriptedRunner()
-	verboseReport := "## Findings\n" + strings.Repeat("Detailed evidence line for scaling test.\n", 850) // ~34 KiB each
+	verboseLines := strings.Repeat("Detailed evidence line for scaling test.\n", 850) // ~34 KiB each
+	verboseReport := "## Findings\n" + verboseLines
+	p00Line := "- [blocking] internal/p00/service.go:10-14 | Missing mutex guard | Evidence: shared mutex evidence | Rule: CODING_STANDARDS.md | Boundary: concurrency\n"
+	p05Line := "- [blocking] internal/p05/service.go:20-24 | Shared cache invalidation | Evidence: shared cache evidence | Rule: CODING_STANDARDS.md | Boundary: cache\n"
+	reports := map[string]string{
+		"architecture":   "## Findings\n" + p00Line + "\n" + verboseLines,
+		"correctness":    "## Findings\n" + p00Line + p05Line + "\n" + verboseLines,
+		"standards":      "## Findings\n" + p00Line + "\n" + verboseLines,
+		"simplification": "## Findings\n" + p05Line + "\n" + verboseLines,
+		"security":       verboseReport,
+		"spec":           verboseReport,
+		"verification":   verboseReport,
+	}
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
 			Result: protocol.RunResult{
-				Output: verboseReport,
+				Output: reports[role],
 				Tokens: protocol.TokenUsage{InputTokens: 1500, OutputTokens: 200},
 			},
 		})
 	}
-	// Combined lens reports > 96 KiB -> chunked into >= 2 map calls each <= 80 KiB.
-	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
-		Result: protocol.RunResult{
-			JSON: []byte(`{
-				"new_findings": [
-					{
-						"lenses": ["standards"],
-						"severity": "advisory",
-						"file": "internal/p00/service.go",
-						"start_line": 10,
-						"end_line": 14,
-						"title": "Missing mutex guard",
-						"summary": "Short summary",
-						"evidence": "evidence from chunk 0",
-						"rule_or_spec_ref": "CODING_STANDARDS.md",
-						"requires_verification": true,
-						"verification_level": "existing_checks"
-					},
-					{
-						"lenses": ["correctness"],
-						"severity": "blocking",
-						"file": "internal/p01/service.go",
-						"start_line": 20,
-						"end_line": 22,
-						"title": "Beta timeout",
-						"summary": "Timeout missing",
-						"evidence": "p01/service.go:20",
-						"rule_or_spec_ref": "",
-						"requires_verification": false,
-						"verification_level": "none"
-					}
-				],
-				"suppressed_by_precedent": []
-			}`),
-		},
-	})
-	sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{
-		Result: protocol.RunResult{
-			JSON: []byte(`{
-				"new_findings": [
-					{
-						"lenses": ["architecture", "correctness"],
-						"severity": "blocking",
-						"file": "internal/p00/service.go",
-						"start_line": 12,
-						"end_line": 16,
-						"title": "missing-mutex-guard!",
-						"summary": "Detailed architectural summary",
-						"evidence": "evidence from chunk 1",
-						"rule_or_spec_ref": "",
-						"requires_verification": true,
-						"verification_level": "new_regression_test"
-					}
-				],
-				"suppressed_by_precedent": []
-			}`),
-		},
-	})
-	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+	// Overlapping candidates from three lenses (p00) and two lenses (p05) must merge
+	// into one cluster each, while the large unstructured reports still force >= 2
+	// <= 64 KiB eff batches so overlapping clusters are never split across batches.
+	p00MergedFinding := map[string]any{
+		"lenses":                []string{"architecture", "correctness", "standards"},
+		"severity":              "blocking",
+		"file":                  "internal/p00/service.go",
+		"start_line":            10,
+		"end_line":              14,
+		"title":                 "Missing mutex guard",
+		"summary":               "Merged across three lens candidates",
+		"evidence":              "shared mutex evidence",
+		"rule_or_spec_ref":      "CODING_STANDARDS.md",
+		"requires_verification": true,
+		"verification_level":    "new_regression_test",
+	}
+	p05MergedFinding := map[string]any{
+		"lenses":                []string{"correctness", "simplification"},
+		"severity":              "blocking",
+		"file":                  "internal/p05/service.go",
+		"start_line":            20,
+		"end_line":              24,
+		"title":                 "Shared cache invalidation",
+		"summary":               "Merged across two lens candidates",
+		"evidence":              "shared cache evidence",
+		"rule_or_spec_ref":      "CODING_STANDARDS.md",
+		"requires_verification": true,
+		"verification_level":    "existing_checks",
+	}
+	sr.OnRoleFunc("lead_reviewer", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
+		findings := make([]map[string]any, 0, 2)
+		if strings.Contains(req.Prompt, `anchor="internal/p00/service.go:10-14"`) {
+			findings = append(findings, p00MergedFinding)
+		}
+		if strings.Contains(req.Prompt, `anchor="internal/p05/service.go:20-24"`) {
+			findings = append(findings, p05MergedFinding)
+		}
+		raw, marshalErr := json.Marshal(map[string]any{
+			"new_findings":            findings,
+			"suppressed_by_precedent": []any{},
+		})
+		if marshalErr != nil {
+			return protocol.RunResult{}, marshalErr
+		}
+		return protocol.RunResult{
+			JSON:   raw,
+			Tokens: protocol.TokenUsage{InputTokens: 1500, OutputTokens: 200},
+		}, nil
 	})
 
 	code, stdout, stderr := runWaveSweepCLI(t, f, sr, "start", "--json")
@@ -657,22 +658,55 @@ func TestLargeScaleConcurrentArchShardsAndLeadChunkedArbitration(t *testing.T) {
 		}
 	}
 
-	// Lead reviewer chunked into >= 2 map calls each <= 80 KiB <lens_reports>.
+	// Lead reviewer clusters normalized candidates into >= 2 batches each <= 64 KiB eff.
 	leadReqs := sr.RequestsForRole("lead_reviewer")
 	if len(leadReqs) < 2 {
 		t.Fatalf("lead_reviewer calls = %d, want >= 2", len(leadReqs))
 	}
+	clustersByAnchor := map[string][]string{
+		`anchor="internal/p00/service.go:10-14"`: nil,
+		`anchor="internal/p05/service.go:20-24"`: nil,
+	}
 	for i, req := range leadReqs {
-		if req.Model != "gemini-4-carbon-medium" {
-			t.Errorf("lead map call %d model = %q, want gemini-4-carbon-medium", i, req.Model)
+		if req.Model != "gemini-4-carbon-high" {
+			t.Errorf("lead map call %d model = %q, want gemini-4-carbon-high", i, req.Model)
 		}
-		_, repPart, ok := strings.Cut(req.Prompt, "<lens_reports>\n")
+		_, clustersPart, ok := strings.Cut(req.Prompt, "<candidate_clusters ")
 		if !ok {
-			t.Fatalf("lead map call %d missing <lens_reports>", i)
+			t.Fatalf("lead map call %d missing <candidate_clusters>", i)
 		}
-		chunk, _, _ := strings.Cut(repPart, "\n</lens_reports>")
-		if len(chunk) > 80*1024 {
-			t.Errorf("lead map call %d <lens_reports> chunk = %d bytes > 80 KiB", i, len(chunk))
+		block := "<candidate_clusters " + clustersPart
+		block, _, _ = strings.Cut(block, "</candidate_clusters>")
+		if len(block) > 64*1024 {
+			t.Errorf("lead map call %d <candidate_clusters> block = %d bytes > 64 KiB", i, len(block))
+		}
+		for _, cluster := range strings.Split(block, "<candidate_cluster ")[1:] {
+			for anchor := range clustersByAnchor {
+				if strings.Contains(cluster, anchor) {
+					clustersByAnchor[anchor] = append(clustersByAnchor[anchor], cluster)
+				}
+			}
+		}
+	}
+	for anchor, want := range map[string]struct {
+		lenses []string
+		count  int
+	}{
+		`anchor="internal/p00/service.go:10-14"`: {lenses: []string{"architecture", "correctness", "standards"}, count: 3},
+		`anchor="internal/p05/service.go:20-24"`: {lenses: []string{"correctness", "simplification"}, count: 2},
+	} {
+		found := clustersByAnchor[anchor]
+		if len(found) != 1 {
+			t.Fatalf("overlapping candidates %s formed %d clusters across batches, want exactly 1 merged cluster", anchor, len(found))
+		}
+		cluster := found[0]
+		if got := strings.Count(cluster, anchor); got < want.count {
+			t.Fatalf("merged cluster %s contains %d candidate anchors, want at least %d:\n%s", anchor, got, want.count, cluster)
+		}
+		for _, lens := range want.lenses {
+			if !strings.Contains(cluster, `lens="`+lens+`"`) {
+				t.Errorf("merged cluster %s missing lens %q:\n%s", anchor, lens, cluster)
+			}
 		}
 	}
 
@@ -681,16 +715,31 @@ func TestLargeScaleConcurrentArchShardsAndLeadChunkedArbitration(t *testing.T) {
 		t.Fatalf("unmarshal envelope: %v", err)
 	}
 	if len(env.Findings) != 2 {
-		t.Fatalf("expected 2 deduplicated findings, got %d: %+v", len(env.Findings), env.Findings)
+		t.Fatalf("expected 2 merged findings, got %d: %+v", len(env.Findings), env.Findings)
 	}
-	merged := env.Findings[0]
-	if merged.ID != "F-001" || merged.Severity != protocol.SeverityBlocking || merged.VerificationLevel != protocol.VerificationLevelNewRegressionTest {
-		t.Fatalf("unexpected merged finding F-001: %+v", merged)
+	byTitle := make(map[string]protocol.Finding, len(env.Findings))
+	for i := range env.Findings {
+		byTitle[env.Findings[i].Title] = env.Findings[i]
 	}
-	wantLenses := `["architecture","correctness","standards"]`
-	gotLenses, _ := json.Marshal(merged.Lenses)
-	if string(gotLenses) != wantLenses {
-		t.Fatalf("merged lenses = %s, want %s", string(gotLenses), wantLenses)
+	for _, tc := range []struct {
+		title      string
+		wantLenses string
+		wantLevel  protocol.VerificationLevel
+	}{
+		{title: "Missing mutex guard", wantLenses: `["architecture","correctness","standards"]`, wantLevel: protocol.VerificationLevelNewRegressionTest},
+		{title: "Shared cache invalidation", wantLenses: `["correctness","simplification"]`, wantLevel: protocol.VerificationLevelExistingChecks},
+	} {
+		finding, ok := byTitle[tc.title]
+		if !ok {
+			t.Fatalf("missing merged finding %q in %+v", tc.title, env.Findings)
+		}
+		if finding.ID == "" || finding.Severity != protocol.SeverityBlocking || finding.VerificationLevel != tc.wantLevel || !finding.RequiresVerification {
+			t.Fatalf("unexpected merged finding %q: %+v", tc.title, finding)
+		}
+		gotLenses, _ := json.Marshal(finding.Lenses)
+		if string(gotLenses) != tc.wantLenses {
+			t.Fatalf("merged lenses for %q = %s, want %s", tc.title, string(gotLenses), tc.wantLenses)
+		}
 	}
 }
 

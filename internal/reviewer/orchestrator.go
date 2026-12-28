@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/pricing"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/replay"
 	"github.com/hryang/code-review/internal/runner"
 	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
@@ -212,26 +214,31 @@ type waveTask struct {
 }
 
 type round1Prep struct {
-	repoRoot          string
-	round             int
-	layout            statefs.Layout
-	stateRoot         *statefs.RepoRoot
-	cfg               config.Config
-	rec               *telemetry.Recorder
-	sessionDir        string
-	canonicalDocs     memory.CanonicalDocs
-	matchedPrecedents []memory.Precedent
-	specDisc          SpecDiscovery
-	manifest          DiffManifest
-	repoCtx           RepoContextSummary
-	shards            []ReviewShard
-	shardPatchPaths   map[int]string
-	treeFS            *snapshot.TreeFS
-	contextCompileMs  int64
-	ckpt              *waveCheckpoint
-	warnings          []protocol.Warning
-	tasks             []waveTask
-	skippedSummaries  []protocol.LensRunSummary
+	repoRoot              string
+	round                 int
+	layout                statefs.Layout
+	stateRoot             *statefs.RepoRoot
+	cfg                   config.Config
+	rec                   *telemetry.Recorder
+	sessionDir            string
+	canonicalDocs         memory.CanonicalDocs
+	allPrecedents         []memory.Precedent
+	matchedPrecedents     []memory.Precedent
+	specDisc              SpecDiscovery
+	manifest              DiffManifest
+	repoCtx               RepoContextSummary
+	shards                []ReviewShard
+	shardPatchPaths       map[int]string
+	treeFS                *snapshot.TreeFS
+	oldTreeFS             *snapshot.TreeFS
+	contextCompileMs      int64
+	ckpt                  *waveCheckpoint
+	replay                *replay.Capture
+	archPlannedShardCount int
+	warnings              []protocol.Warning
+	tasks                 []waveTask
+	skippedSummaries      []protocol.LensRunSummary
+	lensTiers             map[string]string
 }
 
 // StartRound1 resolves lenses and repository context, executes Wave Sweep tasks
@@ -249,6 +256,9 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	if prep.treeFS != nil {
 		defer func() { _ = prep.treeFS.Close() }()
 	}
+	if prep.oldTreeFS != nil {
+		defer func() { _ = prep.oldTreeFS.Close() }()
+	}
 
 	if cbErr := validateWaveCircuitBreakers(prep); cbErr != nil {
 		return protocol.Round1Result{}, cbErr
@@ -258,6 +268,7 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return protocol.Round1Result{}, fmt.Errorf("round 1 canceled: %w", ctxErr)
 	}
+	captureLensReports(prep, prep.round, reports)
 	warnings := slices.Concat(prep.warnings, runWarnings)
 	lensRuns := slices.Concat(prep.skippedSummaries, runSummaries)
 
@@ -266,6 +277,7 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 			LensRuns:            lensRuns,
 			Warnings:            warnings,
 			ResolvedSpecPath:    prep.specDisc.ResolvedSpecPath,
+			ResolvedSpecPaths:   slices.Clone(prep.specDisc.Paths),
 			TotalInputTokens:    waveTokens,
 			BudgetExceeded:      true,
 			BudgetExceededCause: protocol.EscalationReasonTokenBudgetExceeded,
@@ -285,14 +297,15 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	leadExceeded := req.MaxInputTokens > 0 && req.PriorInputTokens+totalTokens > req.MaxInputTokens
 
 	return protocol.Round1Result{
-		Output:           leadOut,
-		LensRuns:         lensRuns,
-		Warnings:         warnings,
-		ResolvedSpecPath: prep.specDisc.ResolvedSpecPath,
-		ResumeToken:      "",
-		TotalInputTokens: totalTokens,
-		ContextCompileMs: prep.contextCompileMs,
-		BudgetExceeded:   leadExceeded,
+		Output:            leadOut,
+		LensRuns:          lensRuns,
+		Warnings:          warnings,
+		ResolvedSpecPath:  prep.specDisc.ResolvedSpecPath,
+		ResolvedSpecPaths: slices.Clone(prep.specDisc.Paths),
+		ResumeToken:       "",
+		TotalInputTokens:  totalTokens,
+		ContextCompileMs:  prep.contextCompileMs,
+		BudgetExceeded:    leadExceeded,
 	}, nil
 }
 
@@ -322,11 +335,32 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 	}
 	matchedPrecedents := matchPrecedentsForReplyRound(allPrecedents, &req)
 
-	replyVerify := o.maybeRunReplyVerification(ctx, rec, &req, &cfg)
+	layout := stateRoot.Layout()
+	readOnlyDirs := existingSessionDirs(&layout, req.SessionID)
+
+	var (
+		replyVerify ReplyVerificationOutcome
+		specOutcome replySpecOutcome
+	)
+	if len(req.SpecRerunPaths) > 0 {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			replyVerify = o.maybeRunReplyVerification(ctx, rec, &req, &cfg)
+		}()
+		go func() {
+			defer wg.Done()
+			specOutcome = o.runReplySpecRerun(ctx, rec, &req, &cfg, crHome, &docs, matchedPrecedents, readOnlyDirs)
+		}()
+		wg.Wait()
+	} else {
+		replyVerify = o.maybeRunReplyVerification(ctx, rec, &req, &cfg)
+	}
 	if replyVerify.Report != "" {
 		req.EmpiricalTestReport = replyVerify.Report
 	}
-	warnings := make([]protocol.Warning, 0, 1)
+	warnings := make([]protocol.Warning, 0, 2)
 	if replyVerify.EnvUnavailable {
 		msg := strings.TrimSpace(replyVerify.Reason)
 		if msg == "" {
@@ -338,22 +372,30 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 			Lens:    lensIDVerification,
 		})
 	}
+	if specOutcome.report != "" {
+		req.SpecRerunReport = specOutcome.report
+	}
+	warnings = append(warnings, specOutcome.warnings...)
 
-	prompt := BuildLeadRound2Prompt(&req, &docs, matchedPrecedents)
-	layout := stateRoot.Layout()
-	readOnlyDirs := existingSessionDirs(&layout, req.SessionID)
+	promptPlan := PlanLeadRound2Prompt(&req, &docs, matchedPrecedents)
+	prompt := promptPlan.Prompt
 
-	leadRunnerName := defaultIfEmpty(cfg.LeadReviewer.Runner, config.DefaultRunner)
-	leadRunner, err := o.runnerFactory(leadRunnerName)
+	tierRoute := selectReplyLeadRoute(&cfg, &req, &docs, &replyVerify)
+	leadRunner, err := o.runnerFactory(tierRoute.Runner)
 	if err != nil {
-		return protocol.ReplyRoundResult{}, fmt.Errorf("init lead reviewer runner %q: %w", leadRunnerName, err)
+		return protocol.ReplyRoundResult{}, fmt.Errorf("init lead reviewer runner %q: %w", tierRoute.Runner, err)
 	}
 	leadTimeout := cfg.LeadReviewer.Timeout.Std()
 	if leadTimeout <= 0 {
 		leadTimeout = config.DefaultLeadTimeout
 	}
 
-	leadModel := selectReplyLeadModel(&cfg, leadRunnerName, &req, &docs, &replyVerify)
+	capture := newReplayCapture(stateRoot, req.SessionID, &cfg, o)
+	label := ""
+	if req.IsFinalCheck {
+		label = "final"
+	}
+	capture.WriteLeadInput(req.Round, label, prompt)
 	schemaRes, err := runner.RunWithSchemaRetry(ctx, leadRunner, protocol.RunRequest{
 		Role:             leadRoleName,
 		WorkDir:          repoRoot,
@@ -362,78 +404,54 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 		Prompt:           prompt,
 		JSONSchema:       LeadRound2JSONSchema,
 		ResumeToken:      "",
-		Model:            leadModel,
+		Model:            tierRoute.Model,
 		Effort:           replyRoundReasoningEffort(&req),
+		MaxTurns:         0,
+		DisableTools:     !promptPlan.EnableTools,
 		Timeout:          leadTimeout,
 		Ephemeral:        true,
 		CleanOrphanRetry: !cfg.Session.KeepRunnerSessions,
 	})
-	o.recordLeadTelemetry(rec, &cfg, req.SessionID, req.Round, leadRunnerName, leadModel, prompt, &schemaRes, err)
+	capture.WriteLeadOutput(req.Round, label, schemaRes.JSON)
+
+	extra := &leadTelemetryExtra{TierReason: tierRoute.Reason}
+	var out protocol.LeadRound2Output
+	var unmarshalErr error
+	if err == nil {
+		unmarshalErr = json.Unmarshal(schemaRes.JSON, &out)
+		if unmarshalErr == nil {
+			filterPendingFindingUpdates(&out, req.Findings)
+			normalizeRound2Output(&out, matchedPrecedents)
+			remaining := max(0, AdvisorySessionCap-CountAdvisoryFindings(req.Findings))
+			var dropped int
+			out.DeltaNewFindings, dropped = TrimLeadDeltaFindingsAdvisories(out.DeltaNewFindings, remaining)
+			extra.AdvisoryDropped = intPtrValue(dropped)
+		}
+	}
+	o.recordLeadTelemetry(rec, &cfg, req.SessionID, req.Round, tierRoute.Runner, tierRoute.Model, prompt, &schemaRes, err, extra)
 	if err != nil {
 		return protocol.ReplyRoundResult{}, fmt.Errorf("lead reviewer round %d failed: %w", req.Round, err)
 	}
-
-	var out protocol.LeadRound2Output
-	if err := json.Unmarshal(schemaRes.JSON, &out); err != nil {
-		return protocol.ReplyRoundResult{}, fmt.Errorf("unmarshal lead reviewer round %d output: %w", req.Round, err)
+	if unmarshalErr != nil {
+		return protocol.ReplyRoundResult{}, fmt.Errorf("unmarshal lead reviewer round %d output: %w", req.Round, unmarshalErr)
 	}
-	normalizeRound2Output(&out, matchedPrecedents)
 	enforceReplyVerificationGates(rec, &req, &replyVerify, &out)
 
+	lensRuns := make([]protocol.LensRunSummary, 0, len(specOutcome.summaries))
+	lensRuns = append(lensRuns, specOutcome.summaries...)
+	totalInputTokens := schemaRes.Tokens.InputTokens + specOutcome.inputTokens
 	return protocol.ReplyRoundResult{
 		Output:           out,
-		LensRuns:         []protocol.LensRunSummary{},
+		LensRuns:         lensRuns,
 		Warnings:         warnings,
+		SpecRerunReport:  specOutcome.report,
 		ResumeToken:      "",
-		TotalInputTokens: schemaRes.Tokens.InputTokens,
-		BudgetExceeded:   req.MaxInputTokens > 0 && req.PriorInputTokens+schemaRes.Tokens.InputTokens > req.MaxInputTokens,
+		TotalInputTokens: totalInputTokens,
+		BudgetExceeded:   req.MaxInputTokens > 0 && req.PriorInputTokens+totalInputTokens > req.MaxInputTokens,
 	}, nil
 }
 
 var deletedTestDeclRE = regexp.MustCompile(`^\s*(?:func\s+Test\w*\s*\(|(?:async\s+)?def\s+test_\w*\s*\(|#\[(?:tokio::|async_std::)?test\b|(?:it|test)\s*\()`)
-
-func selectReplyLeadModel(
-	cfg *config.Config,
-	leadRunnerName string,
-	req *protocol.ReplyRoundRequest,
-	docs *memory.CanonicalDocs,
-	replyVerify *ReplyVerificationOutcome,
-) string {
-	if cfg.LeadReviewer.ModelExplicit || config.CanonicalRunnerName(leadRunnerName) != config.CanonicalRunnerName(config.DefaultRunner) {
-		return cfg.LeadReviewer.Model
-	}
-	if req.IsFinalCheck || hasRebutResponse(req.Responses) {
-		return dynamicTierModel(cfg, leadRunnerName, pricing.TierHeavy, config.LeadModelCarbonHigh)
-	}
-	if hasActiveHeavyFinding(req.Findings, cfg) ||
-		(replyVerify != nil && replyVerify.HardFailure) ||
-		deltaTouchesTier0(req.RepoRoot, req.DeltaDiff) ||
-		deltaHasArchSignals(req.RepoRoot, req.DeltaDiff, docs) ||
-		deltaDeletesTests(req.DeltaDiff) {
-		return dynamicTierModel(cfg, leadRunnerName, pricing.TierHeavy, config.DefaultLeadModel)
-	}
-	return dynamicTierModel(cfg, leadRunnerName, pricing.TierLight, config.DefaultLensModel)
-}
-
-func dynamicTierModel(cfg *config.Config, leadRunnerName, tier, fallback string) string {
-	if cfg == nil {
-		return fallback
-	}
-	tierCfg := cfg.Models.Light
-	if tier == pricing.TierHeavy {
-		tierCfg = cfg.Models.Heavy
-	}
-	if !tierCfg.RunnerExplicit && !tierCfg.ModelExplicit {
-		return fallback
-	}
-	if config.CanonicalRunnerName(tierCfg.Runner) != config.CanonicalRunnerName(leadRunnerName) {
-		return fallback
-	}
-	if strings.TrimSpace(tierCfg.Model) == "" {
-		return fallback
-	}
-	return tierCfg.Model
-}
 
 func hasRebutResponse(responses []protocol.FindingResponse) bool {
 	for i := range responses {
@@ -447,7 +465,7 @@ func hasRebutResponse(responses []protocol.FindingResponse) bool {
 func hasActiveHeavyFinding(findings []protocol.Finding, cfg *config.Config) bool {
 	for i := range findings {
 		finding := &findings[i]
-		if finding.Status.IsClosed() {
+		if finding.Status.IsClosed() || finding.Severity != protocol.SeverityBlocking {
 			continue
 		}
 		for _, lensID := range finding.Lenses {
@@ -502,7 +520,7 @@ func deltaDeletesTests(deltaDiff string) bool {
 			curPath = newP
 			continue
 		}
-		if !diffpack.IsTestCodePath(curPath) || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "+++") {
+		if !diffpack.IsTestCodePath(curPath) || strings.HasPrefix(line, tripleDash) || strings.HasPrefix(line, "+++") {
 			continue
 		}
 		if strings.HasPrefix(line, "-") {
@@ -687,16 +705,19 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 	}()
 	var treeFS *snapshot.TreeFS
 	if looksLikeGitObjectSHA(req.TreeSHA) {
-		opened, openErr := snapshot.OpenTreeFS(ctx, repoRoot, req.TreeSHA)
-		if openErr != nil {
-			return nil, fmt.Errorf("open snapshot TreeFS for %s: %w", req.TreeSHA, openErr)
+		treeFS, err = openRound1TreeFS(ctx, repoRoot, req.TreeSHA)
+		if err != nil {
+			return nil, err
 		}
-		treeFS = opened
 	}
+	oldTreeFS := openRound1OldTreeFS(ctx, repoRoot, req.BaseTreeSHA, req.TreeSHA)
 	closeTreeOnErr := true
 	defer func() {
 		if closeTreeOnErr && treeFS != nil {
 			_ = treeFS.Close()
+		}
+		if closeTreeOnErr && oldTreeFS != nil {
+			_ = oldTreeFS.Close()
 		}
 	}()
 
@@ -769,13 +790,14 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 	} else {
 		specSrc = os.DirFS(repoRoot)
 	}
+	populateWaveGlobalHeader(&repoCtx, specSrc)
 	specDocsBlock, omittedSpecDocs, specDocsComplete, specDocsBytes := BuildSpecDocsBlock(specSrc, specDisc.Paths, specModel)
 	repoCtx.SpecDocsBlock = specDocsBlock
 	repoCtx.OmittedSpecDocs = omittedSpecDocs
 	repoCtx.SpecDocsComplete = specDocsComplete
 	repoCtx.SpecDocsBytes = specDocsBytes
 	repoCtx.SpecDocsOmitted = len(omittedSpecDocs)
-	specDiffBody, _, _ := buildInlineShardDiff(req.NetDiff)
+	specDiffBody := buildInlineShardDiff(req.NetDiff)
 	if diffpack.EffectivePromptBytes(specDiffBody) <= inlineCapForModel(specModel) {
 		repoCtx.SpecInlineDiff = specDiffBody
 		repoCtx.SpecDiffComplete = true
@@ -786,6 +808,7 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 	contextCompileMs := elapsedMs(o.now().Sub(compileStart))
 	shardPatchPaths := writeShardPatches(stateRoot, &layout, req.SessionID, shards, patchPath)
 	ckpt := openWaveCheckpoint(stateRoot, req.TreeSHA, req.BaseTreeSHA, allPrecedents, &cfg, req.NoCache)
+	capture := newReplayCapture(stateRoot, req.SessionID, &cfg, o)
 
 	prep := &round1Prep{
 		repoRoot:          repoRoot,
@@ -796,6 +819,7 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 		rec:               rec,
 		sessionDir:        sessionDir,
 		canonicalDocs:     docs,
+		allPrecedents:     allPrecedents,
 		matchedPrecedents: matched,
 		specDisc:          specDisc,
 		manifest:          manifest,
@@ -803,14 +827,36 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 		shards:            shards,
 		shardPatchPaths:   shardPatchPaths,
 		treeFS:            treeFS,
+		oldTreeFS:         oldTreeFS,
 		contextCompileMs:  contextCompileMs,
 		ckpt:              ckpt,
+		replay:            capture,
 		warnings:          warnings,
+		lensTiers:         resolvedLensTierMap(lenses),
 	}
 	prep.tasks, prep.skippedSummaries = o.buildWaveTasks(prep, req, lenses, specDisc.Found, archAnalysis.Active)
 	closeOnErr = false
 	closeTreeOnErr = false
 	return prep, nil
+}
+
+func openRound1TreeFS(ctx context.Context, repoRoot, treeSHA string) (*snapshot.TreeFS, error) {
+	opened, err := snapshot.OpenTreeFS(ctx, repoRoot, treeSHA)
+	if err != nil {
+		return nil, fmt.Errorf("open snapshot TreeFS for %s: %w", treeSHA, err)
+	}
+	return opened, nil
+}
+
+func openRound1OldTreeFS(ctx context.Context, repoRoot, baseTreeSHA, treeSHA string) *snapshot.TreeFS {
+	if !looksLikeGitObjectSHA(baseTreeSHA) || strings.TrimSpace(baseTreeSHA) == strings.TrimSpace(treeSHA) {
+		return nil
+	}
+	opened, err := snapshot.OpenTreeFS(ctx, repoRoot, baseTreeSHA)
+	if err != nil {
+		return nil
+	}
+	return opened
 }
 
 func writeShardPatches(stateRoot *statefs.RepoRoot, layout *statefs.Layout, sessionID string, shards []ReviewShard, fallbackPatchPath string) map[int]string {
@@ -875,6 +921,7 @@ func (o *Orchestrator) buildWaveTasks(
 			}
 			if l.ID == lensIDArchitecture {
 				archCtxs := buildArchShardContextsForModel(prep, l.Model)
+				prep.archPlannedShardCount = len(archCtxs)
 				for k := range archCtxs {
 					ctxCopy := archCtxs[k]
 					tasks = append(tasks, waveTask{lens: l, repoCtx: &ctxCopy})
@@ -1244,6 +1291,7 @@ func (o *Orchestrator) executeNativeCmdLens(
 		PromptBytes:         int64(len(prompt)),
 		OutputBytes:         int64(len(res.Output)),
 	}
+	applyPromptTelemetry(payload, prompt)
 	fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, cmdName, l.Model, res.Tokens))
 	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
 	return lensExecResult{
@@ -1310,7 +1358,7 @@ func (o *Orchestrator) executeSkillLens(
 	}
 	if err != nil {
 		if o.canRetryArchZeroTool(ctx, req, repoCtx, l, timeout, err) {
-			return o.executeArchZeroToolRetry(ctx, req, prep, r, l, readOnlyDirs, prompt, runnerName, dur, timeout, err)
+			return o.executeArchZeroToolRetry(ctx, req, prep, r, l, repoCtx, readOnlyDirs, prompt, runnerName, dur, timeout, maxTurns, res.Tokens, err)
 		}
 		if o.canRetryMaxTurns(ctx, l, err) {
 			return o.executeMaxTurnsZeroToolRetry(ctx, req, prep, r, l, readOnlyDirs, prompt, runnerName, dur, timeout, maxTurns, res.Tokens, repoCtx, err)
@@ -1335,6 +1383,7 @@ func (o *Orchestrator) executeSkillLens(
 		MaxTurns:            intPtrIfPositive(maxTurns),
 	}
 	applyPackTelemetry(payload, l, repoCtx)
+	applyPromptTelemetry(payload, prompt)
 	fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, runnerName, l.Model, res.Tokens))
 	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
 	return lensExecResult{
@@ -1426,60 +1475,230 @@ func (o *Orchestrator) runLeadRound1(
 	reports []LensReport,
 	lensRuns []protocol.LensRunSummary,
 ) (protocol.LeadRound1Output, int64, error) {
-	leadRunnerName := defaultIfEmpty(prep.cfg.LeadReviewer.Runner, config.DefaultRunner)
-	leadRunner, err := o.runnerFactory(leadRunnerName)
-	if err != nil {
-		return protocol.LeadRound1Output{}, 0, fmt.Errorf("init lead reviewer runner %q: %w", leadRunnerName, err)
-	}
 	leadTimeout := prep.cfg.LeadReviewer.Timeout.Std()
 	if leadTimeout <= 0 {
 		leadTimeout = config.DefaultLeadTimeout
 	}
 	readOnlyDirs := existingSessionDirs(&prep.layout, req.SessionID)
-	chunks := chunkLensReports(reports)
-	if len(chunks) == 1 {
-		return o.invokeLeadRound1Chunk(ctx, leadRunner, leadRunnerName, leadTimeout, readOnlyDirs, req, prep, chunks[0], lensRuns)
+	prepass := o.leadPrepassForRound1(req, prep, reports)
+	prepass.Round = prep.round
+	if prep.replay != nil {
+		prep.replay.WriteCandidateClusters(prep.round, prepass.Snapshot())
 	}
+	batchClusters := leadBatchClusterGroups(&prepass)
+	if len(batchClusters) == 0 {
+		batchClusters = [][]CandidateCluster{{}}
+	}
+	outcomes := o.invokeLeadRound1Batches(ctx, leadTimeout, readOnlyDirs, req, prep, batchClusters, reports, lensRuns)
 
-	outputs := make([]protocol.LeadRound1Output, len(chunks))
-	tokens := make([]int64, len(chunks))
-	errs := make([]error, len(chunks))
+	outputs := make([]protocol.LeadRound1Output, len(outcomes))
+	var totalTokens int64
+	var firstErr error
+	firstSuccess := -1
+	for i := range outcomes {
+		outcome := &outcomes[i]
+		outputs[i] = outcome.output
+		totalTokens += outcome.tokens
+		switch {
+		case outcome.runErr != nil && firstErr == nil:
+			firstErr = fmt.Errorf("lead reviewer round %d failed: %w", prep.round, outcome.runErr)
+		case outcome.unmarshalErr != nil && firstErr == nil:
+			firstErr = fmt.Errorf("unmarshal lead reviewer round %d output: %w", prep.round, outcome.unmarshalErr)
+		}
+		if outcome.runErr == nil && outcome.unmarshalErr == nil && firstSuccess < 0 {
+			firstSuccess = i
+		}
+	}
+	merged := mergeLeadRound1Outputs(outputs)
+	var dropped int
+	merged.NewFindings, dropped = TrimLeadNewFindingsAdvisories(merged.NewFindings, AdvisorySessionCap)
+	mergedCount := 0
+	for i := range outcomes {
+		if outcomes[i].runErr == nil && outcomes[i].unmarshalErr == nil {
+			mergedCount += len(outcomes[i].output.NewFindings)
+		}
+	}
+	o.recordLeadRound1Telemetry(req, prep, outcomes, &prepass, mergedCount, dropped, firstSuccess)
+	if firstErr != nil {
+		return protocol.LeadRound1Output{}, totalTokens, firstErr
+	}
+	return merged, totalTokens, nil
+}
+
+func (o *Orchestrator) invokeLeadRound1Batches(
+	ctx context.Context,
+	leadTimeout time.Duration,
+	readOnlyDirs []string,
+	req *protocol.Round1Request,
+	prep *round1Prep,
+	batchClusters [][]CandidateCluster,
+	reports []LensReport,
+	lensRuns []protocol.LensRunSummary,
+) []leadRound1ChunkOutcome {
+	routes := make([]leadRoute, len(batchClusters))
+	designDocs := prep.repoCtx.Architecture.ModifiedDesignDocs
+	for i := range batchClusters {
+		routes[i] = selectRound1LeadRoute(&prep.cfg, batchClusters[i], designDocs)
+	}
+	runBatch := func(idx int, label string, batchIndex, batchTotal int) leadRound1ChunkOutcome {
+		route := routes[idx]
+		leadRunner, err := o.runnerFactory(route.Runner)
+		if err != nil {
+			return leadRound1ChunkOutcome{
+				runErr:     fmt.Errorf("init lead reviewer runner %q: %w", route.Runner, err),
+				runnerName: route.Runner,
+				model:      route.Model,
+				reason:     route.Reason,
+			}
+		}
+		return o.invokeLeadRound1Chunk(ctx, leadRunner, route, leadTimeout, readOnlyDirs, req, prep, batchClusters[idx], reports, lensRuns, label, batchIndex, batchTotal)
+	}
+	outcomes := make([]leadRound1ChunkOutcome, len(batchClusters))
+	if len(batchClusters) == 1 {
+		outcomes[0] = runBatch(0, "", 1, 1)
+		return outcomes
+	}
 	concurrency := max(1, prep.cfg.Concurrency)
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
-	for i := range chunks {
+	for i := range batchClusters {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			outputs[idx], tokens[idx], errs[idx] = o.invokeLeadRound1Chunk(ctx, leadRunner, leadRunnerName, leadTimeout, readOnlyDirs, req, prep, chunks[idx], lensRuns)
+			outcomes[idx] = runBatch(idx, strconv.Itoa(idx+1), idx+1, len(batchClusters))
 		}(i)
 	}
 	wg.Wait()
-	var totalTokens int64
-	for _, t := range tokens {
-		totalTokens += t
-	}
-	for _, chunkErr := range errs {
-		if chunkErr != nil {
-			return protocol.LeadRound1Output{}, totalTokens, chunkErr
-		}
-	}
-	return mergeLeadRound1Outputs(outputs), totalTokens, nil
+	return outcomes
 }
 
-func (o *Orchestrator) invokeLeadRound1Chunk(
+func (o *Orchestrator) recordLeadRound1Telemetry(
+	req *protocol.Round1Request,
+	prep *round1Prep,
+	outcomes []leadRound1ChunkOutcome,
+	prepass *LeadPrepassResult,
+	mergedCount, dropped, firstSuccess int,
+) {
+	for i := range outcomes {
+		outcome := &outcomes[i]
+		extra := &leadTelemetryExtra{
+			TierReason:      outcome.reason,
+			RawCandidates:   intPtrValue(prepass.Funnel.RawCandidates),
+			ValidCandidates: intPtrValue(prepass.Funnel.ValidCandidates),
+			Clusters:        intPtrValue(prepass.Funnel.Clusters),
+			MergedFindings:  intPtrValue(mergedCount),
+		}
+		if outcome.runErr == nil && outcome.unmarshalErr == nil {
+			extra.AdvisoryDropped = intPtrValue(0)
+			if i == firstSuccess {
+				extra.AdvisoryDropped = intPtrValue(dropped)
+			}
+		}
+		o.recordLeadTelemetry(prep.rec, &prep.cfg, req.SessionID, prep.round, outcome.runnerName, outcome.model, outcome.prompt, &outcome.schemaRes, outcome.runErr, extra)
+	}
+}
+
+func (*Orchestrator) leadPrepassForRound1(req *protocol.Round1Request, prep *round1Prep, reports []LensReport) LeadPrepassResult {
+	var opts LeadPrepassOptions
+	if req != nil {
+		opts.NetDiff = req.NetDiff
+	}
+	if prep != nil {
+		applyLeadPrepassPrep(&opts, prep, reports)
+	}
+	return RunLeadPrepass(reports, &opts)
+}
+
+func resolvedLensTierMap(lenses []lens.ResolvedLens) map[string]string {
+	tiers := make(map[string]string, len(lenses))
+	for i := range lenses {
+		l := &lenses[i]
+		tiers[l.ID] = config.LensTier(l.ID, l.Tier)
+	}
+	return tiers
+}
+
+func applyLeadPrepassPrep(opts *LeadPrepassOptions, prep *round1Prep, reports []LensReport) {
+	if prep.treeFS != nil {
+		opts.TreeFS = prep.treeFS
+	} else if prep.repoRoot != "" {
+		opts.TreeFS = os.DirFS(prep.repoRoot)
+	}
+	if prep.oldTreeFS != nil {
+		opts.OldTreeFS = prep.oldTreeFS
+	}
+	opts.Precedents = prep.allPrecedents
+	opts.DesignDocs = prep.repoCtx.Architecture.ModifiedDesignDocs
+	opts.LensTiers = leadPrepassLensTiers(prep, reports)
+}
+
+func leadPrepassLensTiers(prep *round1Prep, reports []LensReport) map[string]string {
+	tiers := make(map[string]string, len(reports))
+	for i := range reports {
+		id := reports[i].LensID
+		tier := config.LensTier(id, "")
+		if resolvedTier, ok := prep.lensTiers[id]; ok && strings.TrimSpace(resolvedTier) != "" {
+			tier = resolvedTier
+		} else if lensCfg, ok := prep.cfg.Lenses[id]; ok {
+			tier = config.LensTier(id, lensCfg.Tier)
+		}
+		tiers[id] = tier
+	}
+	return tiers
+}
+
+func leadBatchClusterGroups(prepass *LeadPrepassResult) [][]CandidateCluster {
+	if prepass == nil || len(prepass.Clusters) == 0 || len(prepass.Batches) == 0 {
+		return nil
+	}
+	byID := make(map[string]*CandidateCluster, len(prepass.Clusters))
+	for i := range prepass.Clusters {
+		byID[prepass.Clusters[i].ClusterID] = &prepass.Clusters[i]
+	}
+	groups := make([][]CandidateCluster, 0, len(prepass.Batches))
+	for i := range prepass.Batches {
+		batch := &prepass.Batches[i]
+		group := make([]CandidateCluster, 0, len(batch.ClusterIDs))
+		for _, id := range batch.ClusterIDs {
+			if cluster, ok := byID[id]; ok {
+				group = append(group, *cluster)
+			}
+		}
+		if len(group) > 0 {
+			groups = append(groups, group)
+		}
+	}
+	return groups
+}
+
+type leadRound1ChunkOutcome struct {
+	output       protocol.LeadRound1Output
+	tokens       int64
+	runErr       error
+	unmarshalErr error
+	schemaRes    runner.SchemaRunResult
+	prompt       string
+	runnerName   string
+	model        string
+	reason       string
+}
+
+func (*Orchestrator) invokeLeadRound1Chunk(
 	ctx context.Context,
 	leadRunner protocol.Runner,
-	leadRunnerName string,
+	route leadRoute,
 	leadTimeout time.Duration,
 	readOnlyDirs []string,
 	req *protocol.Round1Request,
 	prep *round1Prep,
+	clusters []CandidateCluster,
 	reports []LensReport,
 	lensRuns []protocol.LensRunSummary,
-) (protocol.LeadRound1Output, int64, error) {
+	label string,
+	batchIndex, batchTotal int,
+) leadRound1ChunkOutcome {
 	prompt := BuildLeadRound1Prompt(&LeadRound1PromptInput{
 		BaseRef:            req.BaseRef,
 		TreeSHA:            req.TreeSHA,
@@ -1491,8 +1710,12 @@ func (o *Orchestrator) invokeLeadRound1Chunk(
 		CanonicalDocs:      prep.canonicalDocs,
 		Precedents:         prep.matchedPrecedents,
 		Reports:            reports,
+		Clusters:           clusters,
+		BatchIndex:         batchIndex,
+		BatchTotal:         batchTotal,
 		LensRuns:           lensRuns,
 	})
+	prep.replay.WriteLeadInput(prep.round, label, prompt)
 	schemaRes, err := runner.RunWithSchemaRetry(ctx, leadRunner, protocol.RunRequest{
 		Role:             leadRoleName,
 		WorkDir:          prep.repoRoot,
@@ -1500,23 +1723,34 @@ func (o *Orchestrator) invokeLeadRound1Chunk(
 		ReadOnlyDirs:     readOnlyDirs,
 		Prompt:           prompt,
 		JSONSchema:       LeadRound1JSONSchema,
-		Model:            prep.cfg.LeadReviewer.Model,
+		Model:            route.Model,
 		Effort:           protocol.ReasoningEffortMedium,
+		MaxTurns:         0,
+		DisableTools:     true,
 		Timeout:          leadTimeout,
 		Ephemeral:        true,
 		CleanOrphanRetry: !prep.cfg.Session.KeepRunnerSessions,
 	})
-	o.recordLeadTelemetry(prep.rec, &prep.cfg, req.SessionID, prep.round, leadRunnerName, prep.cfg.LeadReviewer.Model, prompt, &schemaRes, err)
-	if err != nil {
-		return protocol.LeadRound1Output{}, schemaRes.Tokens.InputTokens, fmt.Errorf("lead reviewer round %d failed: %w", prep.round, err)
-	}
+	prep.replay.WriteLeadOutput(prep.round, label, schemaRes.JSON)
 
-	var out protocol.LeadRound1Output
-	if err := json.Unmarshal(schemaRes.JSON, &out); err != nil {
-		return protocol.LeadRound1Output{}, schemaRes.Tokens.InputTokens, fmt.Errorf("unmarshal lead reviewer round %d output: %w", prep.round, err)
+	outcome := leadRound1ChunkOutcome{
+		tokens:     schemaRes.Tokens.InputTokens,
+		runErr:     err,
+		schemaRes:  schemaRes,
+		prompt:     prompt,
+		runnerName: route.Runner,
+		model:      route.Model,
+		reason:     route.Reason,
 	}
-	normalizeRound1Output(&out, prep.matchedPrecedents)
-	return out, schemaRes.Tokens.InputTokens, nil
+	if err != nil {
+		return outcome
+	}
+	if unmarshalErr := json.Unmarshal(schemaRes.JSON, &outcome.output); unmarshalErr != nil {
+		outcome.unmarshalErr = unmarshalErr
+		return outcome
+	}
+	normalizeRound1Output(&outcome.output, prep.matchedPrecedents)
+	return outcome
 }
 
 func buildAmplificationWarning(lensID, prompt string, inputTokens int64) *protocol.Warning {
@@ -1531,6 +1765,15 @@ func buildAmplificationWarning(lensID, prompt string, inputTokens int64) *protoc
 	}
 }
 
+type leadTelemetryExtra struct {
+	MergedFindings  *int
+	RawCandidates   *int
+	ValidCandidates *int
+	Clusters        *int
+	AdvisoryDropped *int
+	TierReason      string
+}
+
 func (*Orchestrator) recordLeadTelemetry(
 	rec *telemetry.Recorder,
 	cfg *config.Config,
@@ -1539,6 +1782,7 @@ func (*Orchestrator) recordLeadTelemetry(
 	runnerName, model, prompt string,
 	res *runner.SchemaRunResult,
 	err error,
+	extra *leadTelemetryExtra,
 ) {
 	var safe runner.SchemaRunResult
 	if res != nil {
@@ -1572,9 +1816,42 @@ func (*Orchestrator) recordLeadTelemetry(
 		PromptBytes:     int64(len(prompt)),
 		OutputBytes:     int64(len(safe.JSON)),
 	}
+	if extra != nil {
+		payload.LeadRawCandidates = extra.RawCandidates
+		payload.LeadValidCandidates = extra.ValidCandidates
+		payload.LeadClusters = extra.Clusters
+		payload.LeadMergedFindings = extra.MergedFindings
+		payload.LeadAdvisoryDropped = extra.AdvisoryDropped
+		payload.LeadTierReason = extra.TierReason
+	}
+	applyPromptTelemetry(payload, prompt)
 	tokens := finalizeInvocationTokens(cfg, leadRoleName, runnerName, model, safe.Tokens)
 	fillTokenTelemetry(payload, tokens)
 	rec.RecordRunnerInvocation(sessionID, round, payload)
+}
+
+func newReplayCapture(stateRoot *statefs.RepoRoot, sessionID string, cfg *config.Config, o *Orchestrator) *replay.Capture {
+	enabled := replay.EnvEnabled() && !o.noTelemetry && cfg != nil && cfg.Telemetry.Enabled
+	return replay.NewCapture(stateRoot, sessionID, enabled, o.stderr, o.now)
+}
+
+func captureLensReports(prep *round1Prep, round int, reports []LensReport) {
+	if prep == nil || prep.replay == nil || len(reports) == 0 {
+		return
+	}
+	captured := make([]replay.LensReport, 0, len(reports))
+	for i := range reports {
+		rep := &reports[i]
+		captured = append(captured, replay.LensReport{
+			SchemaVersion:   protocol.SchemaVersion,
+			Round:           round,
+			LensID:          rep.LensID,
+			Source:          string(rep.Source),
+			Report:          rep.Report,
+			UnverifiedRetry: rep.UnverifiedRetry,
+		})
+	}
+	prep.replay.WriteLensReports(round, captured)
 }
 
 func (o *Orchestrator) openStateRoot(ctx context.Context, repoRoot string) (string, *statefs.RepoRoot, error) {
@@ -1682,6 +1959,8 @@ func normalizeRound1Output(out *protocol.LeadRound1Output, precedents []memory.P
 		if f.Lenses == nil {
 			f.Lenses = []string{}
 		}
+		f.Title = normalizeLeadFindingTitle(f.Title)
+		f.Summary = normalizeLeadFindingSummary(f.Summary)
 		f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
 	}
 	applyRound1PrecedentSuppressions(out, precedents)
@@ -1702,9 +1981,34 @@ func normalizeRound2Output(out *protocol.LeadRound2Output, precedents []memory.P
 		if f.Lenses == nil {
 			f.Lenses = []string{}
 		}
+		f.Title = normalizeLeadFindingTitle(f.Title)
+		f.Summary = normalizeLeadFindingSummary(f.Summary)
 		f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
 	}
 	applyRound2PrecedentSuppressions(out, precedents)
+}
+
+// filterPendingFindingUpdates keeps finding_updates restricted to this round's
+// pending blocking Findings (open or partial).
+func filterPendingFindingUpdates(out *protocol.LeadRound2Output, findings []protocol.Finding) {
+	if out == nil || len(out.FindingUpdates) == 0 {
+		return
+	}
+	pending := make(map[string]bool, len(findings))
+	for i := range findings {
+		f := &findings[i]
+		if f.Severity == protocol.SeverityBlocking &&
+			(f.Status == protocol.FindingStatusOpen || f.Status == protocol.FindingStatusPartial) {
+			pending[f.ID] = true
+		}
+	}
+	kept := make([]protocol.LeadFindingUpdate, 0, len(out.FindingUpdates))
+	for i := range out.FindingUpdates {
+		if pending[out.FindingUpdates[i].FindingID] {
+			kept = append(kept, out.FindingUpdates[i])
+		}
+	}
+	out.FindingUpdates = kept
 }
 
 func existingSessionDirs(layout *statefs.Layout, sessionID string) []string {

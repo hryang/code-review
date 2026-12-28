@@ -55,7 +55,7 @@ func (*Orchestrator) canRetryArchZeroTool(
 	if l.ID != lensIDArchitecture || !isTimeoutErr(runErr) {
 		return false
 	}
-	return repoCtx.ArchPackedDiff != nil && repoCtx.ArchPackedDiff.Complete
+	return true
 }
 
 func (o *Orchestrator) executeArchZeroToolRetry(
@@ -64,19 +64,29 @@ func (o *Orchestrator) executeArchZeroToolRetry(
 	prep *round1Prep,
 	r protocol.Runner,
 	l *lens.ResolvedLens,
+	repoCtx *RepoContextSummary,
 	readOnlyDirs []string,
 	prompt, runnerName string,
 	firstDur, timeout time.Duration,
+	maxTurns int,
+	firstTokens protocol.TokenUsage,
 	firstErr error,
 ) lensExecResult {
 	return o.executeZeroToolRetry(ctx, req, prep, r, l, readOnlyDirs, prompt, runnerName, firstDur, timeout, firstErr, &zeroToolRetryConfig{
-		trigger:       triggerTimeout,
-		firstStatus:   telemetry.RunnerStatusTimeout,
-		firstSkipCode: protocol.WarningLensTimeout,
+		repoCtx:            repoCtx,
+		trigger:            triggerTimeout,
+		firstStatus:        telemetry.RunnerStatusTimeout,
+		firstSkipCode:      protocol.WarningLensTimeout,
+		firstMaxTurns:      maxTurns,
+		firstTokens:        firstTokens,
+		successWarningCode: protocol.WarningLensTimeout,
 		retryPrompt: prompt + "\n<cr_zero_tool_retry_override>\n" +
 			"- ZERO-TOOL TIMEOUT RECOVERY (MANDATORY): Previous multi-turn exploration timed out. Call ZERO tools (do NOT call read_file, search, or any command). " +
-			"Synthesize your complete [P1..P4] Markdown architectural review in a single turn strictly from the inlined <cr_inline_production_diff>, <cr_authority_docs>, package_imports, and the remaining context above.\n" +
+			"Synthesize your complete [P1..P4] single-root-cause Markdown architectural review in a single turn strictly from the inlined <cr_arch_shard_payload>/<cr_inline_production_diff>, <cr_arch_global_skeleton>, <cr_authority_docs>, package_imports, and the remaining context above.\n" +
 			"</cr_zero_tool_retry_override>\n",
+		retryMaxTurns:        maxTurnsZeroToolRetry,
+		disableTools:         true,
+		incompleteReportNote: unverifiedReportNote,
 	})
 }
 
@@ -84,7 +94,7 @@ func (*Orchestrator) canRetryMaxTurns(ctx context.Context, l *lens.ResolvedLens,
 	if ctx.Err() != nil || l == nil || !errors.Is(runErr, runner.ErrMaxTurns) {
 		return false
 	}
-	return l.ID != lensIDArchitecture && l.ID != lensIDVerification
+	return l.ID != lensIDVerification
 }
 
 func (o *Orchestrator) executeMaxTurnsZeroToolRetry(
@@ -147,6 +157,7 @@ func (o *Orchestrator) executeZeroToolRetry(
 	}
 	fillTokenTelemetry(firstPayload, finalizeInvocationTokens(&prep.cfg, l.ID, runnerName, l.Model, cfg.firstTokens))
 	applyPackTelemetry(firstPayload, l, cfg.repoCtx)
+	applyPromptTelemetry(firstPayload, prompt)
 	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, firstPayload)
 
 	start := o.now()
@@ -187,12 +198,14 @@ func (o *Orchestrator) executeZeroToolRetry(
 		}
 		fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, runnerName, l.Model, retryRes.Tokens))
 		applyPackTelemetry(payload, l, cfg.repoCtx)
+		applyPromptTelemetry(payload, cfg.retryPrompt)
 		prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
 		res := lensExecResult{
 			report: &LensReport{
-				LensID: l.ID,
-				Source: l.ResolvedSource,
-				Report: reportText,
+				LensID:          l.ID,
+				Source:          l.ResolvedSource,
+				Report:          reportText,
+				UnverifiedRetry: true,
 			},
 			summary: protocol.LensRunSummary{
 				Lens:           l.ID,
@@ -203,10 +216,14 @@ func (o *Orchestrator) executeZeroToolRetry(
 			inputTokens: cfg.firstTokens.InputTokens + retryRes.Tokens.InputTokens,
 		}
 		if cfg.successWarningCode != "" {
+			message := fmt.Sprintf("lens %q reached max turns and was finalized via zero-tool retry; report is incomplete/unverified", l.ID)
+			if cfg.isTimeoutTrigger() {
+				message = fmt.Sprintf("lens %q timed out and was finalized via zero-tool retry; report is incomplete/unverified", l.ID)
+			}
 			res.warning = &protocol.Warning{
 				Code:    cfg.successWarningCode,
 				Lens:    l.ID,
-				Message: fmt.Sprintf("lens %q reached max turns and was finalized via zero-tool retry; report is incomplete/unverified", l.ID),
+				Message: message,
 			}
 		} else {
 			res.warning = buildAmplificationWarning(l.ID, cfg.retryPrompt, retryRes.Tokens.InputTokens)
@@ -235,6 +252,7 @@ func (o *Orchestrator) executeZeroToolRetry(
 		MaxTurns:            intPtrIfPositive(cfg.retryMaxTurns),
 	}
 	applyPackTelemetry(failurePayload, l, cfg.repoCtx)
+	applyPromptTelemetry(failurePayload, cfg.retryPrompt)
 	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, failurePayload)
 	message := fmt.Sprintf("lens %q timed out (%v) and zero-tool retry %s: %v", l.ID, firstErr, statusStr, retryErr)
 	if !cfg.isTimeoutTrigger() {

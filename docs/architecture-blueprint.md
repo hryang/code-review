@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **载体与命名** | 最新稳定版 **Go 1.27**（`CGO_ENABLED=0` 纯静态单二进制 **`cr`**）+ 版本解耦薄 Stub Skill **`/cr`**（默认与现有 `/code-review` 并存） | [ADR-0001](./adr/0001-cli-engine-with-thin-skill-adapters.md)、[ADR-0006](./adr/0006-go-static-binary-with-decoupled-skill-stub.md) |
 | **进程驱动拓扑** | 本地 Pre-PR 闭环中由当前交互的 **Author Agent** 调用有状态 CLI（`cr start` / `cr reply`）主控循环；评审侧在严格只读的独立子进程中运行 | [ADR-0001](./adr/0001-cli-engine-with-thin-skill-adapters.md)、[ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
-| **多视角组合模型** | 首轮按内部 `64 KiB` **Review Shard** 并发隔离运行只读 **Review Lens**（严格保持 `1 Review Lens = 1 Skill`，默认使用内置 `vendored` 快照；纯文档分片跳过纯代码透镜；全局单实例运行 `spec`、单沙箱 `verification` 与按 `160 KiB` 自适应并发切分的 Carbon `architecture`）；透镜原生产出 Markdown 报告，由**账本驱动的无状态 Lead Reviewer**（Round 1 `gemini-4-carbon-medium`；Round 2..N 按结构化风险在 `gemini-helium-high / gemini-4-carbon-medium / gemini-4-carbon-high` 间动态路由）归一化仲裁并主导第 2..N 轮复核 | [ADR-0009](./adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md)、[ADR-0007](./adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md) |
+| **多视角组合模型** | 首轮按内部 `64 KiB` **Review Shard** 并发隔离运行只读 **Review Lens**（严格保持 `1 Review Lens = 1 Skill`，默认使用内置 `vendored` 快照；纯文档分片跳过纯代码透镜；全局单实例运行 `spec`、单沙箱 `verification` 与按三层前缀对齐同片分片（`160/96/48 KiB` 单次内联、`120/72/36 KiB` 窗口下钳分片）并发执行的 Carbon `architecture`）；透镜原生产出 Markdown 报告，由**账本驱动的无状态 Lead Reviewer**（显式锁定 `lead_reviewer.{runner,model}` 优先；未锁定时跨 Runner 按决策路由 `models.heavy` / `models.light`，Round 1 纯 `light` 簇降档由内部校准常量控制且初值仍用 `models.heavy`）归一化仲裁并主导第 2..N 轮复核 | [ADR-0009](./adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md)、[ADR-0007](./adr/0007-mountable-sota-skill-lenses-with-vendored-baseline.md) |
 | **执行后端与异构互审** | 统一 `Runner` 接口优先封装本机无头只读 Agent CLI（首期原生支持 `agy` 与 `codex`，预留 `claude` 与 HTTP API），支持按角色配置异构模型对抗互审 | [ADR-0005](./adr/0005-agent-cli-runners-over-direct-llm-sdks.md) |
 | **5+ 轮渐进收敛控制** | 私有临时索引（`git write-tree`）无侵入轮次快照；第 2..N 轮执行**增量复核锁定**防“挤牙膏”；以**单点停滞**（而非低总轮数）触发 **Escalation**，辅以 12 轮全局兜底 | [ADR-0004](./adr/0004-author-driven-session-with-delta-scope-lock.md) |
 | **双层领域知识与沉淀** | 正式 Git 追踪文档与确定性检查为唯一真相源；对被审仓库 **100% 物理零写入**，全部运行态与本地判例缓冲池收口至 `~/.cr/`（`CR_HOME`，经 Go 1.27 `*os.Root` + `go/ast` 硬锁）；`unpromoted_precedents` 告警推动固化进正式文档/Linter 后经 `cr learn rm` 清理 | [ADR-0003](./adr/0003-git-tracked-canonical-docs-and-scoped-precedents.md)、[ADR-0008](./adr/0008-strict-repo-read-only-and-user-home-state-dir.md) |
@@ -90,8 +90,8 @@
 | :--- | :--- | :--- |
 | `spec` | `mattpocock/skills` → `code-review` *(Spec 子轴, MIT)* | 四级**全仓广谱规格嗅探**（`--spec` → 同分支随改设计文档 → 全仓任意目录 `*.md` 文件名/Frontmatter/H1 匹配分支或提交引用）；无规格源时跳过并输出 `spec_source_not_found` 显式告警与 `--spec` / `/to-spec` 引导，绝不看代码反推假规格 |
 | `standards` | `mattpocock/skills` → `code-review` *(Standards 子轴, MIT)* | 预注入本仓成文规范、命中路径的 `rule`/`exemption` **Precedent** 与 Linter 清单；违反成文规范/`Precedent` 为 `Blocking`，纯 12 类 Fowler 基线异味定为 `Advisory` |
-| `correctness` | `garrytan/gstack` → `review` *(MIT，含 `--add-dir` 挂载 `checklist.md`，或并挂 `codex review`)* | `<cr_diff_manifest>` 接管范围分析，结合提交/规格意图与命中 `rule` **Precedent** 只读探查上下游调用链与测试缺口 |
-| `simplification` | `DietrichGebert/ponytail` → `ponytail-review` + `ponytail` *(MIT)* | 全栈（前后端）反过度工程只读审计（复用仓内既有代码/后端标准库/前端原生平台能力、拦截无必要新依赖、严守“Lazy, Not Sloppy”安全错误处理底线，服从 `Spec` 需求边界，默认定为 `Advisory`） |
+| `correctness` | `garrytan/gstack` → `review` *(MIT，含 `--add-dir` 挂载 `checklist.md`，或并挂 `codex review`)* | `<cr_diff_manifest>` 接管范围分析，结合提交意图与命中 `rule` **Precedent** 只读探查同分片及 `1-hop` 调用链与测试缺口（按 [ADR-0012](./adr/0012-role-stratified-context-co-located-arch-shards-and-decision-tiered-arbitration.md) 演进方向不再传 `spec_paths`） |
+| `simplification` | `DietrichGebert/ponytail` → `ponytail-review` + `ponytail` *(MIT)* | 全栈（前后端）反过度工程只读审计（复用仓内既有代码/后端标准库/前端原生平台能力、拦截无必要新依赖、严守“Lazy, Not Sloppy”安全错误处理底线，默认定为 `Advisory`；按 [ADR-0012](./adr/0012-role-stratified-context-co-located-arch-shards-and-decision-tiered-arbitration.md) 演进方向移除 `spec_boundary_paths`，采用 `0` 字节指令划界 + **Lead Reviewer** 过滤冲突 `advisory`） |
 | `verification` | `backnotprop/pstack` → `interrogate` + `principle-prove-it-works` *(MIT)* | **隔离快照沙箱动手证伪**：注入 `<cr_test_topology>` 受影响窄测试目标与行为契约，在 `/tmp` `TreeSHA` 副本中跑窄单测、审假断言并写对抗探针证伪（仅真实运行报错存活；支持 `--no-exec-verify` 跳过与 `env_unavailable` 降级） |
 | `security` | `getsentry/skills` → `security-review` *(Apache-2.0，含 `--add-dir` 挂载 `references/**`)* | 注入**项目形态与信任边界摘要**及敏感路径/依赖变更高亮，按语言懒加载参考手册执行 `Source → Sink` 可达性审计 |
 
@@ -101,6 +101,7 @@
   - **优先级铁律**：`本仓显式文档（GLOSSARY / ADR / CODING_STANDARDS）与匹配的 Precedent` **>** `Spec 需求规格` **>** `通用最佳实践与代码异味基线`。
   - **分级准入**：仅违反显式规范/`ADR`/**Precedent**、偏离 `Spec`、高置信度 `correctness` 缺陷、或关键逻辑变更缺失验证可定为 `Blocking`；无本仓规范背书的通用代码异味一律定为 `Advisory`。
   - **放行门禁**：所有 `Blocking` **Finding** 闭环即返回 `APPROVED`；`Advisory` 项随报告透传供 **Author Agent** 斟酌，**永不阻塞放行，也不触发 Escalation**。
+  - **下一阶段优化方向（[ADR-0012](./adr/0012-role-stratified-context-co-located-arch-shards-and-decision-tiered-arbitration.md) / [architecture-and-lead-reviewer-optimization.md](./architecture-and-lead-reviewer-optimization.md)）**：Go 侧预处理规范化、引用校验与按包聚类分批（同一簇永不跨批，废除标题全等合并）；Round 1 **Lead Reviewer** 收口为 `0` 轮工具仲裁；`advisory` 生成即关闭为有上限摘要并移出 Round 2..N 活跃账本；Round 2..N 改为按 **Finding** 组装验证包。
 
 ### 3. 5+ 轮渐进收敛状态机、增量锁定与单点停滞熔断
 
@@ -114,7 +115,7 @@
 
 #### 支撑 5+ 轮健康迭代的三道护栏
 
-1. **增量复核锁定（Delta Scope Lock，防“挤牙膏”）**：第 2..N 轮由基于持久化 `Finding` 账本的**无状态 Lead Reviewer**（折叠已 `fixed` 项为单行回归锚点、无损保留未闭环项原文与 `Round Delta Diff`）复核存量未关闭 **Finding**；**仅允许针对 `Round Delta Diff` 新引入或新暴露的改动行（或 `is_downstream_breakage: true` 的直接下游调用点）新增 `blocking` 或符合高价值准入标准的 `advisory` Finding**，严禁在第一轮已存在且后续未触碰的旧代码行上马后炮追加任何新 **Finding**。
+1. **增量复核锁定（Delta Scope Lock，防“挤牙膏”）**：第 2..N 轮由基于持久化 `Finding` 账本的**无状态 Lead Reviewer**（折叠已 `fixed` 项为单行回归锚点，非终检轮次以逐条待审阻塞 **Finding** 的 `<verification_packet>` 取代整段 `<delta_diff>`，未归属增量 `<= 16 KiB` 附精简摘要、超限截断并开放最多 `1` 轮并行 `Read`）复核存量未关闭 **Finding**；**仅允许针对 `Round Delta Diff` 新引入或新暴露的改动行（或 `is_downstream_breakage: true` 的直接下游调用点）新增 `blocking` 或符合高价值准入标准的 `advisory` Finding**，严禁在第一轮已存在且后续未触碰的旧代码行上马后炮追加任何新 **Finding**（按 [ADR-0012](./adr/0012-role-stratified-context-co-located-arch-shards-and-decision-tiered-arbitration.md) 演进：当 `cr reply` 通过只读 Git 对象检测到已解析 `Spec` 文件（`resolved_spec_paths` 及本轮新触及 `Spec`）的 Blob SHA 在本轮变更时，随 `/tmp/cr-verify-*` 沙箱单测并发重跑 `1` 次 `spec` 透镜［`models.light`］，其 `<spec_rerun_report>` 注入主审；仅当 Go 引擎校验 `delta_new_findings` 引用的 `spec_path:start-end` 与 `<spec_delta_diff>` 变更行区间扩展后的最小 Markdown 标题小节确有交集才豁免增量锁，引用未改旧条款的条目即使 `is_downstream_breakage: true` 仍硬拦截，封堵低改动率 `<= 40%` 下 `Code_final != Spec_final` 的假绿漏洞）。
 2. **重度改写终审校验**：若多轮累计增量修改行数相对首轮 `Net Diff` 超过显著比例（如 `> 40%`），在所有存量 `Blocking` 项清零准备返回 `APPROVED` 前，自动对最终 `Net Diff` 补跑一次轻量终审校验，防止后期大改漏网。
 3. **单点停滞熔断（Per-Finding Stall Breaker）**：只要每轮未关闭 `Blocking` 项在减少或修复有实质推进，会话可持续运行 5～10 轮以上；一旦**同一条 `Finding`** 满足以下任一条件，立即触发 **Escalation** 移交人类：
    - 连续 **2 次** **Rebuttal** 被 **Lead Reviewer** 驳回；
@@ -185,8 +186,9 @@ type RunRequest struct {
 - **`codex` Runner**：调用 `codex exec` 无头只读沙箱与结构化 Schema 输出。
 - **`qoder` Runner**：调用 `qodercli`（回退 `qoder`）无头只读工具硬锁与 `--strict-mcp-config` 隔离执行；`ephemeral-worktree-exec` 因缺乏原生 OS 沙箱 Fail-Closed 返回 `ErrSandboxUnavailable`。
 - **`claude` Runner**：调用 `claude -p --output-format json`（使用 `cmd.Dir`、`--model`、`--permission-mode dontAsk`、`--permission-prompts none`、`--strict-mcp-config`、`--disable-slash-commands`、`--no-chrome`）；`repo-read-only` 锁定 `Read,Grep,Glob`，`ephemeral-worktree-exec` 禁用进程内 `Write`/`Edit` 并通过 `--settings` 强制开启子命令 `Bash` OS 内核沙箱（Seatbelt/`bwrap`，`failIfUnavailable: true`、`allowUnsandboxedCommands: false`、禁外网放回环）。
-- **`models: { heavy, light }` 异构路由与内部推理调度**：遵循 [ADR-0010](./adr/0010-heavy-light-model-tiers-and-prefix-aligned-shard-inlining.md)，`models.heavy` 默认承载 `architecture` 与 **Lead Reviewer**（`< 64k` 上下文窗口直接 Fail-Fast 报错拒跑），`models.light` 默认承载其余 `6` 路 **Review Lens**；支持在 `~/.cr/config.yaml`（或通过 `cr --config <path>` / `CR_CONFIG` 显式指定的配置文件）与 `runners.claude` 端点隔离中自由组合异构后端打破同源盲区，推理等级与单向窗口下钳均由程序内部决策。
+- **`models: { heavy, light }` 异构路由与内部推理调度**：遵循 [ADR-0010](./adr/0010-heavy-light-model-tiers-and-prefix-aligned-shard-inlining.md)，`models.heavy` 默认承载 `architecture` 与 **Lead Reviewer** 的 heavy 决策（`< 64k` 上下文窗口直接 Fail-Fast 报错拒跑），`models.light` 默认承载其余 `6` 路 **Review Lens** 与例行 `fix` 核验（显式 `lead_reviewer.{runner,model}` 锁定始终优先）；支持在 `~/.cr/config.yaml`（或通过 `cr --config <path>` / `CR_CONFIG` 显式指定的配置文件）与 `runners.claude` 端点隔离中自由组合异构后端打破同源盲区，推理等级与单向窗口下钳均由程序内部决策。
 - **Shard Context Pack 与分类轮次上限**：遵循 [ADR-0011](./adr/0011-deterministic-shard-context-pack-over-runtime-exploration.md)，每个 **Review Shard** 在调用模型前由 `internal/ctxpack` 从本轮 `TreeSHA` 确定性预编译带 `-`/`+` 标记的外围作用域（R0）、契约类变更的 1-hop 调用点（R1）与删除文件骨架，在单一共享预算内按“保底 + 共享池 + 轮转升级”分配，未展开项以 `<cr_unexpanded>` 显式告知；同分片全部透镜共享同一前缀。`claude` 按“透镜类别 × Pack 是否完整”施加 `--max-turns` 防失控上限，触顶后走零工具单轮收尾重试（Spec 20，设计论证见 [token-and-cost-optimization.md](./token-and-cost-optimization.md)）。
+- **四角色规格分层、同片内聚架构分片与按决策分级仲裁（[Spec 21](./specs/21-co-located-architecture-shards-and-clustered-lead-arbitration/spec.md)）**：遵循 [ADR-0012](./adr/0012-role-stratified-context-co-located-arch-shards-and-decision-tiered-arbitration.md)（论证见 [architecture-and-lead-reviewer-optimization.md](./architecture-and-lead-reviewer-optimization.md)），`Spec` 全文仅供给 `spec` 与 `architecture`；四路分片静态透镜移除 `spec_paths`/`spec_boundary_paths`（`simplification` 用 `0` 字节指令划界 + Lead 过滤）并置顶 `<= 6 KiB eff` 轻量全局头打通跨片缓存；`architecture` 采用置顶共享骨架头 + 未改权威文档 + 规格-代码同片全文分片（`100%` 保留函数体 diff）+ 跨片 1-hop `R1`，并按完整度设置 `MaxTurns` `2`/`3`（最多 `1` 轮并行 `Read`）（`correctness` `R1` 召回经评测达标前暂不收窄跨文件正确性）；**Lead Reviewer** 前置 Go 聚类分批（Round 1 `DisableTools: true`）并按决策细化 `Arbiter >= Max(Source)`（削弱 `heavy` 结论、跨透镜矛盾、权衡免疫、**Rebuttal**、`Spec` 变更重审与 `final_check` 必用 `models.heavy`，例行 `fix` 核验跨 Runner 降档 `models.light`）。可观测性与离线重放底座记录 prompt 区块、候选漏斗、近重复/跨边界/迟发现遥测，仅在 `CR_CAPTURE_REPLAY=1` 且未禁遥测时以 `*os.Root` 原子捕获脱敏重放包（`<= 512 KiB` 单文件、`8 MiB` 单会话上限，默认不建目录），`cr guide` 引导 **Author Agent** 对硬依据误报或已免疫权衡优先 `action: "rebut"`（非占优分叉 `escalate`）。
 
 ---
 
@@ -199,7 +201,7 @@ type RunRequest struct {
 ├── GLOSSARY.md
 ├── docs/
 │   ├── architecture-blueprint.md
-│   └── adr/0001..0010.md           # 0002 已由 0009 替代
+│   └── adr/0001..0012.md           # 0002 已由 0009 替代
 ├── cmd/cr/                         # CLI 入口
 ├── internal/
 │   ├── cli/                        # 子命令参数解析与终端/JSON 输出渲染

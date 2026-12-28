@@ -11,6 +11,9 @@ type archInlineCaps struct {
 	ShardRaw     int
 	AuthorityEff int
 	AuthorityRaw int
+	SkeletonEff  int
+	SkeletonRaw  int
+	R1Eff        int
 }
 
 const (
@@ -20,18 +23,22 @@ const (
 	window64K          = runner.ContextWindow64K
 	archInlineEff200K  = 160 * kib
 	archInlineRaw200K  = 240 * kib
-	archShardEff200K   = 140 * kib
-	archShardRaw200K   = 210 * kib
+	archShardEff200K   = 120 * kib
+	archShardRaw200K   = 180 * kib
 	archAuthEff200K    = 32 * kib
 	archAuthRaw200K    = 48 * kib
+	archSkeletonEff200 = 24 * kib
+	archSkeletonRaw200 = 36 * kib
+	archR1Eff200K      = 12 * kib
 	lightShardCap200K  = 64 * kib
 	lightShardCap64K   = 32 * kib
 	lightShardCapSmall = 16 * kib
 )
 
-// archInlineCapsForModel returns the architecture inline, shard, and authority
-// document budgets for model. Caps only clamp downward from the 200k defaults;
-// heavy roles below 64k are rejected earlier by config validation.
+// archInlineCapsForModel returns the architecture inline, shard, skeleton,
+// authority document, and cross-shard R1 budgets for model. Caps only clamp
+// downward from the 200k defaults; heavy roles below 64k are rejected earlier
+// by config validation.
 func archInlineCapsForModel(model string) archInlineCaps {
 	window := runner.ResolveModelContextWindow("", model)
 	switch {
@@ -43,24 +50,33 @@ func archInlineCapsForModel(model string) archInlineCaps {
 			ShardRaw:     archShardRaw200K,
 			AuthorityEff: archAuthEff200K,
 			AuthorityRaw: archAuthRaw200K,
+			SkeletonEff:  archSkeletonEff200,
+			SkeletonRaw:  archSkeletonRaw200,
+			R1Eff:        archR1Eff200K,
 		}
 	case window >= window128K:
 		return archInlineCaps{
 			InlineEff:    96 * kib,
 			InlineRaw:    144 * kib,
-			ShardEff:     84 * kib,
-			ShardRaw:     126 * kib,
-			AuthorityEff: 24 * kib,
-			AuthorityRaw: 36 * kib,
+			ShardEff:     72 * kib,
+			ShardRaw:     108 * kib,
+			AuthorityEff: 20 * kib,
+			AuthorityRaw: 30 * kib,
+			SkeletonEff:  14 * kib,
+			SkeletonRaw:  21 * kib,
+			R1Eff:        8 * kib,
 		}
 	default:
 		return archInlineCaps{
 			InlineEff:    48 * kib,
 			InlineRaw:    72 * kib,
-			ShardEff:     42 * kib,
-			ShardRaw:     63 * kib,
-			AuthorityEff: 16 * kib,
-			AuthorityRaw: 24 * kib,
+			ShardEff:     36 * kib,
+			ShardRaw:     54 * kib,
+			AuthorityEff: 12 * kib,
+			AuthorityRaw: 18 * kib,
+			SkeletonEff:  8 * kib,
+			SkeletonRaw:  12 * kib,
+			R1Eff:        4 * kib,
 		}
 	}
 }

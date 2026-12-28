@@ -28,13 +28,13 @@ func TestBuildSpecDocsBlockCompleteAndOmittedWholeDocs(t *testing.T) {
 		}
 	})
 	t.Run("over budget omits whole document without truncation", func(t *testing.T) {
-		docA := "SENTINEL_FULL_DOC_A\n" + strings.Repeat("a", 15000)
-		docB := "SENTINEL_FULL_DOC_B\n" + strings.Repeat("b", 15000)
+		docA := "SENTINEL_FULL_DOC_A\n" + strings.Repeat("a", 8000)
+		docB := "SENTINEL_FULL_DOC_B\n" + strings.Repeat("b", 8000)
 		src := fstest.MapFS{
 			"docs/a.md": {Data: []byte(docA)},
 			"docs/b.md": {Data: []byte(docB)},
 		}
-		// custom-32k clamps authority docs to 16 KiB effective / 24 KiB raw.
+		// custom-32k clamps authority docs to the 64k row (12 KiB effective / 18 KiB raw).
 		block, omitted, complete, _ := BuildSpecDocsBlock(src, []string{"docs/a.md", "docs/b.md"}, "custom-32k")
 		if complete {
 			t.Fatal("expected incomplete spec docs block")
@@ -84,14 +84,31 @@ func TestSpecLensPromptUsesSpecDocsAndDiffInline(t *testing.T) {
 	if got := lensMaxTurns(&lens.ResolvedLens{ID: lensIDSpec}, baseCtx); got != 4 {
 		t.Fatalf("spec max turns complete=%d, want 4", got)
 	}
+	// Diff complete with only exact-path omitted_spec_docs tightens to MaxTurns 6.
+	baseCtx.SpecDocsComplete = false
+	baseCtx.OmittedSpecDocs = []string{"docs/big.md"}
+	baseCtx.SpecDocsBlock = "<cr_spec_docs complete=\"false\">\n</cr_spec_docs>\n"
+	if got := lensMaxTurns(&lens.ResolvedLens{ID: lensIDSpec}, baseCtx); got != 6 {
+		t.Fatalf("spec max turns docs omitted only=%d, want 6", got)
+	}
+	docsOnlyPrompt := BuildLensPrompt(&LensPromptInput{
+		Lens:    &lens.ResolvedLens{ID: lensIDSpec, Model: "gemini-helium-high", SkillContent: "# spec"},
+		Context: baseCtx,
+	})
+	if strings.Contains(docsOnlyPrompt, promptContextComplete) {
+		t.Fatalf("docs-only spec prompt must not claim complete context:\n%s", docsOnlyPrompt)
+	}
+	if !strings.Contains(docsOnlyPrompt, "omitted_spec_docs") || !strings.Contains(docsOnlyPrompt, "docs/big.md") {
+		t.Fatalf("docs-only spec prompt missing omitted docs:\n%s", docsOnlyPrompt)
+	}
+	if !strings.Contains(docsOnlyPrompt, promptSpecDocsOnly) {
+		t.Fatalf("docs-only spec prompt missing 1-turn Read budget phrase:\n%s", docsOnlyPrompt)
+	}
 	baseCtx.SpecDiffComplete = false
 	if got := lensMaxTurns(&lens.ResolvedLens{ID: lensIDSpec}, baseCtx); got != 12 {
 		t.Fatalf("spec max turns diff incomplete=%d, want 12", got)
 	}
 	baseCtx.SpecInlineDiff = ""
-	baseCtx.SpecDocsComplete = false
-	baseCtx.OmittedSpecDocs = []string{"docs/big.md"}
-	baseCtx.SpecDocsBlock = "<cr_spec_docs complete=\"false\">\n</cr_spec_docs>\n"
 	incompletePrompt := BuildLensPrompt(&LensPromptInput{
 		Lens:    &lens.ResolvedLens{ID: lensIDSpec, Model: "gemini-helium-high", SkillContent: "# spec"},
 		Context: baseCtx,

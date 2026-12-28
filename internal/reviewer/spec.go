@@ -127,6 +127,12 @@ func DiscoverSpecs(
 	}
 }
 
+// DiscoverTouchedSpecPaths returns candidate Spec documents among changedFiles
+// using the same Tier 2 auto-discovery heuristic as Round 1 (max 5, ranked).
+func DiscoverTouchedSpecPaths(repoRoot string, changedFiles []string) []string {
+	return resolveTier2Specs(repoRoot, changedFiles)
+}
+
 func resolveTier1Specs(repoRoot, explicitFlag string, cfgSpecPaths []string) []string {
 	if trimmed := strings.TrimSpace(explicitFlag); trimmed != "" {
 		if rel, ok := resolveExistingSpecPath(repoRoot, trimmed); ok {
@@ -431,9 +437,9 @@ func readMarkdownMetadata(fullPath string) (frontmatter, h1 string) {
 	lines := strings.Split(text, "\n")
 
 	startIdx := 0
-	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == tripleDash {
 		for i := 1; i < len(lines); i++ {
-			if strings.TrimSpace(lines[i]) == "---" {
+			if strings.TrimSpace(lines[i]) == tripleDash {
 				frontmatter = strings.Join(lines[1:i], "\n")
 				startIdx = i + 1
 				break

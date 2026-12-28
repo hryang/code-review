@@ -78,9 +78,35 @@ func checkArchShardCapBreaker(prep *round1Prep, archShardCount int, archModel st
 	if archShardCount <= 1 {
 		return nil
 	}
+	model := strings.TrimSpace(archModel)
+	if model == "" {
+		model = config.DefaultArchitectureModel
+	}
+	caps := archInlineCapsForModel(model)
+	for i := range prep.tasks {
+		task := &prep.tasks[i]
+		if task.lens.ID != lensIDArchitecture || task.repoCtx == nil || task.repoCtx.ArchPackedDiff == nil {
+			continue
+		}
+		if len(task.repoCtx.ShardFiles) == 0 {
+			continue
+		}
+		body := task.repoCtx.ArchPackedDiff.InlineBody
+		if !fitsDualPromptCaps(body, caps.ShardEff, caps.ShardRaw) {
+			return fmt.Errorf("circuit-breaker: architecture shard payload %d effective / %d raw bytes exceeds %d / %d",
+				diffpack.EffectivePromptBytes(body), len(body), caps.ShardEff, caps.ShardRaw)
+		}
+	}
 	cs := collectArchCandidates(&prep.repoCtx)
-	caps := archInlineCapsForModel(archModel)
 	maxAllowed := archMaxShards(cs.totalEff, cs.totalRaw, caps)
+	plannedCount := prep.archPlannedShardCount
+	if plannedCount <= 0 {
+		plannedCount = len(buildArchShardContextsForModel(prep, model))
+	}
+	if plannedCount > maxAllowed {
+		return fmt.Errorf("circuit-breaker: architecture planned shard count %d exceeds cap %d for %d effective / %d raw uncovered bytes",
+			plannedCount, maxAllowed, cs.totalEff, cs.totalRaw)
+	}
 	if archShardCount > maxAllowed {
 		return fmt.Errorf("circuit-breaker: architecture shard count %d exceeds cap %d for %d effective / %d raw uncovered bytes",
 			archShardCount, maxAllowed, cs.totalEff, cs.totalRaw)

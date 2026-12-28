@@ -86,6 +86,7 @@ var (
 		"GOPROXY":                 true,
 		"GOSUMDB":                 true,
 		"CI":                      true,
+		"CR_VERIFY_SANDBOX":       true,
 	}
 	canApplySeatbelt = sync.OnceValue(probeSeatbelt)
 )
@@ -1119,6 +1120,7 @@ func buildIsolatedEnv(ctx context.Context, tmpDir string, extra map[string]strin
 		"GOPROXY=off",
 		"GOSUMDB=off",
 		"CI=1",
+		"CR_VERIFY_SANDBOX=1",
 	)
 	if needsGoModCache && !hasGoModCache {
 		if modCache := resolveHostGoEnv(ctx, "GOMODCACHE"); modCache != "" {

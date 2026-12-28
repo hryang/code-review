@@ -499,6 +499,9 @@ func TestParseEnvUnavailable(t *testing.T) {
 }
 
 func TestDiffTouchesTestsAndReplyRunner(t *testing.T) {
+	if os.Getenv("CR_VERIFY_SANDBOX") == "1" {
+		t.Skip("requires real OS sandbox execution; cannot run nested inside cr verification sandbox")
+	}
 	touchCases := []struct {
 		name  string
 		patch string
@@ -689,6 +692,9 @@ func TestDiffTouchesTestsAndReplyRunner(t *testing.T) {
 
 func TestReplyRunnerIsolationAndMultiLangTargets(t *testing.T) {
 	t.Run("isolated GOCACHE and untouched repo vendor dir", func(t *testing.T) {
+		if os.Getenv("CR_VERIFY_SANDBOX") == "1" {
+			t.Skip("requires real OS sandbox execution; cannot run nested inside cr verification sandbox")
+		}
 		f := testutil.NewRepoFixture(t)
 		f.WriteFile(".gitignore", []byte("vendor/\n"))
 		f.WriteFile("go.mod", []byte("module example.com/iso\n\ngo 1.24\n"))
@@ -755,6 +761,9 @@ func TestReplyRunnerIsolationAndMultiLangTargets(t *testing.T) {
 	})
 
 	t.Run("e2e subtest logic failure is not masked by sibling infra error", func(t *testing.T) {
+		if os.Getenv("CR_VERIFY_SANDBOX") == "1" {
+			t.Skip("requires real OS sandbox execution; cannot run nested inside cr verification sandbox")
+		}
 		f := testutil.NewRepoFixture(t)
 		f.WriteFile("go.mod", []byte("module example.com/submask\n\ngo 1.24\n"))
 		f.WriteFile("pkg/sub_test.go", []byte("package pkg\n\nimport \"testing\"\n\nfunc TestSuite(t *testing.T) {\n\tt.Run(\"infra\", func(t *testing.T) {\n\t\tt.Fatal(\"dial tcp 127.0.0.1:1: connect: operation not permitted\")\n\t})\n\tt.Run(\"logic\", func(t *testing.T) {\n\t\tt.Fatal(\"got 42, want 99\")\n\t})\n}\n"))

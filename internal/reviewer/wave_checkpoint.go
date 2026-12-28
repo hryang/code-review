@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -19,14 +20,18 @@ import (
 const (
 	waveCheckpointDirName   = "wave_checkpoint"
 	waveCheckpointManifestF = "manifest.json"
+	// promptSchemaVersion invalidates cached wave reports whenever the Review
+	// Lens prompt contract changes (bumped for Spec 21 prompt layering).
+	promptSchemaVersion = 2
 )
 
 type waveCheckpointManifest struct {
-	SchemaVersion    int    `json:"schema_version"`
-	WholeRepoTreeSHA string `json:"whole_repo_tree_sha"`
-	BaseTreeSHA      string `json:"base_tree_sha"`
-	PrecedentsSHA    string `json:"precedents_sha"`
-	ConfigSHA        string `json:"config_sha"`
+	SchemaVersion       int    `json:"schema_version"`
+	PromptSchemaVersion int    `json:"prompt_schema_version"`
+	WholeRepoTreeSHA    string `json:"whole_repo_tree_sha"`
+	BaseTreeSHA         string `json:"base_tree_sha"`
+	PrecedentsSHA       string `json:"precedents_sha"`
+	ConfigSHA           string `json:"config_sha"`
 }
 
 type cachedWaveTask struct {
@@ -51,11 +56,12 @@ func openWaveCheckpoint(
 		return nil
 	}
 	want := waveCheckpointManifest{
-		SchemaVersion:    protocol.SchemaVersion,
-		WholeRepoTreeSHA: treeSHA,
-		BaseTreeSHA:      baseTreeSHA,
-		PrecedentsSHA:    hashPrecedents(allPrecedents),
-		ConfigSHA:        hashConfig(cfg),
+		SchemaVersion:       protocol.SchemaVersion,
+		PromptSchemaVersion: promptSchemaVersion,
+		WholeRepoTreeSHA:    treeSHA,
+		BaseTreeSHA:         baseTreeSHA,
+		PrecedentsSHA:       hashPrecedents(allPrecedents),
+		ConfigSHA:           hashConfig(cfg),
 	}
 	dirRel := stateRoot.WorktreeRel(waveCheckpointDirName)
 	manifestRel := path.Join(dirRel, waveCheckpointManifestF)
@@ -107,6 +113,7 @@ func (c *waveCheckpoint) taskFingerprint(task *waveTask, specPaths []string) str
 		_, _ = h.Write([]byte(s))
 		_, _ = h.Write([]byte{0})
 	}
+	writePart(strconv.Itoa(c.manifest.PromptSchemaVersion))
 	writePart(c.manifest.WholeRepoTreeSHA)
 	writePart(c.manifest.BaseTreeSHA)
 	writePart(c.manifest.PrecedentsSHA)
