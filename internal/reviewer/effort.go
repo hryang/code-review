@@ -95,10 +95,7 @@ func isMicroCorrectnessShard(ctx *RepoContextSummary) bool {
 	if len(files) != 1 {
 		return false
 	}
-	eff := ctx.ShardEffBytes
-	if eff <= 0 {
-		eff = diffpack.EffectivePromptBytes(ctx.NetDiff)
-	}
+	eff := shardCompiledEffectiveBytes(ctx)
 	if eff <= 0 || eff >= microCorrectnessShardMaxEffBytes {
 		return false
 	}
@@ -144,10 +141,37 @@ func shardFilesForEffort(ctx *RepoContextSummary) []string {
 	return files
 }
 
+// shardCompiledEffectiveBytes measures the actual compiled shard/prompt payload
+// rather than raw diff bytes, so large inlined R0 bodies or prompt context
+// cannot be misclassified as a micro shard.
+func shardCompiledEffectiveBytes(ctx *RepoContextSummary) int {
+	if ctx == nil {
+		return 0
+	}
+	packBody := ""
+	if ctx.ShardPack != nil {
+		packBody = ctx.ShardPack.Body
+	}
+	if strings.TrimSpace(packBody) == "" && strings.TrimSpace(ctx.NetDiff) == "" {
+		return ctx.ShardEffBytes
+	}
+	var b strings.Builder
+	b.WriteString(globalHeaderForPrompt(ctx))
+	b.WriteString("\n")
+	writeDiffManifest(&b, &ctx.DiffManifest)
+	if strings.TrimSpace(packBody) != "" {
+		writeShardContextPack(&b, ctx.ShardPack)
+	} else {
+		b.WriteString("\n")
+		b.WriteString(ctx.NetDiff)
+	}
+	return diffpack.EffectivePromptBytes(b.String())
+}
+
 // round1LeadReasoningEffort schedules Round 1 Lead Reviewer reasoning: routine
 // arbitration uses Medium, while cross-lens polarity conflict uses High.
 func round1LeadReasoningEffort(route leadRoute) protocol.ReasoningEffort {
-	if route.Reason == leadTierReasonCrossLensConflict {
+	if route.CrossLensConflict || route.Reason == leadTierReasonCrossLensConflict {
 		return protocol.ReasoningEffortHigh
 	}
 	return protocol.ReasoningEffortMedium

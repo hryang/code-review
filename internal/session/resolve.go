@@ -130,14 +130,17 @@ func maybeResolveSessionLevel(
 		res, err := resolveSessionLevelTokenBudget(ctx, senv, state, nowFn)
 		return res, true, err
 	}
-	if isSessionLevelEmpiricalEscalation(state) {
+	if IsSessionLevelEmpiricalEscalation(state) {
 		res, err := resolveSessionLevelEmpiricalFailure(senv, state, opts, nowFn)
 		return res, true, err
 	}
 	return ResolveResult{}, false, nil
 }
 
-func isSessionLevelEmpiricalEscalation(state *State) bool {
+// IsSessionLevelEmpiricalEscalation reports whether the session is in the
+// session-level empirical-verification escalation state without a Finding-level
+// escalation.
+func IsSessionLevelEmpiricalEscalation(state *State) bool {
 	if state == nil {
 		return false
 	}

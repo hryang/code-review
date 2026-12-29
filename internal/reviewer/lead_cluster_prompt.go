@@ -102,7 +102,7 @@ func renderLeadCandidateClusterBasicWithRef(cluster *CandidateCluster, r0Ref str
 		writeCandidateOptionalFields(&b, cand)
 		b.WriteString("</candidate>\n")
 	}
-	writeClusterFooter(&b, cluster)
+	writeClusterFooter(&b)
 	return b.String()
 }
 
@@ -128,7 +128,7 @@ func renderLeadCandidateClusterCompressedWithRef(cluster *CandidateCluster, maxB
 		writeCandidateOptionalFields(&b, cand)
 		b.WriteString("</candidate>\n")
 	}
-	writeClusterFooter(&b, cluster)
+	writeClusterFooter(&b)
 	return b.String()
 }
 
@@ -229,7 +229,7 @@ func clusterExemptionIDs(precedents []memory.Precedent) []string {
 	return ids
 }
 
-func writeClusterFooter(b *strings.Builder, _ *CandidateCluster) {
+func writeClusterFooter(b *strings.Builder) {
 	b.WriteString("</candidate_cluster>\n")
 }
 
@@ -315,6 +315,37 @@ func RenderLeadCandidateClusters(clusters []CandidateCluster, batchIndex, batchT
 	return renderLeadCandidateClustersWithCap(clusters, batchIndex, batchTotal, leadBatchMaxEffectiveBytes)
 }
 
+// renderLeadCandidateClustersFull renders clusters with full (untrimmed) R0 and
+// candidate evidence subject only to the per-cluster extreme budget.
+func renderLeadCandidateClustersFull(clusters []CandidateCluster, batchIndex, batchTotal int) string {
+	if len(clusters) == 0 {
+		return ""
+	}
+	catalog := newLeadSharedR0Catalog()
+	refs := make([]string, len(clusters))
+	for i := range clusters {
+		refs[i] = catalog.addClusterR0(&clusters[i])
+	}
+	return renderLeadCandidateClustersBlock(clusters, refs, catalog.entries, batchIndex, batchTotal, leadClusterBudgetBytes)
+}
+
+func renderLeadCandidateClustersBlock(
+	clusters []CandidateCluster,
+	refs []string,
+	shared []LeadSharedR0Slice,
+	batchIndex, batchTotal, clusterBudget int,
+) string {
+	var b strings.Builder
+	b.WriteString(renderSharedEvidenceBlock(shared))
+	_, _ = fmt.Fprintf(&b, "<candidate_clusters batch=%q total=%q>\n",
+		strconv.Itoa(batchIndex), strconv.Itoa(batchTotal))
+	for i := range clusters {
+		b.WriteString(renderLeadCandidateClusterBudget(&clusters[i], refs[i], clusterBudget))
+	}
+	b.WriteString("</candidate_clusters>")
+	return b.String()
+}
+
 func renderLeadCandidateClustersWithCap(
 	clusters []CandidateCluster,
 	batchIndex, batchTotal, maxEff int,
@@ -332,15 +363,7 @@ func renderLeadCandidateClustersWithCap(
 	}
 	entries := catalog.entries
 	render := func(shared []LeadSharedR0Slice, clusterBudget int) string {
-		var b strings.Builder
-		b.WriteString(renderSharedEvidenceBlock(shared))
-		_, _ = fmt.Fprintf(&b, "<candidate_clusters batch=%q total=%q>\n",
-			strconv.Itoa(batchIndex), strconv.Itoa(batchTotal))
-		for i := range clusters {
-			b.WriteString(renderLeadCandidateClusterBudget(&clusters[i], refs[i], clusterBudget))
-		}
-		b.WriteString("</candidate_clusters>")
-		return b.String()
+		return renderLeadCandidateClustersBlock(clusters, refs, shared, batchIndex, batchTotal, clusterBudget)
 	}
 	full := render(entries, leadClusterBudgetBytes)
 	if diffpack.EffectivePromptBytes(full) <= maxEff {
@@ -363,6 +386,11 @@ func renderLeadCandidateClustersWithCap(
 		}
 		entries = emptied
 		best = render(entries, 0)
+		if diffpack.EffectivePromptBytes(best) > maxEff {
+			// Headers alone exceed the budget: never silently return an
+			// over-cap payload.
+			return capPromptText(best, maxEff)
+		}
 		return best
 	}
 	for lo <= hi {

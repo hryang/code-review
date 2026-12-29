@@ -44,6 +44,8 @@ const (
 	dirTests               = "tests"
 	failMarker             = "FAIL"
 	replyCmdWaitDelay      = 2 * time.Second
+	runnerPytest           = "pytest"
+	testOutputFailed       = "FAILED"
 )
 
 var (
@@ -448,18 +450,18 @@ func buildPythonReplySpec(tmpDir string, allChanged []string) (spec *replyTestSp
 	if len(pyTests) == 0 {
 		return nil, ""
 	}
-	if _, err := exec.LookPath("pytest"); err != nil {
-		return nil, "pytest"
+	if _, err := exec.LookPath(runnerPytest); err != nil {
+		return nil, runnerPytest
 	}
 	slices.Sort(pyTests)
 	cacheDir := filepath.Join(tmpDir, ".cr-pytest-cache")
 	args := make([]string, 0, 3+len(pyTests))
-	args = append(args, "-o", "cache_dir="+cacheDir, "-q")
+	args = append(args, "-o", "cache_dir="+cacheDir, "-v")
 	args = append(args, pyTests...)
 	return &replyTestSpec{
 		layer: layerChangedTests,
 		label: "pytest " + strings.Join(args, " "),
-		bin:   "pytest",
+		bin:   runnerPytest,
 		args:  args,
 	}, ""
 }
@@ -1351,7 +1353,7 @@ func (b *headTailBuffer) recordSummaryBoundary(raw, trimmed, leftTrim string, li
 		if wasFail {
 			b.appendFailDigest(raw)
 		}
-	case trimmed == failMarker, trimmed == "FAILED":
+	case trimmed == failMarker, trimmed == testOutputFailed:
 		b.inFailSection = false
 		b.appendFailDigest(raw)
 	case strings.HasPrefix(trimmed, "FAILED "), strings.HasPrefix(trimmed, "ERROR "):
@@ -1499,7 +1501,7 @@ func classifyInfraFailure(output string) bool {
 	}
 	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == failMarker || trimmed == "FAILED" {
+		if trimmed == failMarker || trimmed == testOutputFailed {
 			return false
 		}
 	}

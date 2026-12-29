@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	maxTrustDocBytes     = 4 * 1024
-	maxDepHighlightBytes = 2 * 1024
-	maxDepHighlightLines = 40
-	maxSummarySnippetLen = 300
+	verificationTestsScope = "tests"
+	maxTrustDocBytes       = 4 * 1024
+	maxDepHighlightBytes   = 2 * 1024
+	maxDepHighlightLines   = 40
+	maxSummarySnippetLen   = 300
 )
 
 var exactLinterConfigs = map[string]bool{
@@ -1084,7 +1085,7 @@ func classifyFileDomains(relPath string) []string {
 		add("docs")
 	}
 	if isTestDomainPath(norm) {
-		add("tests")
+		add(verificationTestsScope)
 	}
 	if containsAny(lower, "auth", "oauth", "jwt", "session", "token", "rbac", "acl", "perm", "login", "secret", "crypt", "cred", "tls") {
 		add("auth")
@@ -1120,7 +1121,7 @@ func isBackendDomainPath(lower string, existing []string) bool {
 	}
 	return hasAnySuffix(lower, ".js", ".ts") &&
 		!slices.Contains(existing, "frontend") &&
-		!slices.Contains(existing, "tests")
+		!slices.Contains(existing, verificationTestsScope)
 }
 
 func extractDependencyHighlights(netDiff string, depFiles []string) string {

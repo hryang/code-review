@@ -308,6 +308,12 @@ func goPackageTarget(normPath string) string {
 	return "go test ./" + dir
 }
 
+var jsSourceExtensions = []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+
+func isJSLikeExtension(ext string) bool {
+	return slices.Contains(jsSourceExtensions, strings.ToLower(ext))
+}
+
 func findJSTestTargets(repoRoot, normPath string) []string {
 	if isJSTestFile(normPath) {
 		return []string{normPath}
@@ -317,7 +323,7 @@ func findJSTestTargets(repoRoot, normPath string) []string {
 	ext := path.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
 
-	exts := []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+	exts := jsSourceExtensions
 	var candidates []string
 	for _, candidateExt := range exts {
 		for _, kind := range []string{".test", ".spec"} {
@@ -512,7 +518,7 @@ func parseDiffTargetPath(line string) string {
 }
 
 func isJSTestOrSource(lower string) bool {
-	for _, ext := range []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} {
+	for _, ext := range jsSourceExtensions {
 		if strings.HasSuffix(lower, ext) {
 			return true
 		}

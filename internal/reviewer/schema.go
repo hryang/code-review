@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/memory"
@@ -163,15 +162,33 @@ type LeadRound1PromptInput struct {
 // BuildLeadRound1Prompt renders the Lead Reviewer Round 1 arbitration prompt.
 func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	var b strings.Builder
+	writeLeadRound1Prefix(&b, in)
+	writeLeadRound1CandidateInput(&b, in)
+	if len(in.Clusters) == 0 {
+		writeExemptionPrecedentEnforcement(&b, in.Precedents, "new_findings")
+	}
+	b.WriteString("</cr_lead_reviewer>\n")
 
+	return b.String()
+}
+
+// leadRound1PromptPrefix renders the fixed prompt prefix before the candidate
+// cluster block so batch packing can reserve exact prompt budget.
+func leadRound1PromptPrefix(in *LeadRound1PromptInput) string {
+	var b strings.Builder
+	writeLeadRound1Prefix(&b, in)
+	return b.String()
+}
+
+func writeLeadRound1Prefix(b *strings.Builder, in *LeadRound1PromptInput) {
 	b.WriteString("<cr_lead_reviewer round=\"1\">\n")
 	b.WriteString("You are the Lead Reviewer normalizing independent Review Lens reports into a single strict JSON verdict.\n")
-	_, _ = fmt.Fprintf(&b, "base_ref: %s\ntree_sha: %s\n", in.BaseRef, in.TreeSHA)
+	_, _ = fmt.Fprintf(b, "base_ref: %s\ntree_sha: %s\n", in.BaseRef, in.TreeSHA)
 	if in.SnapshotPatchPath != "" {
-		_, _ = fmt.Fprintf(&b, "snapshot_patch_path: %s\n", in.SnapshotPatchPath)
+		_, _ = fmt.Fprintf(b, "snapshot_patch_path: %s\n", in.SnapshotPatchPath)
 	}
 	if in.ResolvedSpecPath != "" {
-		_, _ = fmt.Fprintf(&b, "resolved_spec_path: %s\n", in.ResolvedSpecPath)
+		_, _ = fmt.Fprintf(b, "resolved_spec_path: %s\n", in.ResolvedSpecPath)
 	} else {
 		b.WriteString("resolved_spec_path: (none — do NOT fabricate a synthetic spec)\n")
 	}
@@ -185,20 +202,24 @@ func BuildLeadRound1Prompt(in *LeadRound1PromptInput) string {
 	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, you MUST drop the finding from new_findings and record it in suppressed_by_precedent; NEVER leave the same issue in both new_findings and suppressed_by_precedent. Apply only the matched precedents bound to that candidate cluster.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
 	b.WriteString("8. Hard turn budget: ZERO tool turns (DisableTools=true, MaxTurns=0). Rely solely on candidate_clusters (whose clusters reference deduplicated top-level shared_evidence R0 slices via readable r0_refs=\"id@path:start-end\" foreign keys) and the lens/document lists; do NOT call any tool; output the JSON object immediately. Any candidate marked citation_unverified=true or unverified_retry=true is unverified context, never fabricated evidence.\n")
-	writeArchitecturalArbitrationGuard(&b)
-	writeBlockingAdmissionAndCompactnessContract(&b)
-	writeAdvisoryQualityBar(&b)
-	writeVerificationQualityBar(&b)
+	writeArchitecturalArbitrationGuard(b)
+	writeBlockingAdmissionAndCompactnessContract(b)
+	writeAdvisoryQualityBar(b)
+	writeVerificationQualityBar(b)
 
-	writeLeadRound1DocumentLists(&b, in)
-	writeLeadRound1LensStatus(&b, in.LensRuns)
-	writeLeadRound1CandidateInput(&b, in)
-	if len(in.Clusters) == 0 {
-		writeExemptionPrecedentEnforcement(&b, in.Precedents, "new_findings")
-	}
-	b.WriteString("</cr_lead_reviewer>\n")
+	writeLeadRound1DocumentLists(b, in)
+	writeLeadRound1LensStatus(b, in.LensRuns)
+}
 
-	return b.String()
+// leadRound1CandidateBlockBudget returns the effective-byte budget available to
+// the rendered candidate_clusters block after the prompt prefix and closing
+// envelope consumed their share of the 64 KiB hard cap.
+func leadRound1CandidateBlockBudget(prefixEff int) int {
+	// writeLeadRound1CandidateInput wraps rendered with "\n" + rendered + "\n",
+	// and BuildLeadRound1Prompt appends "</cr_lead_reviewer>\n".
+	const trailing = "\n</cr_lead_reviewer>\n"
+	overhead := prefixEff + 1 + diffpack.EffectivePromptBytes(trailing)
+	return leadBatchMaxEffectiveBytes - overhead
 }
 
 func writeLeadRound1DocumentLists(b *strings.Builder, in *LeadRound1PromptInput) {
@@ -250,9 +271,9 @@ func writeLeadRound1CandidateInput(b *strings.Builder, in *LeadRound1PromptInput
 		batchIndex := max(1, in.BatchIndex)
 		batchTotal := max(in.BatchTotal, batchIndex)
 		prefixEff := diffpack.EffectivePromptBytes(b.String())
-		budget := leadBatchMaxEffectiveBytes - prefixEff - len("</cr_lead_reviewer>\n")
-		if budget < 1024 {
-			budget = min(leadBatchMaxEffectiveBytes, 1024)
+		budget := leadRound1CandidateBlockBudget(prefixEff)
+		if budget <= 0 {
+			budget = 1
 		}
 		rendered := renderLeadCandidateClustersWithCap(in.Clusters, batchIndex, batchTotal, budget)
 		b.WriteString("\n")
@@ -371,7 +392,26 @@ func formatAnchorLocation(f *protocol.Finding) string {
 }
 
 func writeRound2DeltaDiff(b *strings.Builder, round int, deltaDiff, patchPath string) {
-	if len(deltaDiff) > maxInlineDiffBytes && patchPath != "" {
+	writeRound2DeltaDiffLimit(b, round, deltaDiff, patchPath, maxInlineDiffBytes)
+}
+
+func writeRound2DeltaDiffLimit(b *strings.Builder, round int, deltaDiff, patchPath string, maxEff int) {
+	if strings.TrimSpace(deltaDiff) == "" {
+		b.WriteString("\n<delta_diff>\n\n</delta_diff>\n")
+		return
+	}
+	if maxEff <= 0 {
+		deltaHint := patchPath
+		if base, ok := strings.CutSuffix(patchPath, ".patch"); ok {
+			deltaHint = base + ".delta.patch"
+		}
+		if deltaHint == "" {
+			deltaHint = "snapshot patch"
+		}
+		_, _ = fmt.Fprintf(b, "\n<delta_diff>\n[round %d delta_diff omitted (%d bytes); inspect %s on demand]\n</delta_diff>\n", round, len(deltaDiff), deltaHint)
+		return
+	}
+	if len(deltaDiff) > maxEff && patchPath != "" && maxEff >= maxInlineDiffBytes {
 		deltaHint := patchPath
 		if base, ok := strings.CutSuffix(patchPath, ".patch"); ok {
 			deltaHint = base + ".delta.patch"
@@ -379,7 +419,7 @@ func writeRound2DeltaDiff(b *strings.Builder, round int, deltaDiff, patchPath st
 		_, _ = fmt.Fprintf(b, "\n<delta_diff>\n[round %d delta_diff exceeds 64 KiB (%d bytes); inspect %s on demand]\n</delta_diff>\n", round, len(deltaDiff), deltaHint)
 		return
 	}
-	truncated := truncateDiffForPrompt(deltaDiff, maxInlineDiffBytes)
+	truncated := truncateDiffForPromptLimit(deltaDiff, maxEff)
 	b.WriteString("\n<delta_diff>\n")
 	b.WriteString(truncated)
 	if truncated != "" && !strings.HasSuffix(truncated, "\n") {
@@ -420,11 +460,27 @@ func writeRound2ContextBlocks(b *strings.Builder, req *protocol.ReplyRoundReques
 }
 
 func writeLeadNetDiff(b *strings.Builder, netDiff, patchPath string) {
-	if len(netDiff) > maxInlineDiffBytes && patchPath != "" {
+	writeLeadNetDiffLimit(b, netDiff, patchPath, maxInlineDiffBytes)
+}
+
+func writeLeadNetDiffLimit(b *strings.Builder, netDiff, patchPath string, maxEff int) {
+	if strings.TrimSpace(netDiff) == "" {
+		b.WriteString("\n<net_diff>\n\n</net_diff>\n")
+		return
+	}
+	if maxEff <= 0 {
+		hint := patchPath
+		if hint == "" {
+			hint = "snapshot patch"
+		}
+		_, _ = fmt.Fprintf(b, "\n<net_diff>\n[diff omitted (%d bytes); use snapshot_patch_path=%s for on-demand inspection]\n</net_diff>\n", len(netDiff), hint)
+		return
+	}
+	if len(netDiff) > maxEff && patchPath != "" && maxEff >= maxInlineDiffBytes {
 		_, _ = fmt.Fprintf(b, "\n<net_diff>\n[diff exceeds 64 KiB (%d bytes); use snapshot_patch_path=%s for on-demand inspection]\n</net_diff>\n", len(netDiff), patchPath)
 		return
 	}
-	truncated := truncateDiffForPrompt(netDiff, maxInlineDiffBytes)
+	truncated := truncateDiffForPromptLimit(netDiff, maxEff)
 	b.WriteString("\n<net_diff>\n")
 	b.WriteString(truncated)
 	if truncated != "" && !strings.HasSuffix(truncated, "\n") {
@@ -482,16 +538,22 @@ func writeVerificationQualityBar(b *strings.Builder) {
 	b.WriteString("- ANTI-TRIVIAL RULES (single-direction anti-oscillation): for 'new_regression_test' items, once a test actually exercises the bug trigger and passes the empirical test run block, mark 'fixed' — NEVER hold it 'partial' over test grouping/style nits. Reject tests only when they are tautological/always-true assertions or mock out the core logic under test. For 'existing_checks' and 'none' items, NEVER demand extra tests.\n")
 }
 
-func truncateDiffForPrompt(diff string, maxBytes int) string {
-	if len(diff) <= maxBytes || maxBytes <= 0 {
+func truncateDiffForPromptLimit(diff string, maxEff int) string {
+	return truncateDiffForPrompt(diff, maxEff)
+}
+
+func truncateDiffForPrompt(diff string, maxEff int) string {
+	if maxEff <= 0 {
+		return ""
+	}
+	if diffpack.EffectivePromptBytes(diff) <= maxEff {
 		return diff
 	}
-	cut := strings.LastIndexByte(diff[:maxBytes], '\n')
-	if cut <= 0 {
-		cut = maxBytes
-		for cut > 0 && !utf8.RuneStart(diff[cut]) {
-			cut--
-		}
+	suffix := fmt.Sprintf("\n... [diff truncated at %d bytes budget (%d bytes total); inspect workspace files in at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output JSON immediately]\n", maxEff, len(diff))
+	suffixEff := diffpack.EffectivePromptBytes(suffix)
+	if maxEff <= suffixEff {
+		return ""
 	}
-	return diff[:cut] + fmt.Sprintf("\n... [diff truncated at 64 KiB (%d bytes total); inspect workspace files in at most 1-2 batched read_file turns only if needed to verify an ambiguous citation, then output JSON immediately]\n", len(diff))
+	cut, _ := diffpack.CutDualCapLineAndUTF8Safe(diff, maxEff-suffixEff, len(diff))
+	return cut + suffix
 }

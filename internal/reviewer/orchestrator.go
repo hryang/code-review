@@ -415,13 +415,27 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 		merged.DeltaNewFindings, dropped = TrimLeadDeltaFindingsAdvisories(merged.DeltaNewFindings, remaining)
 	}
 	o.recordLeadRound2Telemetry(rec, &cfg, &req, outcomes, dropped, firstSuccess)
+	lensRuns := make([]protocol.LensRunSummary, 0, len(specOutcome.summaries))
+	lensRuns = append(lensRuns, specOutcome.summaries...)
 	if firstErr != nil {
-		return protocol.ReplyRoundResult{}, firstErr
+		// Preserve consumed token totals (and warnings/lens runs) even when a
+		// batch fails so the session ledger stays equal to runner telemetry.
+		return protocol.ReplyRoundResult{
+			LensRuns:                lensRuns,
+			Warnings:                warnings,
+			SpecRerunReport:         specOutcome.report,
+			TotalInputTokens:        totalInputTokens,
+			TotalOutputTokens:       totalOutputTokens,
+			BudgetExceeded:          req.MaxInputTokens > 0 && req.PriorInputTokens+totalInputTokens > req.MaxInputTokens,
+			EmpiricalFailure:        replyVerificationFailed(&replyVerify),
+			EmpiricalFailureTargets: empiricalFailureTargets(&replyVerify),
+			PassedScopes:            slices.Clone(replyVerify.PassedScopes),
+			FailedScopes:            slices.Clone(replyVerify.FailedScopes),
+			UnattributedFailure:     replyVerify.UnattributedFailure,
+		}, firstErr
 	}
 	enforceReplyVerificationGates(rec, &req, &replyVerify, &merged)
 
-	lensRuns := make([]protocol.LensRunSummary, 0, len(specOutcome.summaries))
-	lensRuns = append(lensRuns, specOutcome.summaries...)
 	return protocol.ReplyRoundResult{
 		Output:                         merged,
 		LensRuns:                       lensRuns,
@@ -465,12 +479,21 @@ func replyVerificationGreen(out *ReplyVerificationOutcome) bool {
 	return replyVerificationExecuted(out) && out.Status == ReplyVerifyPassed && !out.HardFailure && !out.UnattributedFailure
 }
 
+// replyVerificationFailed reports whether verification produced an actual
+// test/build failure. Environment-unavailable and skipped runs are not
+// empirical failures.
 func replyVerificationFailed(out *ReplyVerificationOutcome) bool {
-	return replyVerificationExecuted(out) && !replyVerificationGreen(out)
+	if out == nil {
+		return false
+	}
+	if out.Status == ReplyVerifyEnvUnavailable || out.Status == ReplyVerifySkipped || out.Status == "" {
+		return false
+	}
+	return out.HardFailure || out.Status == ReplyVerifyFailed || out.UnattributedFailure
 }
 
 func empiricalFailureTargets(out *ReplyVerificationOutcome) []string {
-	if out == nil {
+	if out == nil || !replyVerificationFailed(out) {
 		return nil
 	}
 	if len(out.FailedScopes) > 0 {
@@ -478,7 +501,7 @@ func empiricalFailureTargets(out *ReplyVerificationOutcome) []string {
 		copy(targets, out.FailedScopes)
 		return targets
 	}
-	if out.UnattributedFailure || out.Status == ReplyVerifyEnvUnavailable {
+	if out.UnattributedFailure || out.HardFailure || out.Status == ReplyVerifyFailed {
 		return []string{"unattributed"}
 	}
 	return nil
@@ -621,7 +644,7 @@ type leadRound2ChunkOutcome struct {
 func leadRound2BatchCaptureLabel(req *protocol.ReplyRoundRequest, total, index int) string {
 	if total <= 1 {
 		if req != nil && req.IsFinalCheck {
-			return "final"
+			return leadRound2FinalBatchID
 		}
 		return ""
 	}
@@ -1049,12 +1072,121 @@ func VerificationScopeForFile(file string) string {
 
 // VerificationScopesForFinding returns the target file scope and paired test
 // scope for a Finding. Go tests are co-located in the same package directory.
+// Non-Go source files map to conventional test directories (tests/ for
+// Python/Rust integration layouts, __tests__/ for JS/TS); unparseable or
+// unconventional layouts remain fail-closed partial.
 func VerificationScopesForFinding(f *protocol.Finding) (target, paired string) {
 	if f == nil {
 		return "", ""
 	}
-	target = VerificationScopeForFile(f.File)
-	return target, target
+	norm := normalizeRepoPath(f.File)
+	target = VerificationScopeForFile(norm)
+	paired = pairedTestScopeForFile(norm, target)
+	return target, paired
+}
+
+func pairedTestScopeForFile(norm, target string) string {
+	if norm == "" {
+		return ""
+	}
+	if target == "" {
+		target = "."
+	}
+	if isVerificationTestPath(norm) {
+		return target
+	}
+	switch strings.ToLower(path.Ext(norm)) {
+	case ".go":
+		return target
+	case ".py":
+		return verificationTestsScope
+	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs":
+		if target == "." {
+			return "__tests__"
+		}
+		return path.Join(target, "__tests__")
+	case ".rs":
+		dir := path.Dir(norm)
+		if before, after, ok := strings.CutLast(dir, "/src"); ok && before != "" && after == "" {
+			return path.Join(before, verificationTestsScope)
+		}
+		return verificationTestsScope
+	default:
+		return target
+	}
+}
+
+func isVerificationTestPath(norm string) bool {
+	lower := strings.ToLower(norm)
+	base := path.Base(lower)
+	if strings.HasSuffix(base, "_test.go") ||
+		strings.HasPrefix(base, "test_") ||
+		strings.HasSuffix(base, "_test.py") ||
+		strings.Contains(base, ".test.") ||
+		strings.Contains(base, ".spec.") ||
+		strings.HasSuffix(base, "_test.rs") {
+		return true
+	}
+	for seg := range strings.SplitSeq(path.Dir(lower), "/") {
+		if seg == "test" || seg == verificationTestsScope || seg == "__tests__" {
+			return true
+		}
+	}
+	return false
+}
+
+func trimmedSourceDir(norm string) string {
+	dir := path.Dir(strings.ToLower(norm))
+	if dir == "src" {
+		return "."
+	}
+	if trimmed, ok := strings.CutPrefix(dir, "src/"); ok {
+		return trimmed
+	}
+	return dir
+}
+
+func pairedTestScopeAlternatives(f *protocol.Finding) []string {
+	if f == nil {
+		return nil
+	}
+	norm := normalizeRepoPath(f.File)
+	target, paired := VerificationScopesForFinding(f)
+	if paired == "" {
+		return nil
+	}
+	if isVerificationTestPath(norm) || strings.HasSuffix(strings.ToLower(norm), ".go") {
+		return []string{paired}
+	}
+	seen := map[string]bool{paired: true}
+	out := []string{paired}
+	add := func(scope string) {
+		scope = normalizeRepoPath(scope)
+		if scope == "" || seen[scope] {
+			return
+		}
+		seen[scope] = true
+		out = append(out, scope)
+	}
+	dir := trimmedSourceDir(norm)
+	if dir == "" || dir == "." {
+		add(verificationTestsScope)
+		add("__tests__")
+	} else {
+		add(path.Join(verificationTestsScope, dir))
+		add(path.Join(target, verificationTestsScope))
+		add(path.Join(target, "__tests__"))
+	}
+	if strings.HasSuffix(strings.ToLower(norm), ".rs") {
+		add(verificationTestsScope)
+	}
+	return out
+}
+
+// VerificationScopesPassed reports whether all required target and paired test
+// scopes for f are explicitly green in out.
+func VerificationScopesPassed(out *ReplyVerificationOutcome, f *protocol.Finding) bool {
+	return verificationScopesPassed(out, f)
 }
 
 func verificationScopesPassed(out *ReplyVerificationOutcome, f *protocol.Finding) bool {
@@ -1073,12 +1205,18 @@ func verificationScopesPassed(out *ReplyVerificationOutcome, f *protocol.Finding
 	for _, scope := range out.FailedScopes {
 		failed[strings.TrimSpace(scope)] = true
 	}
-	for _, scope := range []string{target, paired} {
-		if !passed[scope] || failed[scope] {
-			return false
+	if !passed[target] || failed[target] {
+		return false
+	}
+	if paired == target {
+		return true
+	}
+	for _, cand := range pairedTestScopeAlternatives(f) {
+		if passed[cand] && !failed[cand] {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func appendNote(base, extra string) string {
@@ -1824,6 +1962,10 @@ func (o *Orchestrator) executeSkillLens(
 	}
 
 	maxTurns := lensMaxTurns(l, repoCtx)
+	timeoutRetryBlock := ""
+	if l.ID == lensIDArchitecture {
+		timeoutRetryBlock = archTimeoutZeroToolRetryBlock
+	}
 	res := o.runBoundedSkillLens(ctx, &boundedSkillLensConfig{
 		cfg:                 &prep.cfg,
 		rec:                 prep.rec,
@@ -1844,9 +1986,9 @@ func (o *Orchestrator) executeSkillLens(
 		effort:              lensReasoningEffort(l, repoCtx, prep.simplificationEnabled),
 		disableTools:        l.ID == lensIDSimplification && l.ResolvedSource == protocol.LensResolvedVendored,
 		ephemeral:           !prep.cfg.Session.KeepRunnerSessions,
-		allowTimeoutRetry:   l.ID == lensIDArchitecture,
+		allowTimeoutRetry:   true,
 		allowMaxTurnsRetry:  true,
-		timeoutRetryBlock:   archTimeoutZeroToolRetryBlock,
+		timeoutRetryBlock:   timeoutRetryBlock,
 		emptyOutputError:    "empty lens report",
 	})
 	if res.failed {
@@ -1961,7 +2103,7 @@ func (o *Orchestrator) runLeadRound1(
 		leadTimeout = config.DefaultLeadTimeout
 	}
 	readOnlyDirs := existingSessionDirs(&prep.layout, req.SessionID)
-	prepass := o.leadPrepassForRound1(req, prep, reports)
+	prepass := o.leadPrepassForRound1(req, prep, reports, lensRuns)
 	prepass.Round = prep.round
 	if prep.replay != nil {
 		prep.replay.WriteCandidateClusters(prep.round, prepass.Snapshot())
@@ -2084,13 +2226,21 @@ func (o *Orchestrator) recordLeadRound1Telemetry(
 	}
 }
 
-func (*Orchestrator) leadPrepassForRound1(req *protocol.Round1Request, prep *round1Prep, reports []LensReport) LeadPrepassResult {
+func (*Orchestrator) leadPrepassForRound1(req *protocol.Round1Request, prep *round1Prep, reports []LensReport, lensRuns []protocol.LensRunSummary) LeadPrepassResult {
 	var opts LeadPrepassOptions
 	if req != nil {
 		opts.NetDiff = req.NetDiff
+		opts.BaseRef = req.BaseRef
+		opts.TreeSHA = req.TreeSHA
 	}
 	if prep != nil {
 		applyLeadPrepassPrep(&opts, prep, reports)
+		opts.SnapshotPatchPath = prep.repoCtx.PatchPath
+		opts.ResolvedSpecPath = prep.specDisc.ResolvedSpecPath
+		opts.SpecPaths = slices.Clone(prep.specDisc.Paths)
+		opts.ModifiedDesignDocs = slices.Clone(prep.repoCtx.Architecture.ModifiedDesignDocs)
+		opts.CanonicalDocs = prep.canonicalDocs
+		opts.LensRuns = slices.Clone(lensRuns)
 	}
 	return RunLeadPrepass(reports, &opts)
 }

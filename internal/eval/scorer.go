@@ -39,6 +39,15 @@ type RunOptions struct {
 	SandboxProbe any
 }
 
+// PreflightSandbox resolves the optional probe and evaluates whether all
+// required kernel-sandbox cases can run. Nil probes use the strict real host
+// probe; required cases fail closed when the probe reports unavailable.
+func PreflightSandbox(cases []Case, rawProbe any) (result verify.SandboxProbeResult, requiredIDs []string, ok bool) {
+	result = verify.RunSandboxProbe(rawProbe)
+	requiredIDs = CasesRequiringKernelSandbox(cases)
+	return result, requiredIDs, len(requiredIDs) == 0 || result.Available
+}
+
 // CaseRequiresKernelSandbox reports whether executing c requires the nested
 // OS kernel sandbox (Seatbelt/bwrap):
 //   - Round 1 requires_exec_probe cases, and
@@ -191,6 +200,24 @@ func RunCase(ctx context.Context, c *Case, factory RunnerFactory, opts ...RunOpt
 func RunCaseWithOptions(ctx context.Context, c *Case, factory RunnerFactory, opts RunOptions) CaseResult {
 	if c == nil {
 		return CaseResult{FailureReasons: []string{"case is nil"}}
+	}
+	if CaseRequiresKernelSandbox(c) {
+		probeResult, _, ok := PreflightSandbox([]Case{*c}, opts.SandboxProbe)
+		if !ok {
+			reason := strings.TrimSpace(probeResult.Reason)
+			if reason == "" {
+				reason = "nested Seatbelt/bwrap probe failed"
+			}
+			return CaseResult{
+				CaseID:            c.ID,
+				Subset:            c.Subset,
+				RequiresExecProbe: c.RequiresExecProbe,
+				MustCatchTotal:    len(c.MustCatch),
+				MustNotBlockTotal: len(c.MustNotBlock),
+				FailureReasons:    []string{"nested_kernel_sandbox_unavailable: " + reason},
+				Passed:            false,
+			}
+		}
 	}
 	tracker := &evalUsageTracker{}
 	trackedFactory := trackEvalRunnerFactory(factory, tracker)

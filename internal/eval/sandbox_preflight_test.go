@@ -3,7 +3,11 @@ package eval
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/testutil"
 )
 
 func TestCaseRequiresKernelSandboxPredicate(t *testing.T) {
@@ -69,5 +73,46 @@ adversarial_rounds:
 	}
 	if CaseRequiresKernelSandbox(&cases[0]) {
 		t.Fatalf("no_exec_verify adversarial case must not require kernel sandbox")
+	}
+}
+
+func TestRunCaseWithOptionsSandboxProbeInjectionPreflightsCases(t *testing.T) {
+	c := &Case{
+		ID:                "probe-preflight",
+		Title:             "probe preflight",
+		Subset:            SubsetNegative,
+		RequiresExecProbe: true,
+		BaseFiles:         []FileSpec{{Path: "go.mod", Content: "module example.com/probe\n\ngo 1.24\n"}},
+		Changes:           []FileSpec{{Path: "pkg/a.go", Mode: FileModeUntracked, Content: "package pkg\n\nfunc A() int { return 1 }\n"}},
+		MustNotBlock:      []Anchor{{ID: "clean", File: "pkg/a.go", StartLine: 1, EndLine: 3}},
+	}
+	calls := 0
+	factory := func(_ *Case, _ string) protocol.Runner {
+		calls++
+		sr := testutil.NewScriptedRunner()
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+		}
+		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
+		return sr
+	}
+
+	unavailable := RunCaseWithOptions(t.Context(), c, factory, RunOptions{SandboxProbe: func() bool { return false }})
+	if unavailable.Passed || calls != 0 {
+		t.Fatalf("unavailable probe must fail before runner factory: passed=%t calls=%d reasons=%v", unavailable.Passed, calls, unavailable.FailureReasons)
+	}
+	foundReason := false
+	for _, reason := range unavailable.FailureReasons {
+		if strings.Contains(reason, "nested_kernel_sandbox_unavailable") {
+			foundReason = true
+		}
+	}
+	if !foundReason {
+		t.Fatalf("failure reasons missing nested_kernel_sandbox_unavailable: %v", unavailable.FailureReasons)
+	}
+
+	available := RunCaseWithOptions(t.Context(), c, factory, RunOptions{SandboxProbe: func() bool { return true }})
+	if !available.Passed || calls == 0 {
+		t.Fatalf("available probe should run case normally: passed=%t calls=%d reasons=%v", available.Passed, calls, available.FailureReasons)
 	}
 }

@@ -44,6 +44,17 @@ type LeadPrepassOptions struct {
 	Precedents []memory.Precedent
 	LensTiers  map[string]string
 	DesignDocs []string
+	// Round 1 prompt prefix inputs. Supplying them lets batch packing reserve
+	// the exact prompt prefix budget so full evidence stays within 64 KiB eff.
+	BaseRef            string
+	TreeSHA            string
+	SnapshotPatchPath  string
+	ResolvedSpecPath   string
+	SpecPaths          []string
+	ModifiedDesignDocs []string
+	ExcludedPaths      []string
+	CanonicalDocs      memory.CanonicalDocs
+	LensRuns           []protocol.LensRunSummary
 }
 
 // LeadPrepassFunnel summarizes candidate normalization and validation drops.
@@ -224,7 +235,7 @@ func runLeadPrepassWithFunnel(reports []LensReport, opts *LeadPrepassOptions, ap
 		clusters[i].ClusterID = fmt.Sprintf("cluster-%03d", i+1)
 	}
 	funnel.AdvisoryDropped = advisoryDropped
-	batches := packLeadCandidateBatches(clusters)
+	batches := packLeadCandidateBatchesWithPrefix(clusters, leadPrepassPromptPrefixEff(opts, reports))
 	funnel.ValidCandidates = len(valid)
 	funnel.Clusters = len(clusters)
 	return LeadPrepassResult{
@@ -1431,10 +1442,47 @@ func compareClusterFirstCandidate(a, b *CandidateCluster) int {
 	return 0
 }
 
+func leadPrepassPromptPrefixEff(opts *LeadPrepassOptions, reports []LensReport) int {
+	if opts == nil {
+		return 0
+	}
+	in := &LeadRound1PromptInput{
+		BaseRef:            opts.BaseRef,
+		TreeSHA:            opts.TreeSHA,
+		NetDiff:            opts.NetDiff,
+		SnapshotPatchPath:  opts.SnapshotPatchPath,
+		ResolvedSpecPath:   opts.ResolvedSpecPath,
+		SpecPaths:          opts.SpecPaths,
+		ModifiedDesignDocs: opts.ModifiedDesignDocs,
+		ExcludedPaths:      opts.ExcludedPaths,
+		CanonicalDocs:      opts.CanonicalDocs,
+		Precedents:         opts.Precedents,
+		Reports:            reports,
+		Clusters:           []CandidateCluster{{}},
+		BatchIndex:         1,
+		BatchTotal:         1,
+		LensRuns:           opts.LensRuns,
+	}
+	return diffpack.EffectivePromptBytes(leadRound1PromptPrefix(in))
+}
+
+func defaultLeadRound1PromptPrefixEff() int {
+	return diffpack.EffectivePromptBytes(leadRound1PromptPrefix(&LeadRound1PromptInput{
+		Clusters:   []CandidateCluster{{}},
+		BatchIndex: 1,
+		BatchTotal: 1,
+	}))
+}
+
 func packLeadCandidateBatches(clusters []CandidateCluster) []LeadCandidateBatch {
+	return packLeadCandidateBatchesWithPrefix(clusters, defaultLeadRound1PromptPrefixEff())
+}
+
+func packLeadCandidateBatchesWithPrefix(clusters []CandidateCluster, prefixEff int) []LeadCandidateBatch {
 	if len(clusters) == 0 {
 		return []LeadCandidateBatch{}
 	}
+	blockBudget := leadRound1CandidateBlockBudget(prefixEff)
 	groups := make([][]CandidateCluster, 0)
 	cur := make([]CandidateCluster, 0)
 	flush := func() {
@@ -1448,9 +1496,18 @@ func packLeadCandidateBatches(clusters []CandidateCluster) []LeadCandidateBatch 
 		if len(candidate) == 0 {
 			return true
 		}
+		if blockBudget <= 0 {
+			return false
+		}
+		if len(candidate) > 1 {
+			full := renderLeadCandidateClustersFull(candidate, 9999, 9999)
+			if diffpack.EffectivePromptBytes(full) > blockBudget {
+				return false
+			}
+		}
 		// Conservative batch index/total digits so the final render is <= cap too.
-		rendered := renderLeadCandidateClustersWithCap(candidate, 9999, 9999, leadBatchMaxEffectiveBytes)
-		return diffpack.EffectivePromptBytes(rendered) <= leadBatchMaxEffectiveBytes
+		rendered := renderLeadCandidateClustersWithCap(candidate, 9999, 9999, blockBudget)
+		return diffpack.EffectivePromptBytes(rendered) <= blockBudget
 	}
 	for i := range clusters {
 		trial := append(append([]CandidateCluster(nil), cur...), clusters[i])
@@ -1470,7 +1527,8 @@ func packLeadCandidateBatches(clusters []CandidateCluster) []LeadCandidateBatch 
 			batch.PrimaryPackages = appendUniqueSorted(batch.PrimaryPackages, cluster.PrimaryPackage)
 		}
 		batch.BatchID = fmt.Sprintf("batch-%03d", i+1)
-		rendered := renderLeadCandidateClustersWithCap(groups[i], i+1, len(groups), leadBatchMaxEffectiveBytes)
+		budget := max(blockBudget, 1)
+		rendered := renderLeadCandidateClustersWithCap(groups[i], i+1, len(groups), budget)
 		batch.EffectiveBytes = diffpack.EffectivePromptBytes(rendered)
 		batches = append(batches, batch)
 	}

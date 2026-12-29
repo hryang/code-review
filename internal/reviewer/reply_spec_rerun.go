@@ -187,7 +187,7 @@ func (o *Orchestrator) runReplySpecRerun(
 		timeout:            timeout,
 		effort:             lensReasoningEffort(specLens, &repoCtx, false),
 		ephemeral:          !cfg.Session.KeepRunnerSessions,
-		allowTimeoutRetry:  false,
+		allowTimeoutRetry:  true,
 		allowMaxTurnsRetry: true,
 		emptyOutputError:   "empty spec delta re-review report",
 	})

@@ -162,6 +162,7 @@ func executeReplyRound(
 	nowFn func() time.Time,
 	abortClass *string,
 ) (protocol.SessionEnvelope, error) {
+	priorInputTokens, priorOutputTokens := state.CumulativeInputTokens, state.CumulativeOutputTokens
 	preflight := applyPreflightGates(rec, state.SessionID, nextRound, findingByID, opts.Payload.Responses)
 
 	captured, abortCode, err := captureReplySnapshot(ctx, stateRoot, root, state, nextRound, cfg.Session.MaxUntrackedFileBytes, nowFn)
@@ -182,6 +183,10 @@ func executeReplyRound(
 		verificationOnly = len(preflight.eligible) == 0 && state.PendingEmpiricalFailure && zeroDelta
 		updateReasons, exceeded, replyAbort, replyErr := runEligibleReplyRound(ctx, stateRoot, root, rec, opts, state, cfg, findingByID, &preflight, &captured, verificationOnly)
 		if replyErr != nil {
+			if persistErr := persistConsumedTokensOnError(stateRoot, state, priorInputTokens, priorOutputTokens); persistErr != nil {
+				*abortClass = replyAbort
+				return protocol.SessionEnvelope{}, fmt.Errorf("%w (persist consumed tokens: %w)", replyErr, persistErr)
+			}
 			*abortClass = replyAbort
 			return protocol.SessionEnvelope{}, replyErr
 		}
@@ -192,6 +197,10 @@ func executeReplyRound(
 	if !budgetExceeded && !verificationOnly {
 		var sweepExceeded bool
 		if sweepExceeded, err = maybeRunHeavyRewriteSweep(ctx, rec, opts, state, &cfg.Session, &captured, &captured.netDiff, &captured.deltaDiff, captured.netPath); err != nil {
+			if persistErr := persistConsumedTokensOnError(stateRoot, state, priorInputTokens, priorOutputTokens); persistErr != nil {
+				*abortClass = "final_check_failed"
+				return protocol.SessionEnvelope{}, fmt.Errorf("%w (persist consumed tokens: %w)", err, persistErr)
+			}
 			*abortClass = "final_check_failed"
 			return protocol.SessionEnvelope{}, err
 		}
@@ -367,6 +376,7 @@ func runEligibleReplyRound(
 		MaxInputTokens:             cfg.Session.MaxInputTokens,
 	})
 	if err != nil {
+		accumulateReplyTokens(state, &res)
 		return nil, false, "reply_round_failed", fmt.Errorf("round %d review: %w", state.Round, err)
 	}
 
@@ -387,7 +397,17 @@ func runEligibleReplyRound(
 }
 
 func applyEmpiricalRoundState(state *State, res *protocol.ReplyRoundResult, captured *replySnapshot) {
-	if state == nil || res == nil || !res.EmpiricalVerificationPerformed {
+	if state == nil || res == nil {
+		return
+	}
+	if !res.EmpiricalVerificationPerformed {
+		// A pending empirical failure must not deadlock on repeated
+		// ReplyVerifySkipped outcomes (e.g. targets "unattributed" with no
+		// changed files). Fail closed by advancing the strike counter so the
+		// session eventually escalates instead of staying ACTIVE forever.
+		if state.PendingEmpiricalFailure {
+			applyEmpiricalFailureState(state, nil, captured)
+		}
 		return
 	}
 	if res.EmpiricalVerificationPassed && !res.EmpiricalFailure {
@@ -396,11 +416,23 @@ func applyEmpiricalRoundState(state *State, res *protocol.ReplyRoundResult, capt
 		state.PendingEmpiricalFailureStrikes = 0
 		return
 	}
+	if !res.EmpiricalFailure {
+		// Environment-unavailable (or otherwise non-failing) verification
+		// must not create pending empirical failures or increment strikes.
+		return
+	}
+	applyEmpiricalFailureState(state, res, captured)
+}
+
+func applyEmpiricalFailureState(state *State, res *protocol.ReplyRoundResult, captured *replySnapshot) {
 	state.PendingEmpiricalFailure = true
 	state.PendingEmpiricalFailureStrikes++
-	targets := res.EmpiricalFailureTargets
-	if len(targets) == 0 {
-		targets = res.FailedScopes
+	var targets []string
+	if res != nil {
+		targets = res.EmpiricalFailureTargets
+		if len(targets) == 0 {
+			targets = res.FailedScopes
+		}
 	}
 	if len(targets) == 0 || (len(targets) == 1 && targets[0] == "unattributed") {
 		fallback := empiricalFallbackTargets(state, captured)
@@ -409,7 +441,11 @@ func applyEmpiricalRoundState(state *State, res *protocol.ReplyRoundResult, capt
 		}
 	}
 	if len(targets) == 0 {
-		targets = []string{"unattributed"}
+		if len(state.EmpiricalFailureTargets) > 0 {
+			targets = state.EmpiricalFailureTargets
+		} else {
+			targets = []string{"unattributed"}
+		}
 	}
 	copied := make([]string, len(targets))
 	copy(copied, targets)
@@ -1033,6 +1069,7 @@ func maybeRunHeavyRewriteSweep(
 		MaxInputTokens:    cfg.MaxInputTokens,
 	})
 	if err != nil {
+		accumulateReplyTokens(state, &finalRes)
 		return false, fmt.Errorf("heavy-rewrite final sweep: %w", err)
 	}
 
@@ -1154,11 +1191,38 @@ func empiricalPendingNextActionHint(state *State) string {
 }
 
 func mergeReplyMetadata(state *State, res *protocol.ReplyRoundResult) {
-	state.CumulativeInputTokens += res.TotalInputTokens
-	state.CumulativeOutputTokens += res.TotalOutputTokens
+	accumulateReplyTokens(state, res)
 	state.LensRuns = append(state.LensRuns, res.LensRuns...)
 	state.Warnings = append(state.Warnings, res.Warnings...)
 	state.SuppressedByPrecedent = append(state.SuppressedByPrecedent, res.Output.SuppressedByPrecedent...)
+}
+
+func accumulateReplyTokens(state *State, res *protocol.ReplyRoundResult) {
+	if state == nil || res == nil {
+		return
+	}
+	state.CumulativeInputTokens += res.TotalInputTokens
+	state.CumulativeOutputTokens += res.TotalOutputTokens
+}
+
+// persistConsumedTokensOnError persists token totals consumed by a failed reply
+// round without committing unrelated in-memory snapshot/finding mutations.
+func persistConsumedTokensOnError(stateRoot *statefs.RepoRoot, state *State, priorInput, priorOutput int64) error {
+	if stateRoot == nil || state == nil {
+		return nil
+	}
+	consumedInput := state.CumulativeInputTokens - priorInput
+	consumedOutput := state.CumulativeOutputTokens - priorOutput
+	if consumedInput <= 0 && consumedOutput <= 0 {
+		return nil
+	}
+	persisted, err := Load(stateRoot, state.SessionID)
+	if err != nil {
+		return err
+	}
+	persisted.CumulativeInputTokens += consumedInput
+	persisted.CumulativeOutputTokens += consumedOutput
+	return Save(stateRoot, persisted)
 }
 
 func previousTreeSHA(state *State) string {

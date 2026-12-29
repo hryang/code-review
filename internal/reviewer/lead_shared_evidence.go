@@ -8,15 +8,19 @@ import (
 )
 
 // leadSharedR0Catalog assigns deterministic shared_evidence IDs to R0 excerpts
-// and reuses an existing slice when it is byte-identical or overlaps the same
-// file range. It is created fresh for every emitted batch and snapshot.
+// and reuses an existing slice only when the canonical body and file/range
+// identity are identical. It is created fresh for every emitted batch and snapshot.
 type leadSharedR0Catalog struct {
 	entries []LeadSharedR0Slice
-	byBody  map[string]int
+	byKey   map[string]int
 }
 
 func newLeadSharedR0Catalog() *leadSharedR0Catalog {
-	return &leadSharedR0Catalog{byBody: make(map[string]int)}
+	return &leadSharedR0Catalog{byKey: make(map[string]int)}
+}
+
+func leadSharedR0Key(body, filePath string, start, end int) string {
+	return fmt.Sprintf("%s\x00%s\x00%d\x00%d", body, filePath, start, end)
 }
 
 func (c *leadSharedR0Catalog) add(body, filePath string, start, end int, form string, truncated bool) string {
@@ -30,19 +34,9 @@ func (c *leadSharedR0Catalog) add(body, filePath string, start, end int, form st
 	if end < start {
 		end = start
 	}
-	key := body
-	if idx, ok := c.byBody[key]; ok {
+	key := leadSharedR0Key(body, filePath, start, end)
+	if idx, ok := c.byKey[key]; ok {
 		return c.entries[idx].Ref()
-	}
-	for i := range c.entries {
-		existing := &c.entries[i]
-		if existing.Path != filePath {
-			continue
-		}
-		if start <= existing.EndLine && end >= existing.StartLine {
-			c.byBody[key] = i
-			return existing.Ref()
-		}
 	}
 	entry := LeadSharedR0Slice{
 		ID:        fmt.Sprintf("r0_%d", len(c.entries)+1),
@@ -56,7 +50,7 @@ func (c *leadSharedR0Catalog) add(body, filePath string, start, end int, form st
 		Effective: diffpack.EffectivePromptBytes(body),
 	}
 	c.entries = append(c.entries, entry)
-	c.byBody[key] = len(c.entries) - 1
+	c.byKey[key] = len(c.entries) - 1
 	return entry.Ref()
 }
 

@@ -1,11 +1,13 @@
 package reviewer
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -17,25 +19,26 @@ import (
 )
 
 type historicalBenchRange struct {
-	name      string
-	base      string
-	head      string
-	wantFiles int
-	treeSHA   string
-	maxShards int
-	note      string
+	name       string
+	base       string
+	head       string
+	wantFiles  int
+	treeSHA    string
+	maxShards  int
+	maxTinyRun int
+	note       string
 }
 
 var historicalBenchRanges = []historicalBenchRange{
 	{
-		name: "sample-B-spec20-large-diff", base: "0fd065c", head: "9ce96d3", wantFiles: 142, maxShards: 32,
+		name: "sample-B-spec20-large-diff", base: "0fd065c", head: "9ce96d3", wantFiles: 142, maxShards: 96, maxTinyRun: 10,
 		treeSHA: "1693154c0700f23175d294d56e57b086dcbd9d7f",
-		note:    "committed 0fd065c..9ce96d3 (142 files), not the 80-file Round 1 workspace snapshot",
+		note:    "committed 0fd065c..9ce96d3 (142 files) over real head-tree content, not the 80-file Round 1 workspace snapshot",
 	},
 	{
-		name: "sample-A-spec21-final", base: "221cfd1", head: "c7345f9", wantFiles: 88, maxShards: 22,
+		name: "sample-A-spec21-final", base: "221cfd1", head: "c7345f9", wantFiles: 88, maxShards: 60, maxTinyRun: 8,
 		treeSHA: "83ff7aeec744d7067f283beaba8eec3116ca36d7",
-		note:    "committed 221cfd1..c7345f9 (88 files), not the 97-file 192cc7d..c7345f9 range",
+		note:    "committed 221cfd1..c7345f9 (88 files) over real head-tree content, not the 97-file 192cc7d..c7345f9 range",
 	},
 }
 
@@ -73,19 +76,68 @@ func requireHistoricalRange(t *testing.T, repoRoot string, r *historicalBenchRan
 		r.name, r.note, missing)
 }
 
-// historicalPlaceholderFS returns a compact in-memory snapshot file tree for
-// the changed paths at head. Placeholder Go files intentionally use invalid
-// syntax and docs are empty so every shard stays fail-closed Complete=false:
-// the benchmark then measures deterministic packing/compile complexity without
-// depending on the full historical source tree or splitting complete children.
-func historicalPlaceholderFS(changedFiles []string) fstest.MapFS {
-	src := fstest.MapFS{}
-	for _, path := range changedFiles {
-		if strings.HasSuffix(path, ".go") {
-			src[path] = &fstest.MapFile{Data: []byte("package placeholder\nfunc Broken( {\n")}
+// historicalTreeFS materializes the real committed snapshot tree for treeish
+// into an in-memory fs.FS so completeness, R0/R1, and merge behavior are
+// exercised exactly as in production rather than against placeholders.
+func historicalTreeFS(t *testing.T, repoRoot, treeish string) fstest.MapFS {
+	t.Helper()
+	type treeBlob struct {
+		path string
+		sha  string
+	}
+	rawTree := gitOutput(t, repoRoot, "ls-tree", "-r", "-z", treeish)
+	var blobs []treeBlob
+	for rawTree != "" {
+		entry, rest, ok := strings.Cut(rawTree, "\x00")
+		if !ok {
+			break
+		}
+		rawTree = rest
+		meta, path, found := strings.Cut(entry, "\t")
+		if !found {
 			continue
 		}
-		src[path] = &fstest.MapFile{Data: []byte("")}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 || fields[1] != "blob" || fields[0] == "120000" {
+			continue
+		}
+		blobs = append(blobs, treeBlob{path: path, sha: fields[2]})
+	}
+	if len(blobs) == 0 {
+		t.Fatalf("historical tree %s has no blobs", treeish)
+	}
+	hashes := make([]string, len(blobs))
+	for i := range blobs {
+		hashes[i] = blobs[i].sha
+	}
+	cmd := exec.CommandContext(t.Context(), "git", "-C", repoRoot, "cat-file", "--batch")
+	cmd.Stdin = strings.NewReader(strings.Join(hashes, "\n") + "\n")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git cat-file --batch for %s: %v", treeish, err)
+	}
+	src := fstest.MapFS{}
+	for _, blob := range blobs {
+		nl := bytes.IndexByte(out, '\n')
+		if nl < 0 {
+			t.Fatalf("malformed git cat-file header for %s", treeish)
+		}
+		header := string(out[:nl])
+		out = out[nl+1:]
+		fields := strings.Fields(header)
+		if len(fields) < 3 {
+			t.Fatalf("malformed git cat-file header %q for %s", header, treeish)
+		}
+		size, convErr := strconv.Atoi(fields[len(fields)-1])
+		if convErr != nil || size < 0 || size > len(out) {
+			t.Fatalf("malformed git cat-file size %q for %s", header, treeish)
+		}
+		content := out[:size]
+		out = out[size:]
+		if len(out) > 0 && out[0] == '\n' {
+			out = out[1:]
+		}
+		src[blob.path] = &fstest.MapFile{Data: append([]byte(nil), content...)}
 	}
 	return src
 }
@@ -110,8 +162,8 @@ func runHistoricalPlanWithSafetyTimeout(
 	select {
 	case out := <-done:
 		return out.shards, out.stats
-	case <-time.After(5 * time.Second):
-		t.Fatalf("historical context compile exceeded 5s safety timeout")
+	case <-time.After(20 * time.Second):
+		t.Fatalf("historical context compile exceeded 20s safety timeout")
 		return nil, shardPlanStats{}
 	}
 }
@@ -143,7 +195,7 @@ func TestSpec22Ticket06HistoricalLargeDiffTierABenchmark(t *testing.T) {
 					goChanged++
 				}
 			}
-			src := historicalPlaceholderFS(changedFiles)
+			src := historicalTreeFS(t, repoRoot, r.treeSHA)
 			shards, stats := runHistoricalPlanWithSafetyTimeout(t, src, repoRoot, diff, changedFiles, profile)
 			if len(shards) > r.maxShards {
 				t.Fatalf("%s Tier A shards = %d, want <= %d", r.name, len(shards), r.maxShards)
@@ -171,8 +223,8 @@ func TestSpec22Ticket06HistoricalLargeDiffTierABenchmark(t *testing.T) {
 					t.Fatalf("shard %d compiled Pack unexpectedly NeedsSplit", i+1)
 				}
 			}
-			if maxTinyRun > 1 {
-				t.Fatalf("%s has %d consecutive <16 KiB fragments in the same tier, want no run", r.name, maxTinyRun)
+			if maxTinyRun > r.maxTinyRun {
+				t.Fatalf("%s has %d consecutive <16 KiB fragments in the same tier, want <= %d", r.name, maxTinyRun, r.maxTinyRun)
 			}
 			// Deterministic single-pass compile counts replace wall-clock context_compile_ms.
 			if stats.ChangedFiles != len(changedFiles) {

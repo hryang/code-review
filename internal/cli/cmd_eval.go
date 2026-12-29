@@ -82,12 +82,12 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 	if !ok {
 		return protocol.ExitRuntimeError
 	}
-	sandboxProbe := setup.sandboxProbe
 	factory := setup.factory
 	baselineReport := setup.baselineReport
 
 	results := make([]eval.CaseResult, 0, len(cases))
-	runOpts := eval.RunOptions{SandboxProbe: sandboxProbe}
+	preflightResult := setup.sandboxResult
+	runOpts := eval.RunOptions{SandboxProbe: func() verify.SandboxProbeResult { return preflightResult }}
 	if deps != nil {
 		runOpts.VerificationRunner = deps.VerificationRunner
 	}
@@ -154,7 +154,7 @@ func parseAllowedKnownFailures(raw string, cases []eval.Case) ([]string, error) 
 }
 
 type evalRunSetup struct {
-	sandboxProbe   any
+	sandboxResult  verify.SandboxProbeResult
 	factory        eval.RunnerFactory
 	baselineReport *eval.SuiteReport
 }
@@ -165,7 +165,7 @@ func prepareEvalRunSetup(
 	deps *Dependencies,
 	runnerName, baselinePath string,
 ) (evalRunSetup, bool) {
-	sandboxProbe, ok := preflightEvalSandbox(stderr, cases, deps)
+	sandboxResult, ok := preflightEvalSandbox(stderr, cases, deps)
 	if !ok {
 		return evalRunSetup{}, false
 	}
@@ -190,7 +190,7 @@ func prepareEvalRunSetup(
 		_, _ = fmt.Fprintf(stderr, "eval: %v\n", err)
 		return evalRunSetup{}, false
 	}
-	return evalRunSetup{sandboxProbe: sandboxProbe, factory: factory, baselineReport: baselineReport}, true
+	return evalRunSetup{sandboxResult: sandboxResult, factory: factory, baselineReport: baselineReport}, true
 }
 
 func resolveEvalDir(explicit string, deps *Dependencies) (string, error) {
@@ -338,12 +338,12 @@ Exit codes: 0 passed, 10 gate failure, 1 runtime or argument error.
 `)
 }
 
-func preflightEvalSandbox(stderr io.Writer, cases []eval.Case, deps *Dependencies) (sandboxProbe any, ok bool) {
+func preflightEvalSandbox(stderr io.Writer, cases []eval.Case, deps *Dependencies) (sandboxResult verify.SandboxProbeResult, ok bool) {
+	var sandboxProbe any
 	if deps != nil {
 		sandboxProbe = deps.SandboxProbe
 	}
-	sandbox := verify.RunSandboxProbe(sandboxProbe)
-	requiredIDs := eval.CasesRequiringKernelSandbox(cases)
+	sandbox, requiredIDs, _ := eval.PreflightSandbox(cases, sandboxProbe)
 	if len(requiredIDs) > 0 && !sandbox.Available {
 		reason := strings.TrimSpace(sandbox.Reason)
 		if reason == "" {
@@ -352,14 +352,14 @@ func preflightEvalSandbox(stderr io.Writer, cases []eval.Case, deps *Dependencie
 		_, _ = fmt.Fprintf(stderr,
 			"eval: %s: selected case(s) require nested kernel sandbox (Seatbelt/bwrap) but it is unavailable (%s): %s; run cr eval from a native terminal outside a restricted sandbox/container\n",
 			evalSandboxReasonCode, reason, strings.Join(requiredIDs, ", "))
-		return sandboxProbe, false
+		return sandbox, false
 	}
 	if len(requiredIDs) == 0 && !sandbox.Available {
 		if warnErr := writeEvalSandboxWarning(stderr, sandbox); warnErr != nil {
 			_, _ = fmt.Fprintf(stderr, "eval: failed to encode sandbox warning: %v\n", warnErr)
 		}
 	}
-	return sandboxProbe, true
+	return sandbox, true
 }
 
 type evalSandboxWarning struct {

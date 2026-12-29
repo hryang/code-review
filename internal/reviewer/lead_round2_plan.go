@@ -19,6 +19,7 @@ const (
 	leadSpecRerunReportMaxBytes    = 48 * 1024
 	leadRound2PromptEffectiveLimit = leadBatchMaxEffectiveBytes
 	leadRound2DefaultBatchID       = "batch-001"
+	leadRound2FinalBatchID         = "final"
 	leadEvidenceKindDelta          = "delta"
 	leadEvidenceKindEmpirical      = "emp"
 )
@@ -64,18 +65,19 @@ type leadRound2FindingPlan struct {
 }
 
 type leadRound2PlanContext struct {
-	req       *protocol.ReplyRoundRequest
-	docs      *memory.CanonicalDocs
-	precedent []memory.Precedent
-	hunks     []leadDeltaHunk
-	emp       *leadEmpiricalPlan
-	units     []leadRound2FindingPlan
-	unowned   []int
-	unrefEmp  []int
-	active    []protocol.Finding
-	closed    []protocol.Finding
-	advisory  []protocol.Finding
-	responses map[string]*protocol.FindingResponse
+	req        *protocol.ReplyRoundRequest
+	docs       *memory.CanonicalDocs
+	precedent  []memory.Precedent
+	hunks      []leadDeltaHunk
+	emp        *leadEmpiricalPlan
+	units      []leadRound2FindingPlan
+	unowned    []int
+	unrefEmp   []int
+	active     []protocol.Finding
+	closed     []protocol.Finding
+	advisory   []protocol.Finding
+	responses  map[string]*protocol.FindingResponse
+	finalCheck bool
 }
 
 func buildLeadRound2PlanContext(
@@ -87,12 +89,13 @@ func buildLeadRound2PlanContext(
 		req = &protocol.ReplyRoundRequest{}
 	}
 	ctx := &leadRound2PlanContext{
-		req:       req,
-		docs:      docs,
-		precedent: precedents,
-		hunks:     parseLeadDeltaHunks(req.DeltaDiff),
-		emp:       parseLeadEmpiricalPlan(req.EmpiricalTestReport),
-		responses: make(map[string]*protocol.FindingResponse, len(req.Responses)),
+		req:        req,
+		docs:       docs,
+		precedent:  precedents,
+		hunks:      parseLeadDeltaHunks(req.DeltaDiff),
+		emp:        parseLeadEmpiricalPlan(req.EmpiricalTestReport),
+		responses:  make(map[string]*protocol.FindingResponse, len(req.Responses)),
+		finalCheck: req.IsFinalCheck,
 	}
 	for i := range req.Responses {
 		resp := &req.Responses[i]
@@ -195,6 +198,7 @@ type leadRound2BatchSpec struct {
 	includeClosedAnchors bool
 	includeAdvisoryHints bool
 	finalCheck           bool
+	includeNetDiff       bool
 	overflow             bool
 	allowTruncate        bool
 	specRerunReport      string
@@ -208,23 +212,7 @@ func planLeadRound2PromptBatches(
 ) []LeadRound2PromptPlan {
 	ctx := buildLeadRound2PlanContext(req, docs, precedents)
 	if ctx.req.IsFinalCheck {
-		spec := leadRound2BatchSpec{
-			batchID:              "final",
-			finalCheck:           true,
-			allowTruncate:        true,
-			includeClosedAnchors: true,
-			includeAdvisoryHints: true,
-			includeSpecRerun:     strings.TrimSpace(ctx.req.SpecRerunReport) != "",
-			specRerunReport:      strings.TrimSpace(ctx.req.SpecRerunReport),
-			unrefEmp:             ctx.unrefEmp,
-			unowned:              ctx.unowned,
-		}
-		for i := range ctx.units {
-			spec.findings = append(spec.findings, i)
-		}
-		spec.routeDeltaDiff = ctx.req.DeltaDiff
-		plan, _ := renderLeadRound2Batch(ctx, &spec)
-		return []LeadRound2PromptPlan{plan}
+		return planLeadRound2FinalCheckBatches(ctx)
 	}
 	specs := buildLeadRound2FindingSpecs(ctx)
 	specs = attachLeadRound2TailEvidence(ctx, specs)
@@ -243,6 +231,59 @@ func planLeadRound2PromptBatches(
 		}
 		specs[i].routeDeltaDiff = leadRound2SpecDelta(ctx, &specs[i])
 		plan, _ := renderLeadRound2Batch(ctx, &specs[i])
+		plan.BatchID = specs[i].batchID
+		plans = append(plans, plan)
+	}
+	assignLeadRound2BatchNumbers(plans)
+	return plans
+}
+
+// planLeadRound2FinalCheckBatches enforces the same <=64 KiB eff and <=15
+// decision-item caps for final_check as every other Round 2..N batch. When the
+// final check needs more than one batch, a dedicated scan batch carries the
+// whole net_diff/delta_diff so it is reviewed exactly once within the cap.
+func planLeadRound2FinalCheckBatches(ctx *leadRound2PlanContext) []LeadRound2PromptPlan {
+	specs := buildLeadRound2FindingSpecs(ctx)
+	specs = attachLeadRound2TailEvidence(ctx, specs)
+	if len(specs) == 0 {
+		specs = []leadRound2BatchSpec{{batchID: leadRound2FinalBatchID}}
+	}
+	for i := range specs {
+		specs[i].finalCheck = true
+	}
+	if len(specs) == 1 {
+		specs[0].includeNetDiff = true
+		specs[0].includeClosedAnchors = true
+		specs[0].includeAdvisoryHints = true
+	} else {
+		specs = append(specs, leadRound2BatchSpec{
+			batchID:              "final-scan",
+			finalCheck:           true,
+			includeNetDiff:       true,
+			includeClosedAnchors: true,
+			includeAdvisoryHints: true,
+		})
+	}
+	plans := make([]LeadRound2PromptPlan, 0, len(specs))
+	for i := range specs {
+		if specs[i].batchID == "" {
+			if len(specs) == 1 {
+				specs[i].batchID = leadRound2FinalBatchID
+			} else {
+				specs[i].batchID = fmt.Sprintf("final-%03d", i+1)
+			}
+		}
+		specs[i].routeDeltaDiff = leadRound2SpecDelta(ctx, &specs[i])
+		if specs[i].includeNetDiff {
+			specs[i].routeDeltaDiff = ctx.req.DeltaDiff
+		}
+		plan, ok := renderLeadRound2Batch(ctx, &specs[i])
+		if !ok {
+			// Defensive fallback: never emit an over-cap prompt; relax
+			// evidence trimming for this batch while keeping the hard cap.
+			specs[i].allowTruncate = true
+			plan, _ = renderLeadRound2Batch(ctx, &specs[i])
+		}
 		plan.BatchID = specs[i].batchID
 		plans = append(plans, plan)
 	}
@@ -272,24 +313,20 @@ func renderLeadRound2Batch(
 	}
 	catalog := buildLeadRound2EvidenceCatalog(ctx, spec)
 	prefix := renderLeadRound2Prefix(ctx, spec, enableTools, maxTurns)
-	suffix := renderLeadRound2Suffix(ctx, spec, catalog, allowTruncate && len(spec.unowned) > 0)
-	available := leadRound2PromptEffectiveLimit - diffpack.EffectivePromptBytes(prefix) - diffpack.EffectivePromptBytes(suffix)
-	if len(catalog.renderOrder) > 0 {
-		available -= diffpack.EffectivePromptBytes("<shared_evidence>\n</shared_evidence>\n")
+	prefixEff := diffpack.EffectivePromptBytes(prefix)
+	summaryTruncated := allowTruncate && len(spec.unowned) > 0
+	suffixBase := renderLeadRound2Suffix(ctx, spec, catalog, summaryTruncated, 0)
+	baseSuffixEff := diffpack.EffectivePromptBytes(suffixBase)
+	shared, ok := fitLeadRound2Evidence(catalog, spec, allowTruncate, prefixEff, baseSuffixEff)
+	if !ok {
+		return LeadRound2PromptPlan{}, false
 	}
-	if !allowTruncate {
-		if catalog.fullEvidenceEff() > available {
-			return LeadRound2PromptPlan{}, false
-		}
-		catalog.applyFullBodies()
-	} else {
-		catalog.fitEvidenceToBudget(available, spec, ctx)
+	prompt, ok := renderLeadRound2PromptWithDiff(ctx, spec, catalog, prefix, shared, suffixBase, summaryTruncated, prefixEff, baseSuffixEff)
+	if !ok {
+		return LeadRound2PromptPlan{}, false
 	}
-	shared := renderLeadRound2SharedEvidenceBlock(catalog, spec)
-	prompt := prefix + shared + suffix
 	effective := diffpack.EffectivePromptBytes(prompt)
-	reportTruncated := spec.includeSpecRerun && len(strings.TrimSpace(spec.specRerunReport)) > leadSpecRerunReportMaxBytes
-	truncated := (allowTruncate && catalog.anyTruncated()) || reportTruncated
+	truncated := leadRound2BatchTruncated(spec, catalog, allowTruncate, prompt)
 	plan := LeadRound2PromptPlan{
 		Prompt:           prompt,
 		EnableTools:      enableTools || truncated,
@@ -303,7 +340,79 @@ func renderLeadRound2Batch(
 		includeSpecRerun: spec.includeSpecRerun,
 		routeDeltaDiff:   spec.routeDeltaDiff,
 	}
-	return plan, effective <= leadRound2PromptEffectiveLimit || allowTruncate
+	return plan, true
+}
+
+func leadRound2BatchTruncated(
+	spec *leadRound2BatchSpec,
+	catalog *leadRound2EvidenceCatalog,
+	allowTruncate bool,
+	prompt string,
+) bool {
+	if allowTruncate && catalog.anyTruncated() {
+		return true
+	}
+	if spec.includeSpecRerun && len(strings.TrimSpace(spec.specRerunReport)) > leadSpecRerunReportMaxBytes {
+		return true
+	}
+	if !spec.finalCheck || !spec.includeNetDiff {
+		return false
+	}
+	return strings.Contains(prompt, "... [diff truncated") ||
+		strings.Contains(prompt, "diff omitted") ||
+		strings.Contains(prompt, "diff exceeds 64 KiB")
+}
+
+func fitLeadRound2Evidence(
+	catalog *leadRound2EvidenceCatalog,
+	spec *leadRound2BatchSpec,
+	allowTruncate bool,
+	prefixEff, baseSuffixEff int,
+) (string, bool) {
+	available := leadRound2PromptEffectiveLimit - prefixEff - baseSuffixEff
+	if len(catalog.renderOrder) > 0 {
+		available -= diffpack.EffectivePromptBytes("<shared_evidence>\n</shared_evidence>\n")
+	}
+	if !allowTruncate {
+		if catalog.fullEvidenceEff() > available {
+			return "", false
+		}
+		catalog.applyFullBodies()
+	} else {
+		catalog.fitEvidenceToBudget(available)
+	}
+	return renderLeadRound2SharedEvidenceBlock(catalog, spec), true
+}
+
+func renderLeadRound2PromptWithDiff(
+	ctx *leadRound2PlanContext,
+	spec *leadRound2BatchSpec,
+	catalog *leadRound2EvidenceCatalog,
+	prefix, shared, suffixBase string,
+	summaryTruncated bool,
+	prefixEff, baseSuffixEff int,
+) (string, bool) {
+	diffBudget := 0
+	if spec.finalCheck && spec.includeNetDiff {
+		diffBudget = max(leadRound2PromptEffectiveLimit-prefixEff-diffpack.EffectivePromptBytes(shared)-baseSuffixEff, 0)
+	}
+	suffix := suffixBase
+	if spec.finalCheck && spec.includeNetDiff {
+		suffix = renderLeadRound2Suffix(ctx, spec, catalog, summaryTruncated, diffBudget)
+	}
+	prompt := prefix + shared + suffix
+	effective := diffpack.EffectivePromptBytes(prompt)
+	for effective > leadRound2PromptEffectiveLimit && diffBudget > 0 {
+		over := max(effective-leadRound2PromptEffectiveLimit, 64)
+		diffBudget = max(diffBudget-over, 0)
+		suffix = renderLeadRound2Suffix(ctx, spec, catalog, summaryTruncated, diffBudget)
+		prompt = prefix + shared + suffix
+		effective = diffpack.EffectivePromptBytes(prompt)
+	}
+	if effective > leadRound2PromptEffectiveLimit {
+		return "", false
+	}
+	return prompt, true
 }
 
 func leadRound2SpecFindingIDs(ctx *leadRound2PlanContext, spec *leadRound2BatchSpec) []string {
@@ -363,14 +472,15 @@ func buildLeadRound2FindingSpecs(ctx *leadRound2PlanContext) []leadRound2BatchSp
 	}
 	addUnit := func(unitIdx int) {
 		trial := current
+		trial.finalCheck = ctx.finalCheck
 		trial.findings = append(append([]int(nil), current.findings...), unitIdx)
 		if len(trial.findings) > leadBatchMaxDecisionItems {
 			flush()
-			trial = leadRound2BatchSpec{findings: []int{unitIdx}}
+			trial = leadRound2BatchSpec{findings: []int{unitIdx}, finalCheck: ctx.finalCheck}
 		} else if len(current.findings) > 0 {
 			if _, fits := renderLeadRound2Batch(ctx, &trial); !fits {
 				flush()
-				trial = leadRound2BatchSpec{findings: []int{unitIdx}}
+				trial = leadRound2BatchSpec{findings: []int{unitIdx}, finalCheck: ctx.finalCheck}
 			}
 		}
 		if len(trial.findings) == 1 && len(current.findings) == 0 {
@@ -379,9 +489,10 @@ func buildLeadRound2FindingSpecs(ctx *leadRound2PlanContext) []leadRound2BatchSp
 					findings:      []int{unitIdx},
 					overflow:      true,
 					allowTruncate: true,
+					finalCheck:    ctx.finalCheck,
 				}
 				specs = append(specs, overflowSpec)
-				current = leadRound2BatchSpec{}
+				current = leadRound2BatchSpec{finalCheck: ctx.finalCheck}
 				return
 			}
 		}
@@ -454,6 +565,13 @@ func buildLeadRound2SweepSpecs(
 	return appendSweepSpecRerun(ctx, specs, current, report)
 }
 
+func leadRound2BaseSpec(ctx *leadRound2PlanContext) leadRound2BatchSpec {
+	if ctx == nil {
+		return leadRound2BatchSpec{}
+	}
+	return leadRound2BatchSpec{finalCheck: ctx.finalCheck}
+}
+
 func groupSweepHunksByFile(ctx *leadRound2PlanContext, unowned []int) []leadSweepFileGroup {
 	groups := make([]leadSweepFileGroup, 0)
 	byPath := make(map[string]int)
@@ -478,7 +596,8 @@ func buildSweepFileGroupSpecs(
 	groups []leadSweepFileGroup,
 ) (specs []leadRound2BatchSpec, current *leadRound2BatchSpec) {
 	specs = make([]leadRound2BatchSpec, 0)
-	current = &leadRound2BatchSpec{}
+	initial := leadRound2BaseSpec(ctx)
+	current = &initial
 	for _, group := range groups {
 		trial := *current
 		trial.unowned = append(append([]int(nil), current.unowned...), group.hunks...)
@@ -488,14 +607,15 @@ func buildSweepFileGroupSpecs(
 		}
 		if len(current.unowned) > 0 {
 			specs = append(specs, *current)
-			trial = leadRound2BatchSpec{unowned: append([]int(nil), group.hunks...)}
+			trial = leadRound2BatchSpec{unowned: append([]int(nil), group.hunks...), finalCheck: ctx.finalCheck}
 			if _, fits := renderLeadRound2Batch(ctx, &trial); fits {
 				current = &trial
 				continue
 			}
 		}
-		specs = append(specs, leadRound2BatchSpec{unowned: append([]int(nil), group.hunks...), allowTruncate: true})
-		current = &leadRound2BatchSpec{}
+		specs = append(specs, leadRound2BatchSpec{unowned: append([]int(nil), group.hunks...), allowTruncate: true, finalCheck: ctx.finalCheck})
+		empty := leadRound2BaseSpec(ctx)
+		current = &empty
 	}
 	return specs, current
 }
@@ -516,7 +636,7 @@ func attachSweepUnrefEmp(
 			specs[len(specs)-1] = last
 			return specs, current
 		}
-		specs = append(specs, leadRound2BatchSpec{unrefEmp: append([]int(nil), unrefEmp...), allowTruncate: true})
+		specs = append(specs, leadRound2BatchSpec{unrefEmp: append([]int(nil), unrefEmp...), allowTruncate: true, finalCheck: ctx.finalCheck})
 		return specs, current
 	}
 	trial := *current
@@ -527,8 +647,9 @@ func attachSweepUnrefEmp(
 	if len(current.unowned) > 0 || len(current.unrefEmp) > 0 {
 		specs = append(specs, *current)
 	}
-	specs = append(specs, leadRound2BatchSpec{unrefEmp: append([]int(nil), unrefEmp...), allowTruncate: true})
-	return specs, &leadRound2BatchSpec{}
+	specs = append(specs, leadRound2BatchSpec{unrefEmp: append([]int(nil), unrefEmp...), allowTruncate: true, finalCheck: ctx.finalCheck})
+	empty := leadRound2BaseSpec(ctx)
+	return specs, &empty
 }
 
 func appendSweepSpecRerun(
@@ -550,7 +671,7 @@ func appendSweepSpecRerun(
 				return specs
 			}
 		}
-		trial := leadRound2BatchSpec{includeSpecRerun: true, specRerunReport: report}
+		trial := leadRound2BatchSpec{includeSpecRerun: true, specRerunReport: report, finalCheck: ctx.finalCheck}
 		if _, fits := renderLeadRound2Batch(ctx, &trial); !fits {
 			trial.allowTruncate = true
 		}
@@ -558,7 +679,7 @@ func appendSweepSpecRerun(
 		return specs
 	}
 	if len(specs) == 0 {
-		specs = append(specs, leadRound2BatchSpec{})
+		specs = append(specs, leadRound2BaseSpec(ctx))
 	}
 	return specs
 }
@@ -693,7 +814,7 @@ func (c *leadRound2EvidenceCatalog) addDeltaHunks(
 			continue
 		}
 		hunk := &ctx.hunks[hunkIdx]
-		key := strings.TrimSpace(hunk.Raw)
+		key := leadDeltaHunkIdentity(hunk)
 		if existing, ok := c.deltaByBody[key]; ok {
 			c.deltaByHunk[hunkIdx] = existing
 			continue
@@ -729,6 +850,18 @@ func (c *leadRound2EvidenceCatalog) appendDeltaHunk(
 	c.renderOrder = append(c.renderOrder, leadRound2EvidenceRef{kind: leadEvidenceKindDelta, index: idx})
 }
 
+func leadDeltaHunkIdentity(hunk *leadDeltaHunk) string {
+	if hunk == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%s\x00%s",
+		hunk.Path, hunk.OldPath, hunk.StartLine, hunk.EndLine, hunk.Status, strings.TrimSpace(hunk.Raw))
+}
+
+func leadEmpiricalLayerIdentity(attrs, body string) string {
+	return strings.TrimSpace(attrs) + "\x00" + body
+}
+
 func (c *leadRound2EvidenceCatalog) addEmpiricalLayers(ctx *leadRound2PlanContext, layerOrder []int) {
 	if ctx.emp == nil {
 		return
@@ -741,7 +874,8 @@ func (c *leadRound2EvidenceCatalog) addEmpiricalLayers(ctx *leadRound2PlanContex
 			continue
 		}
 		body := ctx.emp.layers[layerIdx]
-		if existing, ok := c.empByBody[body]; ok {
+		key := leadEmpiricalLayerIdentity(ctx.emp.attrs, body)
+		if existing, ok := c.empByBody[key]; ok {
 			c.empByLayer[layerIdx] = existing
 			continue
 		}
@@ -760,7 +894,7 @@ func (c *leadRound2EvidenceCatalog) appendEmpiricalLayer(layerIdx int, body, att
 	idx := len(c.empEntries)
 	c.empEntries = append(c.empEntries, entry)
 	c.empByLayer[layerIdx] = idx
-	c.empByBody[body] = idx
+	c.empByBody[leadEmpiricalLayerIdentity(attrs, body)] = idx
 	c.renderOrder = append(c.renderOrder, leadRound2EvidenceRef{kind: leadEvidenceKindEmpirical, index: idx})
 }
 
@@ -859,22 +993,60 @@ func (c *leadRound2EvidenceCatalog) anyTruncated() bool {
 	return false
 }
 
-func (c *leadRound2EvidenceCatalog) fitEvidenceToBudget(
-	available int,
-	spec *leadRound2BatchSpec,
-	ctx *leadRound2PlanContext,
-) {
-	remaining := max(available, 0)
-	for _, ref := range c.renderOrder {
+func (c *leadRound2EvidenceCatalog) fitEvidenceToBudget(available int) {
+	if c == nil {
+		return
+	}
+	minTotal := 0
+	minimums := make([]int, len(c.renderOrder))
+	for i, ref := range c.renderOrder {
+		minimums[i] = c.minimumRenderCost(ref)
+		minTotal += minimums[i]
+	}
+	slack := max(available-minTotal, 0)
+	for i, ref := range c.renderOrder {
+		budget := minimums[i] + slack
+		remaining := budget
 		switch ref.kind {
 		case leadEvidenceKindDelta:
 			fitDeltaEntry(&c.deltaEntries[ref.index], &remaining)
 		case leadEvidenceKindEmpirical:
 			fitEmpEntry(&c.empEntries[ref.index], &remaining)
 		}
+		used := budget - remaining
+		if extra := max(used-minimums[i], 0); extra > 0 {
+			slack = max(slack-extra, 0)
+		}
 	}
-	_ = spec
-	_ = ctx
+}
+
+func (c *leadRound2EvidenceCatalog) minimumRenderCost(ref leadRound2EvidenceRef) int {
+	switch ref.kind {
+	case leadEvidenceKindDelta:
+		if ref.index < 0 || ref.index >= len(c.deltaEntries) {
+			return 0
+		}
+		copied := c.deltaEntries[ref.index]
+		copied.Body = ""
+		copied.Pointer = ""
+		copied.InlineStart = 0
+		copied.InlineEnd = 0
+		copied.Truncated = true
+		copied.Full = false
+		return diffpack.EffectivePromptBytes(renderLeadRound2DeltaSlice(&copied))
+	case leadEvidenceKindEmpirical:
+		if ref.index < 0 || ref.index >= len(c.empEntries) {
+			return 0
+		}
+		copied := c.empEntries[ref.index]
+		copied.Body = ""
+		copied.Notice = ""
+		copied.Pointer = ""
+		copied.Truncated = true
+		return diffpack.EffectivePromptBytes(renderLeadRound2EmpiricalBlock(&copied))
+	default:
+		return 0
+	}
 }
 
 func fitDeltaEntry(entry *leadRound2DeltaEntry, remaining *int) {
@@ -884,52 +1056,67 @@ func fitDeltaEntry(entry *leadRound2DeltaEntry, remaining *int) {
 	entry.Body = entry.Raw
 	entry.Truncated = false
 	entry.Pointer = ""
+	entry.Full = false
+	entry.InlineStart = 0
+	entry.InlineEnd = 0
 	if entry.FullBytes <= *remaining {
+		entry.Full = true
 		*remaining -= entry.FullBytes
 		return
 	}
-	entry.Truncated = true
-	if tryDeltaExcerpt(entry, remaining) {
-		return
-	}
+	// Minimal truncated header must be accounted for even when no body or
+	// pointer fits; otherwise the rendered shared_evidence block overruns the
+	// batch budget.
 	entry.Body = ""
-	entry.Pointer = renderLeadDeltaPointer(entry, 0, 0, nil)
-	emptyCost := diffpack.EffectivePromptBytes(renderLeadRound2DeltaSlice(entry)) + diffpack.EffectivePromptBytes(entry.Pointer)
-	if emptyCost <= *remaining {
-		*remaining -= emptyCost
+	entry.Truncated = true
+	baseCost := diffpack.EffectivePromptBytes(renderLeadRound2DeltaSlice(entry))
+	if baseCost > *remaining {
+		*remaining -= baseCost
 		return
 	}
-	entry.Pointer = ""
-	entry.Truncated = true
-}
-
-func tryDeltaExcerpt(entry *leadRound2DeltaEntry, remaining *int) bool {
+	*remaining -= baseCost
+	budget := *remaining
+	if budget < leadMinGiantExcerptBytes {
+		return
+	}
 	anchor := entry.AnchorLine
 	if anchor <= 0 {
 		anchor = entry.StartLine
 	}
-	pointer := renderLeadDeltaPointer(entry, 0, 0, nil)
-	pointerCost := diffpack.EffectivePromptBytes(pointer) + 128
-	headerCost := diffpack.EffectivePromptBytes(renderLeadRound2DeltaSlice(&leadRound2DeltaEntry{
-		ID: entry.ID, Path: entry.Path, StartLine: entry.StartLine, EndLine: entry.EndLine,
-		Truncated: true, InlineStart: entry.StartLine, InlineEnd: entry.EndLine, Full: true,
-	})) + 64
-	bodyBudget := *remaining - headerCost - pointerCost
-	if bodyBudget < leadMinGiantExcerptBytes {
-		return false
-	}
-	cost, ok := applyDeltaExcerpt(entry, anchor, bodyBudget)
-	if !ok {
-		return false
-	}
-	if cost > *remaining {
-		cost, ok = applyDeltaExcerpt(entry, anchor, bodyBudget-(cost-*remaining)-64)
-		if !ok || cost > *remaining {
-			return false
+	for range 3 {
+		entry.Body = ""
+		entry.Pointer = ""
+		entry.InlineStart = 0
+		entry.InlineEnd = 0
+		entry.Truncated = true
+		cost, ok := applyDeltaExcerpt(entry, anchor, budget)
+		if !ok {
+			break
 		}
+		incremental := cost - baseCost
+		if incremental <= *remaining {
+			if incremental > 0 {
+				*remaining -= incremental
+			}
+			return
+		}
+		over := incremental - *remaining
+		if budget-over-64 < leadMinGiantExcerptBytes {
+			break
+		}
+		budget -= over + 64
 	}
-	*remaining -= cost
-	return true
+	entry.Body = ""
+	entry.InlineStart = 0
+	entry.InlineEnd = 0
+	entry.Truncated = true
+	entry.Pointer = renderLeadDeltaPointer(entry, 0, 0, nil)
+	pointerCost := diffpack.EffectivePromptBytes(entry.Pointer)
+	if pointerCost <= *remaining {
+		*remaining -= pointerCost
+		return
+	}
+	entry.Pointer = ""
 }
 
 func applyDeltaExcerpt(entry *leadRound2DeltaEntry, anchor, bodyBudget int) (int, bool) {
@@ -956,37 +1143,43 @@ func fitEmpEntry(entry *leadRound2EmpEntry, remaining *int) {
 	entry.Truncated = false
 	entry.Notice = ""
 	entry.Pointer = ""
-	fullCost := entry.FullBytes
-	if fullCost <= *remaining {
-		*remaining -= fullCost
+	if entry.FullBytes <= *remaining {
+		*remaining -= entry.FullBytes
 		return
 	}
-	entry.Truncated = true
-	entry.Notice = empiricalTruncNotice
-	noticeCost := diffpack.EffectivePromptBytes(entry.Notice)
-	headerCost := diffpack.EffectivePromptBytes(renderLeadRound2EmpiricalBlock(&leadRound2EmpEntry{
-		ID: entry.ID, Attrs: entry.Attrs, Truncated: true,
-	}))
-	bodyBudget := *remaining - headerCost - noticeCost
-	if bodyBudget > 0 {
-		entry.Body = capPromptText(entry.FullBody, bodyBudget)
-		if strings.TrimSpace(entry.Body) != "" {
-			cost := diffpack.EffectivePromptBytes(renderLeadRound2EmpiricalBlock(entry))
-			if cost <= *remaining {
-				*remaining -= cost
-				return
-			}
-		}
-	}
 	entry.Body = ""
-	cost := diffpack.EffectivePromptBytes(renderLeadRound2EmpiricalBlock(entry))
-	if cost <= *remaining {
-		*remaining -= cost
-	} else {
-		entry.Notice = ""
-		entry.Truncated = true
-		entry.Pointer = ""
+	entry.Truncated = true
+	entry.Notice = ""
+	baseCost := diffpack.EffectivePromptBytes(renderLeadRound2EmpiricalBlock(entry))
+	if baseCost > *remaining {
+		*remaining -= baseCost
+		return
 	}
+	*remaining -= baseCost
+	entry.Notice = empiricalTruncNotice
+	noticeCost := diffpack.EffectivePromptBytes(renderLeadRound2EmpiricalBlock(entry)) - baseCost
+	if noticeCost > *remaining {
+		entry.Notice = ""
+		return
+	}
+	bodyBudget := *remaining - noticeCost
+	if bodyBudget <= 0 {
+		entry.Body = ""
+		*remaining -= noticeCost
+		return
+	}
+	entry.Body = capPromptText(entry.FullBody, bodyBudget)
+	if strings.TrimSpace(entry.Body) == "" {
+		*remaining -= noticeCost
+		return
+	}
+	cost := diffpack.EffectivePromptBytes(renderLeadRound2EmpiricalBlock(entry))
+	if incremental := cost - baseCost; incremental > *remaining {
+		entry.Body = ""
+		*remaining -= noticeCost
+		return
+	}
+	*remaining -= max(cost-baseCost, 0)
 }
 
 func renderLeadRound2DeltaSlice(entry *leadRound2DeltaEntry) string {
@@ -1236,6 +1429,7 @@ func renderLeadRound2Suffix(
 	spec *leadRound2BatchSpec,
 	catalog *leadRound2EvidenceCatalog,
 	summaryTruncated bool,
+	diffBudget int,
 ) string {
 	var b strings.Builder
 	writeLeadRound2Packets(&b, ctx, spec, catalog)
@@ -1254,14 +1448,54 @@ func renderLeadRound2Suffix(
 		}
 		b.WriteString("</spec_rerun_report>\n")
 	}
-	if spec.finalCheck {
+	if spec.finalCheck && spec.includeNetDiff {
 		referenced := catalog.deltaRawBodies()
-		writeRound2DeltaDiff(&b, ctx.req.Round, filterNetDiffHunks(ctx.req.DeltaDiff, referenced), ctx.req.PatchPath)
-		writeLeadNetDiff(&b, filterNetDiffHunks(ctx.req.NetDiff, referenced), ctx.req.PatchPath)
+		delta := filterNetDiffHunks(ctx.req.DeltaDiff, referenced)
+		net := filterNetDiffHunks(ctx.req.NetDiff, referenced)
+		deltaBudget, netBudget := splitLeadDiffBudget(diffBudget, delta, net)
+		if deltaBudget >= maxInlineDiffBytes {
+			writeRound2DeltaDiff(&b, ctx.req.Round, delta, ctx.req.PatchPath)
+		} else {
+			writeRound2DeltaDiffLimit(&b, ctx.req.Round, delta, ctx.req.PatchPath, deltaBudget)
+		}
+		if netBudget >= maxInlineDiffBytes {
+			writeLeadNetDiff(&b, net, ctx.req.PatchPath)
+		} else {
+			writeLeadNetDiffLimit(&b, net, ctx.req.PatchPath, netBudget)
+		}
 	}
 	writeExemptionPrecedentEnforcement(&b, ctx.precedent, "delta_new_findings")
 	b.WriteString("</cr_lead_reviewer>\n")
 	return b.String()
+}
+
+func splitLeadDiffBudget(total int, delta, net string) (deltaBudget, netBudget int) {
+	if total <= 0 {
+		return 0, 0
+	}
+	deltaEmpty := strings.TrimSpace(delta) == ""
+	netEmpty := strings.TrimSpace(net) == ""
+	switch {
+	case deltaEmpty && netEmpty:
+		return 0, 0
+	case deltaEmpty:
+		return 0, total
+	case netEmpty:
+		return total, 0
+	}
+	deltaEff := diffpack.EffectivePromptBytes(delta)
+	netEff := diffpack.EffectivePromptBytes(net)
+	if deltaEff+netEff <= total {
+		return deltaEff, netEff
+	}
+	half := total / 2
+	if deltaEff <= half {
+		return deltaEff, total - deltaEff
+	}
+	if netEff <= half {
+		return total - netEff, netEff
+	}
+	return half, total - half
 }
 
 func writeLeadRound2ToolBudgetRule(

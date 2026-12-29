@@ -746,12 +746,14 @@ func TestLargeScaleConcurrentArchShardsAndLeadChunkedArbitration(t *testing.T) {
 func TestWaveCheckpointSameSnapshotResumeInvalidationAndNoCache(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	seedWaveSweepBaseRepo(t, f)
-	f.WriteConfig("session:\n  shard_max_files: 3\n")
+	f.WriteConfig("concurrency: 1\nsession:\n  shard_max_files: 3\n")
 
-	// Run 1: correctness fails once (shard 1) and lead_reviewer fails -> exit 1,
-	// leaving successful shard/lens entries in wave_checkpoint/.
+	// Run 1: correctness shard 1 fails through its unified timeout retry and
+	// lead_reviewer fails -> exit 1, leaving successful shard/lens entries in
+	// wave_checkpoint/.
 	sr1 := newWaveSweepCleanRunner(`{"new_findings":[],"suppressed_by_precedent":[]}`)
 	sr1.OnRoleCall("correctness", 0, testutil.ScriptedResponse{Err: runner.ErrTimeout})
+	sr1.OnRoleCall("correctness", 1, testutil.ScriptedResponse{Err: runner.ErrTimeout})
 	sr1.OnRole("lead_reviewer", testutil.ScriptedResponse{Err: errors.New("transient lead failure")})
 	if code1, _, _ := runWaveSweepCLI(t, f, sr1, "start", "--json"); code1 != protocol.ExitRuntimeError {
 		t.Fatalf("run 1 exit = %d, want 1", code1)

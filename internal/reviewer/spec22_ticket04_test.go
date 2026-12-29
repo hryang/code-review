@@ -30,30 +30,40 @@ func TestSpec22Round1SharedEvidenceDedupeSnapshotV2AndBatchCap(t *testing.T) {
 		t.Fatalf("clusters = %d, want 2", len(res.Clusters))
 	}
 	rendered := RenderLeadCandidateClusters(res.Clusters, 1, 1)
-	if got := strings.Count(rendered, "R0_DEDUPE_MARKER"); got != 1 {
-		t.Fatalf("duplicate identical R0 bodies must be emitted once, count=%d:\n%s", got, rendered)
+	if got := strings.Count(rendered, "R0_DEDUPE_MARKER"); got != 2 {
+		t.Fatalf("cross-file identical R0 bodies must stay distinct (one per file), count=%d:\n%s", got, rendered)
 	}
-	if got := strings.Count(rendered, "<r0_slice "); got != 1 {
-		t.Fatalf("shared R0 table entries = %d, want 1:\n%s", got, rendered)
+	if got := strings.Count(rendered, "<r0_slice "); got != 2 {
+		t.Fatalf("shared R0 table entries = %d, want 2 (cross-file bodies must not alias):\n%s", got, rendered)
 	}
 	sharedIdx := strings.Index(rendered, "<shared_evidence>")
 	clustersIdx := strings.Index(rendered, "<candidate_clusters ")
 	if sharedIdx < 0 || clustersIdx < 0 || sharedIdx > clustersIdx {
 		t.Fatalf("shared_evidence must be a top-level sibling before candidate_clusters:\n%s", rendered)
 	}
-	if got := strings.Count(rendered, `r0_refs="r0_1@`); got != 2 {
-		t.Fatalf("both clusters must reference the shared r0_1 foreign key, count=%d:\n%s", got, rendered)
+	for _, wantRef := range []string{
+		`id="r0_1" path="pkg/a/a.go" lines="3-6"`,
+		`id="r0_2" path="pkg/b/b.go" lines="3-6"`,
+		`r0_refs="r0_1@pkg/a/a.go:3-6"`,
+		`r0_refs="r0_2@pkg/b/b.go:3-6"`,
+	} {
+		if !strings.Contains(rendered, wantRef) {
+			t.Errorf("cross-file shared R0 missing foreign key identity %q:\n%s", wantRef, rendered)
+		}
 	}
 	if eff := diffpack.EffectivePromptBytes(rendered); eff > leadBatchMaxEffectiveBytes {
 		t.Fatalf("rendered candidate batch eff=%d > 64 KiB", eff)
 	}
 
 	snapshot := res.Snapshot()
-	if snapshot.SnapshotVersion != leadCandidateSnapshotVersion || len(snapshot.SharedR0) != 1 {
-		t.Fatalf("snapshot version=%d shared_r0=%d, want 2/1", snapshot.SnapshotVersion, len(snapshot.SharedR0))
+	if snapshot.SnapshotVersion != leadCandidateSnapshotVersion || len(snapshot.SharedR0) != 2 {
+		t.Fatalf("snapshot version=%d shared_r0=%d, want 2/2", snapshot.SnapshotVersion, len(snapshot.SharedR0))
 	}
 	if len(snapshot.Clusters) != 2 || len(snapshot.Clusters[0].R0Refs) != 1 || len(snapshot.Clusters[1].R0Refs) != 1 {
 		t.Fatalf("snapshot clusters missing r0_refs: %+v", snapshot.Clusters)
+	}
+	if snapshot.Clusters[0].R0Refs[0] == snapshot.Clusters[1].R0Refs[0] {
+		t.Fatalf("cross-file clusters must not share one R0 foreign key: %+v", snapshot.Clusters)
 	}
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
@@ -62,16 +72,24 @@ func TestSpec22Round1SharedEvidenceDedupeSnapshotV2AndBatchCap(t *testing.T) {
 	if strings.Contains(string(raw), `"code_snippet_r0"`) {
 		t.Fatalf("snapshot_version 2 must not embed per-cluster code_snippet_r0:\n%s", raw)
 	}
-	if got := strings.Count(string(raw), "R0_DEDUPE_MARKER"); got != 1 {
-		t.Fatalf("v2 snapshot R0 marker count=%d, want 1", got)
+	if got := strings.Count(string(raw), "R0_DEDUPE_MARKER"); got != 2 {
+		t.Fatalf("v2 snapshot R0 marker count=%d, want 2", got)
 	}
 
-	// Overlapping same-path ranges also reuse one shared entry.
+	// Identical identity (body + path + start/end) still dedupes.
+	samePathCatalog := newLeadSharedR0Catalog()
+	sameRef1 := samePathCatalog.add("body one", "pkg/a/a.go", 3, 8, "full", false)
+	sameRef2 := samePathCatalog.add("body one", "pkg/a/a.go", 3, 8, "full", false)
+	if sameRef1 == "" || sameRef1 != sameRef2 || len(samePathCatalog.entries) != 1 {
+		t.Fatalf("identical R0 identity must share one entry: ref1=%q ref2=%q entries=%d", sameRef1, sameRef2, len(samePathCatalog.entries))
+	}
+
+	// Overlapping non-containing ranges must not alias one shared entry.
 	catalog := newLeadSharedR0Catalog()
 	ref1 := catalog.add("body one", "pkg/a/a.go", 3, 8, "full", false)
 	ref2 := catalog.add("body two", "pkg/a/a.go", 5, 10, "full", false)
-	if ref1 == "" || ref1 != ref2 || len(catalog.entries) != 1 {
-		t.Fatalf("overlapping R0 ranges must share one entry: ref1=%q ref2=%q entries=%d", ref1, ref2, len(catalog.entries))
+	if ref1 == "" || ref2 == "" || ref1 == ref2 || len(catalog.entries) != 2 {
+		t.Fatalf("overlapping non-containing R0 ranges must remain distinct: ref1=%q ref2=%q entries=%d", ref1, ref2, len(catalog.entries))
 	}
 
 	// Large duplicate snapshots remain well under the 512 KiB replay capture cap.

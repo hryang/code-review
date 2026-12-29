@@ -15,29 +15,56 @@ import (
 
 const maxScopeCollectorLineBytes = 64 * 1024
 
-var goTestSummaryLineRE = regexp.MustCompile(`^(ok|FAIL|\?)[ \t]+(\S+)(.*)$`)
+var (
+	goTestSummaryLineRE   = regexp.MustCompile(`^(ok|FAIL|\?)[ \t]+(\S+)(.*)$`)
+	pytestResultLineRE    = regexp.MustCompile(`^(.+?\.py)(?:::[^\s]+)?\s+(PASSED|FAILED|ERROR|XPASS|XFAIL|SKIPPED)\b`)
+	pytestSummaryLineRE   = regexp.MustCompile(`^(PASSED|FAILED|ERROR)\s+(.+?\.py)(?:::|\s|$)`)
+	cargoRunningFileRE    = regexp.MustCompile(`^Running\s+(?:unittests\s+)?(\S+\.rs)\s+\(`)
+	cargoTestResultLineRE = regexp.MustCompile(`^test\s+(\S+)\s+\.{3}\s+(ok|FAILED|ignored)`)
+	jsPassFailLineRE      = regexp.MustCompile(`^(PASS|FAIL)\s+(\S+\.(?:[cm]?[jt]sx?))(?:\s|$)`)
+)
 
 // scopeCollector parses the untruncated raw test output stream line by line so
 // structured PassedScopes / FailedScopes survive head/tail prompt truncation.
+// Go summaries, pytest verbose/summary lines, and cargo Running/test lines are
+// structured; unrecognized non-Go output stays fail-closed with no scopes.
 type scopeCollector struct {
 	mu           sync.Mutex
+	tmpDir       string
 	modulePath   string
 	layer        string
+	kind         string
 	isGo         bool
+	cargoFile    string
 	pending      []byte
 	passed       map[string]bool
 	failed       map[string]bool
 	buildOrSetup bool
+	sourceScopes map[string][]string
 }
 
 func newScopeCollector(tmpDir, layer, bin, label string) *scopeCollector {
 	isGo := bin == "go" || (layer == layerExplicitTestCmd && strings.Contains(label, "go test"))
+	kind := "generic"
+	switch {
+	case isGo:
+		kind = "go"
+	case bin == runnerPytest || (layer == layerExplicitTestCmd && strings.Contains(label, runnerPytest)):
+		kind = runnerPytest
+	case bin == runnerCargo || (layer == layerExplicitTestCmd && strings.Contains(label, "cargo test")):
+		kind = "cargo"
+	case bin == "jest" || bin == "vitest" || strings.Contains(label, "jest") || strings.Contains(label, "vitest") || strings.Contains(label, "npm test") || strings.Contains(label, "pnpm test") || strings.Contains(label, "yarn test"):
+		kind = "js"
+	}
 	return &scopeCollector{
-		modulePath: readGoModulePath(tmpDir),
-		layer:      layer,
-		isGo:       isGo,
-		passed:     make(map[string]bool),
-		failed:     make(map[string]bool),
+		tmpDir:       tmpDir,
+		modulePath:   readGoModulePath(tmpDir),
+		layer:        layer,
+		kind:         kind,
+		isGo:         isGo,
+		passed:       make(map[string]bool),
+		failed:       make(map[string]bool),
+		sourceScopes: make(map[string][]string),
 	}
 }
 
@@ -88,12 +115,36 @@ func (c *scopeCollector) appendPending(chunk []byte) {
 
 func (c *scopeCollector) consumeLine(raw string) {
 	line := strings.TrimRight(raw, "\r")
-	if c.isGo && (strings.Contains(line, "[build failed]") || strings.Contains(line, "[setup failed]")) {
+	if c.kind == "go" && (strings.Contains(line, "[build failed]") || strings.Contains(line, "[setup failed]")) {
 		c.buildOrSetup = true
 	}
-	if !c.isGo {
+	switch c.kind {
+	case "go":
+		c.consumeGoLine(line)
+	case runnerPytest:
+		c.consumePytestLine(line)
+	case "cargo":
+		c.consumeCargoLine(line)
+	case "js":
+		c.consumeJSLine(line)
+	}
+}
+
+func (c *scopeCollector) consumeJSLine(line string) {
+	m := jsPassFailLineRE.FindStringSubmatch(strings.TrimSpace(line))
+	if len(m) != 3 {
 		return
 	}
+	target := c.passed
+	if m[1] == "FAIL" {
+		target = c.failed
+	}
+	for _, scope := range c.scopesForTestFile(m[2]) {
+		target[scope] = true
+	}
+}
+
+func (c *scopeCollector) consumeGoLine(line string) {
 	m := goTestSummaryLineRE.FindStringSubmatch(line)
 	if m == nil {
 		return
@@ -108,6 +159,167 @@ func (c *scopeCollector) consumeLine(raw string) {
 	case "FAIL":
 		c.failed[scope] = true
 	}
+}
+
+func (c *scopeCollector) consumePytestLine(line string) {
+	trimmed := strings.TrimSpace(line)
+	if m := pytestResultLineRE.FindStringSubmatch(trimmed); len(m) == 3 {
+		c.recordPytestScopes(m[1], m[2])
+		return
+	}
+	if m := pytestSummaryLineRE.FindStringSubmatch(trimmed); len(m) == 3 {
+		c.recordPytestScopes(m[2], m[1])
+	}
+}
+
+func (c *scopeCollector) recordPytestScopes(testPath, status string) {
+	target := c.passed
+	switch status {
+	case testOutputFailed, "ERROR":
+		target = c.failed
+	case "PASSED", "XPASS", "XFAIL":
+	default:
+		return
+	}
+	for _, scope := range c.scopesForTestFile(testPath) {
+		target[scope] = true
+	}
+}
+
+func (c *scopeCollector) consumeCargoLine(line string) {
+	trimmed := strings.TrimSpace(line)
+	if m := cargoRunningFileRE.FindStringSubmatch(trimmed); len(m) == 2 {
+		c.cargoFile = normalizeSlashPath(m[1])
+		return
+	}
+	m := cargoTestResultLineRE.FindStringSubmatch(trimmed)
+	if len(m) != 3 || c.cargoFile == "" {
+		return
+	}
+	scope := scopeDirForPath(c.cargoFile)
+	if scope == "" {
+		return
+	}
+	switch m[2] {
+	case "ok":
+		c.passed[scope] = true
+	case testOutputFailed:
+		c.failed[scope] = true
+	}
+}
+
+func (c *scopeCollector) scopesForTestFile(rawPath string) []string {
+	norm := normalizeSlashPath(rawPath)
+	if norm == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, 3)
+	add := func(scope string) {
+		scope = normalizeSlashPath(scope)
+		if scope == "" || seen[scope] {
+			return
+		}
+		seen[scope] = true
+		out = append(out, scope)
+	}
+	add(scopeDirForPath(norm))
+	if strings.HasPrefix(norm, "tests/") {
+		add("tests")
+	}
+	for _, sourceScope := range c.lookupSourceScopes(norm) {
+		add(sourceScope)
+	}
+	return out
+}
+
+func scopeDirForPath(normPath string) string {
+	norm := normalizeSlashPath(normPath)
+	if norm == "" {
+		return ""
+	}
+	dir := path.Dir(norm)
+	if dir == "" || dir == "." || dir == "/" {
+		return "."
+	}
+	return dir
+}
+
+// lookupSourceScopes maps a conventional test file path to matching production
+// source directories inside the materialized snapshot tree. This lets non-Go
+// target-file scopes be satisfied when tests live under tests/ or __tests__/.
+func (c *scopeCollector) lookupSourceScopes(testPath string) []string {
+	if c == nil || strings.TrimSpace(c.tmpDir) == "" {
+		return nil
+	}
+	if c.sourceScopes == nil {
+		c.sourceScopes = make(map[string][]string)
+	}
+	if cached, ok := c.sourceScopes[testPath]; ok {
+		return cached
+	}
+	base := path.Base(testPath)
+	sourceBase := inferSourceBasename(base)
+	if sourceBase == "" || sourceBase == base {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	_ = filepath.WalkDir(c.tmpDir, func(full string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d == nil || d.IsDir() {
+			return nil
+		}
+		if d.Name() != sourceBase {
+			return nil
+		}
+		rel, relErr := filepath.Rel(c.tmpDir, full)
+		if relErr != nil {
+			return relErr
+		}
+		normRel := normalizeSlashPath(filepath.ToSlash(rel))
+		if normRel == testPath || strings.Contains(normRel, ".cr-") {
+			return nil
+		}
+		if scope := scopeDirForPath(normRel); scope != "" && !seen[scope] {
+			seen[scope] = true
+			out = append(out, scope)
+		}
+		return nil
+	})
+	slices.Sort(out)
+	c.sourceScopes[testPath] = out
+	return out
+}
+
+func inferSourceBasename(testBase string) string {
+	lower := strings.ToLower(testBase)
+	ext := path.Ext(lower)
+	stem := strings.TrimSuffix(testBase, path.Ext(testBase))
+	if isJSLikeExtension(ext) {
+		for _, marker := range []string{".test", ".spec"} {
+			if strings.HasSuffix(lower, marker+ext) {
+				return stem[:len(stem)-len(marker)] + path.Ext(testBase)
+			}
+		}
+		return ""
+	}
+	switch ext {
+	case ".py":
+		if strings.HasPrefix(lower, "test_") {
+			return testBase[len("test_"):]
+		}
+		if strings.HasSuffix(lower, "_test.py") {
+			return testBase[:len(testBase)-len("_test.py")] + ".py"
+		}
+	case ".rs":
+		if strings.HasPrefix(lower, "test_") {
+			return testBase[len("test_"):]
+		}
+	}
+	return ""
 }
 
 func (c *scopeCollector) feedText(text string) {
@@ -137,9 +349,8 @@ func (c *scopeCollector) finish(exitCode int, timedOut bool) (passed, failed []s
 		unattributed = c.buildOrSetup || timedOut ||
 			(exitCode != 0 && len(c.failed) == 0)
 	default:
-		if exitCode != 0 || timedOut {
-			unattributed = true
-		}
+		unattributed = c.buildOrSetup || timedOut ||
+			(exitCode != 0 && len(c.failed) == 0)
 	}
 	return passed, failed, unattributed
 }
