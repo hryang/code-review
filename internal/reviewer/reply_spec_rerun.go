@@ -2,7 +2,6 @@ package reviewer
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/hryang/code-review/internal/config"
-	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
@@ -20,10 +18,11 @@ import (
 )
 
 type replySpecOutcome struct {
-	report      string
-	inputTokens int64
-	summaries   []protocol.LensRunSummary
-	warnings    []protocol.Warning
+	report       string
+	inputTokens  int64
+	outputTokens int64
+	summaries    []protocol.LensRunSummary
+	warnings     []protocol.Warning
 }
 
 func replySpecPaths(req *protocol.ReplyRoundRequest) []string {
@@ -100,7 +99,7 @@ func (o *Orchestrator) runReplySpecRerun(
 				Lens:           lensIDSpec,
 				Status:         "skipped",
 				ResolvedSource: source,
-				SkipReason:     skipReasonDisabled,
+				SkipReason:     protocol.SkipReasonDisabled,
 			}},
 		}
 	}
@@ -129,7 +128,6 @@ func (o *Orchestrator) runReplySpecRerun(
 		SpecPaths:         specPaths,
 		MatchedPrecedents: matchedPrecedents,
 		DiffManifest:      BuildDiffManifest(req.NetDiff, nil),
-		SpecDeltaDiff:     req.SpecDeltaDiff,
 	}
 	if docs != nil {
 		repoCtx.CanonicalDocs = *docs
@@ -149,11 +147,13 @@ func (o *Orchestrator) runReplySpecRerun(
 	}
 	repoCtx.SpecDocsBlock, repoCtx.OmittedSpecDocs, repoCtx.SpecDocsComplete, repoCtx.SpecDocsBytes = BuildSpecDocsBlock(src, specPaths, model)
 	repoCtx.SpecDocsOmitted = len(repoCtx.OmittedSpecDocs)
-	specDiffBody := buildInlineShardDiff(req.NetDiff)
-	if diffpack.EffectivePromptBytes(specDiffBody) <= inlineCapForModel(model) {
-		repoCtx.SpecInlineDiff = specDiffBody
-		repoCtx.SpecDiffComplete = true
-	}
+	specDiff := BuildProgressiveSpecDiff(req.NetDiff, inlineCapForModel(model))
+	repoCtx.SpecInlineDiff = specDiff.Body
+	repoCtx.SpecDiffComplete = specDiff.Complete
+	repoCtx.SpecDiffUnexpanded = specDiff.Pointers
+	deltaDiff := BuildProgressiveSpecDiff(req.SpecDeltaDiff, inlineCapForModel(model))
+	repoCtx.SpecDeltaDiff = deltaDiff.Body
+	repoCtx.SpecDeltaUnexpanded = deltaDiff.Pointers
 
 	prompt := BuildLensPrompt(&LensPromptInput{
 		Lens:      specLens,
@@ -169,56 +169,38 @@ func (o *Orchestrator) runReplySpecRerun(
 		timeout = config.DefaultLensTimeout
 	}
 	maxTurns := lensMaxTurns(specLens, &repoCtx)
-	start := o.now()
-	res, err := runner.Run(ctx, protocol.RunRequest{
-		Role:         lensIDSpec,
-		WorkDir:      repoRoot,
-		SandboxMode:  specLens.SandboxMode,
-		ReadOnlyDirs: dirs,
-		Prompt:       prompt,
-		JSONSchema:   "",
-		Model:        model,
-		Effort:       lensReasoningEffort(specLens),
-		MaxTurns:     maxTurns,
-		Timeout:      timeout,
-		Ephemeral:    !cfg.Session.KeepRunnerSessions,
+	res := o.runBoundedSkillLens(ctx, &boundedSkillLensConfig{
+		cfg:                cfg,
+		rec:                rec,
+		sessionID:          req.SessionID,
+		round:              req.Round,
+		lens:               specLens,
+		repoCtx:            &repoCtx,
+		runner:             runner,
+		runnerName:         runnerName,
+		model:              model,
+		workDir:            repoRoot,
+		sandboxMode:        specLens.SandboxMode,
+		readOnlyDirs:       dirs,
+		prompt:             prompt,
+		maxTurns:           maxTurns,
+		timeout:            timeout,
+		effort:             lensReasoningEffort(specLens, &repoCtx, false),
+		ephemeral:          !cfg.Session.KeepRunnerSessions,
+		allowTimeoutRetry:  false,
+		allowMaxTurnsRetry: true,
+		emptyOutputError:   "empty spec delta re-review report",
 	})
-	dur := res.Duration
-	if dur <= 0 {
-		dur = o.now().Sub(start)
+	warnings := make([]protocol.Warning, 0, 1)
+	if res.warning != nil {
+		warnings = append(warnings, *res.warning)
 	}
-	if err != nil {
-		return replySpecRunFailure(req, rec, specLens, runnerName, model, int64(len(prompt)), dur, maxTurns, err)
-	}
-	if strings.TrimSpace(res.Output) == "" {
-		return replySpecRunFailure(req, rec, specLens, runnerName, model, int64(len(prompt)), dur, maxTurns, errors.New("empty spec delta re-review report"))
-	}
-
-	payload := &telemetry.RunnerInvocationPayload{
-		Role:        lensIDSpec,
-		LensSource:  toTelemetryLensSource(specLens.ResolvedSource),
-		SandboxMode: specLens.SandboxMode,
-		Runner:      runnerName,
-		Model:       model,
-		Status:      telemetry.RunnerStatusOK,
-		DurationMs:  elapsedMs(dur),
-		PromptBytes: int64(len(prompt)),
-		OutputBytes: int64(len(res.Output)),
-		MaxTurns:    intPtrIfPositive(maxTurns),
-	}
-	applyPackTelemetry(payload, specLens, &repoCtx)
-	applyPromptTelemetry(payload, prompt)
-	fillTokenTelemetry(payload, finalizeInvocationTokens(cfg, lensIDSpec, runnerName, model, res.Tokens))
-	rec.RecordRunnerInvocation(req.SessionID, req.Round, payload)
 	return replySpecOutcome{
-		report:      res.Output,
-		inputTokens: res.Tokens.InputTokens,
-		summaries: []protocol.LensRunSummary{{
-			Lens:           lensIDSpec,
-			Status:         "ok",
-			ResolvedSource: specLens.ResolvedSource,
-			DurationMs:     elapsedMs(dur),
-		}},
+		report:       res.reportText,
+		inputTokens:  res.inputTokens,
+		outputTokens: res.outputTokens,
+		summaries:    []protocol.LensRunSummary{res.summary},
+		warnings:     warnings,
 	}
 }
 

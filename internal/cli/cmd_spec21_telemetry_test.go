@@ -161,8 +161,8 @@ func TestSpec21ProfilingTelemetryOutcomesReplayCaptureAndZeroWrite(t *testing.T)
 	if lead1.LeadMergedFindings == nil || *lead1.LeadMergedFindings != 3 {
 		t.Errorf("lead_merged_findings = %v, want 3", lead1.LeadMergedFindings)
 	}
-	if lead1.LeadAdvisoryDropped == nil || *lead1.LeadAdvisoryDropped != 0 {
-		t.Errorf("lead_advisory_dropped = %v, want 0", lead1.LeadAdvisoryDropped)
+	if lead1.LeadAdvisoryDropped == nil || *lead1.LeadAdvisoryDropped != 2 {
+		t.Errorf("lead_advisory_dropped = %d, want 2 (pre-funnel duplicate fallback noise)", *lead1.LeadAdvisoryDropped)
 	}
 	if lead1.LeadTierReason != "heavy_source_candidate" {
 		t.Errorf("lead round1 lead_tier_reason = %q, want heavy_source_candidate", lead1.LeadTierReason)

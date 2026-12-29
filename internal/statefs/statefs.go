@@ -413,7 +413,7 @@ func (r *RepoRoot) Close() error {
 
 // NewTempDir creates a temporary directory under os.TempDir().
 func NewTempDir(pattern string) (string, error) {
-	return os.MkdirTemp("", pattern)
+	return TempDir(pattern)
 }
 
 // RemoveTempDir removes a temporary directory created by NewTempDir.

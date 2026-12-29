@@ -1,4 +1,4 @@
-.PHONY: fmt lint test check vuln
+.PHONY: fmt lint test check vuln hooks
 
 GOCACHE ?= /tmp/cr-go-build-cache
 GOLANGCI_LINT_CACHE ?= /tmp/cr-golangci-lint-cache
@@ -39,3 +39,7 @@ vuln:
 	else \
 		echo "No go.mod yet; skipping govulncheck."; \
 	fi
+
+hooks:
+	@git config core.hooksPath .githooks
+	@echo "Enabled versioned Git hooks via core.hooksPath=.githooks."

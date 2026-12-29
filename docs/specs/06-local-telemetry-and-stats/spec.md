@@ -45,22 +45,23 @@
 
 - **双流 JSONL 存储模型与 Schema 契约**：
   - **文件一：`events.jsonl`（运行期增量事件流）**
-    - 每行一个 JSON 对象，公共必填头字段：`schema_version`（整数，起始为 `1`）、`ts`（RFC3339 UTC 时间戳）、`session_id`、`round`、`event_type`。
+    - 每行一个 JSON 对象，公共必填头字段：`schema_version`（整数，起始为 `1`）、`ts`（RFC3339 UTC 时间戳）、`session_id`、可选 `worktree_id`（仓库在 `~/.cr` 内的 Worktree 短哈希，用于区分不同 Worktree 可能重复的日期序号会话）、`round`、`event_type`。
     - 四类标准 `event_type` 载荷：
       1. `round_lifecycle`：记录 `phase`（`start | reply | resolve | aborted`）、`snapshot_ms`、`context_compile_ms`、`diff_files`、`diff_added_lines`、`diff_deleted_lines`、`skipped_large_or_binary_count`、`resolved_spec_found`（布尔值）以及可选 `abort_reason`；
       2. `runner_invocation`：记录 `role`（如 `lens:spec`、`lens:verification`、`lead_reviewer`）、`lens_source`（`repo | external | vendored | native_cmd | n/a`）、`sandbox_mode`（`repo-read-only | ephemeral-worktree-exec`）、`runner`、`model`、`status`（`ok | skipped | timeout | error | env_unavailable | schema_retry_ok | schema_retry_failed`）、`skip_or_error_code`（短枚举码）、`duration_ms`、`prompt_bytes`、`output_bytes` 及可选 `input_tokens`、`output_tokens`、`cached_tokens`；
       3. `guardrail_triggered`：记录 `guardrail`（`missing_verification_evidence | empty_rebuttal_rejected | delta_scope_lock_filtered | heavy_rewrite_final_sweep | stall_rebuttal_escalated | stall_fix_escalated | max_rounds_escalated | spec_source_not_found`）、`finding_id`（可选）与 `count`；
       4. `session_aborted`：当会话因 `exit 1` 或收到中断信号未能正常落盘状态推进时，记录 `exit_code` 与短错误分类。
   - **文件二：`outcomes.jsonl`（终态归因账本，承接并完整规范 Spec 03）**
-    - 在会话首次抵达终态（`APPROVED`、`ABORTED` 或 `cr resolve` 闭环）时追加单行记录；若后续通过人工补判更新终态，支持追加新记录并在 `cr stats` 聚合时按 `session_id` 以最新时间戳为准去重。
-    - 核心字段：`schema_version`、`session_id`、`ended_at`、`final_status`、`total_rounds`、`total_duration_ms`、`total_input_tokens`、`total_output_tokens`、`candidate_precedents_drafted`、`findings` 数组（每条含 `id`、`lenses`、`severity`、`resolution` [`fixed | rebuttal_accepted | upheld_then_fixed | overruled | exempted | advisory_informational | open_aborted`]、`rounds_open`、可选 `rule_ref`）以及 `precedent_hits` 映射（判例 ID → 压制次数）。
+    - 在会话首次抵达终态（`APPROVED`、`ABORTED` 或 `cr resolve` 闭环）时追加单行记录；若后续通过人工补判更新终态，支持追加新记录并在 `cr stats` 聚合时按 `(worktree_id, session_id)` 以最新时间戳为准去重（`session_id` 跨 Worktree 全局递增，旧记录缺少 `worktree_id` 时保持向后兼容）。
+    - 核心字段：`schema_version`、`session_id`、可选 `worktree_id`、`ended_at`、`final_status`、`total_rounds`、`total_duration_ms`、`total_input_tokens`、`total_output_tokens`、`candidate_precedents_drafted`、`findings` 数组（每条含 `id`、`lenses`、`severity`、`resolution` [`fixed | rebuttal_accepted | upheld_then_fixed | overruled | exempted | advisory_informational | open_aborted`]、`rounds_open`、可选 `rule_ref`）以及 `precedent_hits` 映射（判例 ID → 压制次数）。
 
 - **原子单行追加与定量体积轮转契约**：
   - 每次写入前先将完整单行 JSON（含末尾 `\n`）序列化到内存缓冲，再通过文件互斥锁或 `O_APPEND` 单次写入确保并发下不出现半行交错。
   - 支持在 `config.yaml` 配置 `telemetry.max_file_bytes`（默认 `20 MiB`）；当目标文件写入前已达上限时，将其原子重命名为 `<name>.1`（覆盖旧 `.1`），再新建同名活跃文件继续写入。
 
 - **`cr stats` 只读聚合命令契约**：
-  - 支持标志位：`--since <duration|YYYY-MM-DD>`、`--lens <id>`、`--last <N>`、`--json`。
+  - 支持标志位：`--since <duration|YYYY-MM-DD>`、`--lens <id>`、`--last <N>`、`--session <id>`、`--top <N>`（默认 `10`，仅用于 `--session`）、`--json`；`--session` 与 `--last` 互斥。
+  - `--session <id>` 单会话剖析视图：在当前 Worktree 下匹配该会话的事件与终态（`worktree_id` 相同或旧记录为空；当前 Worktree 无匹配时回退到其他 Worktree 的同名会话），输出四桶计费（未缓存输入、缓存写入、缓存命中、输出，各含 tokens 与计价成本 + 记录成本）、可见输出字节 vs `output_tokens` 思考比（`estimated_visible_tokens = visible_output_bytes / 4`、`estimated_thinking_ratio`）、按 `ctxpack_complete`（`true`/`false`/`unset`）分组统计与 Top-N 最贵调用。
   - 数据源读取顺序：同时扫描 `events.jsonl.1` + `events.jsonl` 与 `outcomes.jsonl.1` + `outcomes.jsonl`，按 `session_id` 去重终态记录并容错跳过偶发损坏行（损坏行数计入响应的 `warnings`）。
   - 核心指标计算口径：
     - `Precision @ Blocking = (fixed + upheld_then_fixed) / (fixed + upheld_then_fixed + rebuttal_accepted + overruled + exempted)`（分母为 `0` 时输出 `null` / `N/A`）；

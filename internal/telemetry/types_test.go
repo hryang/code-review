@@ -29,6 +29,7 @@ func TestOptionalProfilingTelemetryFieldsWhitelistAndOmission(t *testing.T) {
 	}
 	for _, key := range []string{
 		"prompt_global_header_bytes", "prompt_authority_bytes", "prompt_payload_bytes", "prompt_ledger_bytes",
+		"prompt_shared_evidence_bytes", "prompt_verification_packets_bytes",
 		"lead_raw_candidates", "lead_valid_candidates", "lead_clusters", "lead_merged_findings", "lead_advisory_dropped", "lead_tier_reason",
 	} {
 		if strings.Contains(string(unsetData), `"`+key+`"`) {
@@ -39,17 +40,19 @@ func TestOptionalProfilingTelemetryFieldsWhitelistAndOmission(t *testing.T) {
 	intPtr := func(v int) *int { return &v }
 	floatPtr := func(v float64) *float64 { return &v }
 	rec.RecordRunnerInvocation("s1", 1, &RunnerInvocationPayload{
-		Role:                    "lead_reviewer",
-		PromptGlobalHeaderBytes: intPtr(11),
-		PromptAuthorityBytes:    intPtr(22),
-		PromptPayloadBytes:      intPtr(33),
-		PromptLedgerBytes:       intPtr(44),
-		LeadRawCandidates:       intPtr(5),
-		LeadValidCandidates:     intPtr(4),
-		LeadClusters:            intPtr(3),
-		LeadMergedFindings:      intPtr(2),
-		LeadAdvisoryDropped:     intPtr(1),
-		LeadTierReason:          "bad tier reason with spaces",
+		Role:                           "lead_reviewer",
+		PromptGlobalHeaderBytes:        intPtr(11),
+		PromptAuthorityBytes:           intPtr(22),
+		PromptPayloadBytes:             intPtr(33),
+		PromptLedgerBytes:              intPtr(44),
+		PromptSharedEvidenceBytes:      intPtr(55),
+		PromptVerificationPacketsBytes: intPtr(66),
+		LeadRawCandidates:              intPtr(5),
+		LeadValidCandidates:            intPtr(4),
+		LeadClusters:                   intPtr(3),
+		LeadMergedFindings:             intPtr(2),
+		LeadAdvisoryDropped:            intPtr(1),
+		LeadTierReason:                 "bad tier reason with spaces",
 	})
 	rec.RecordOutcome(&Outcome{
 		SessionID:             "s1",
@@ -73,6 +76,8 @@ func TestOptionalProfilingTelemetryFieldsWhitelistAndOmission(t *testing.T) {
 		t.Fatalf("read events: %v", err)
 	}
 	if !strings.Contains(string(eventsRaw), `"prompt_global_header_bytes":11`) ||
+		!strings.Contains(string(eventsRaw), `"prompt_shared_evidence_bytes":55`) ||
+		!strings.Contains(string(eventsRaw), `"prompt_verification_packets_bytes":66`) ||
 		!strings.Contains(string(eventsRaw), `"lead_tier_reason":"redacted"`) {
 		t.Fatalf("expected optional event fields with sanitized tier reason, got:\n%s", string(eventsRaw))
 	}

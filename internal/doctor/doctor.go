@@ -19,6 +19,7 @@ import (
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/runner"
 	"github.com/hryang/code-review/internal/statefs"
+	"github.com/hryang/code-review/internal/verify"
 )
 
 const (
@@ -56,6 +57,8 @@ type Options struct {
 	ProbeTimeout  time.Duration
 	LookPath      func(file string) (string, error)
 	RunnerFactory func(name string) (protocol.Runner, error)
+	// SandboxProbe optionally overrides nested kernel sandbox detection in tests.
+	SandboxProbe any
 }
 
 // Report is the strict snake_case JSON payload emitted by cr doctor --json.
@@ -129,7 +132,7 @@ func Run(ctx context.Context, opts *Options) Report {
 		checkLenses(&report, &cfg, &o)
 	}
 	checkPrecedents(&report, &layout, hasLayout)
-	checkStateAndSandbox(&report, o.CRHome, o.RepoRoot)
+	checkStateAndSandbox(&report, o.CRHome, o.RepoRoot, o.SandboxProbe)
 
 	return report
 }
@@ -594,7 +597,7 @@ func checkPrecedents(report *Report, layout *statefs.Layout, hasLayout bool) {
 	}
 }
 
-func checkStateAndSandbox(report *Report, crHome, repoRoot string) {
+func checkStateAndSandbox(report *Report, crHome, repoRoot string, sandboxProbe any) {
 	targets := []struct {
 		name string
 		dir  string
@@ -628,6 +631,37 @@ func checkStateAndSandbox(report *Report, crHome, repoRoot string) {
 		}
 		report.add(CategoryStateAndSandbox, target.name, StatusOK, msg, "")
 	}
+
+	checkNestedKernelSandbox(report, sandboxProbe)
+}
+
+func checkNestedKernelSandbox(report *Report, sandboxProbe any) {
+	result := verify.RunSandboxProbe(sandboxProbe)
+	if result.Available {
+		mechanism := strings.TrimSpace(result.Mechanism)
+		if mechanism == "" {
+			mechanism = "kernel sandbox"
+		}
+		report.add(
+			CategoryStateAndSandbox,
+			"kernel_sandbox",
+			StatusOK,
+			"nested kernel sandbox available ("+mechanism+")",
+			"",
+		)
+		return
+	}
+	reason := strings.TrimSpace(result.Reason)
+	if reason == "" {
+		reason = "nested Seatbelt/bwrap probe failed"
+	}
+	report.add(
+		CategoryStateAndSandbox,
+		"kernel_sandbox",
+		StatusWarn,
+		"nested kernel sandbox (Seatbelt/bwrap) unavailable: "+runner.SanitizeErrorDetail(reason)+"; run from a native terminal",
+		"run cr commands from a native terminal outside a restricted sandbox/container so macOS Seatbelt or Linux bwrap is available; ephemeral-worktree-exec verification remains fail-closed",
+	)
 }
 
 func probeDirWritable(dir, crHome, repoRoot string) (string, error) {

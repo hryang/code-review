@@ -21,6 +21,7 @@ import (
 type Recorder struct {
 	mu           sync.Mutex
 	root         *statefs.RepoRoot
+	worktreeID   string
 	enabled      bool
 	maxFileBytes int64
 	stderr       io.Writer
@@ -39,8 +40,13 @@ func NewRecorder(root *statefs.RepoRoot, cfg config.TelemetryConfig, noTelemetry
 	if maxBytes <= 0 {
 		maxBytes = config.DefaultTelemetryMaxFileBytes
 	}
+	worktreeID := ""
+	if root != nil {
+		worktreeID = root.Layout().WorktreeKey
+	}
 	return &Recorder{
 		root:         root,
+		worktreeID:   worktreeID,
 		enabled:      cfg.Enabled && !noTelemetry && root != nil,
 		maxFileBytes: maxBytes,
 		stderr:       stderr,
@@ -57,6 +63,7 @@ func (r *Recorder) RecordRoundLifecycle(sessionID string, round int, payload *Ro
 		SchemaVersion:  protocol.SchemaVersion,
 		Timestamp:      r.timestamp(),
 		SessionID:      sessionID,
+		WorktreeID:     r.worktreeID,
 		Round:          round,
 		EventType:      EventTypeRoundLifecycle,
 		RoundLifecycle: payload,
@@ -73,6 +80,7 @@ func (r *Recorder) RecordRunnerInvocation(sessionID string, round int, payload *
 		SchemaVersion:    protocol.SchemaVersion,
 		Timestamp:        r.timestamp(),
 		SessionID:        sessionID,
+		WorktreeID:       r.worktreeID,
 		Round:            round,
 		EventType:        EventTypeRunnerInvocation,
 		RunnerInvocation: payload,
@@ -89,6 +97,7 @@ func (r *Recorder) RecordGuardrail(sessionID string, round int, payload Guardrai
 		SchemaVersion: protocol.SchemaVersion,
 		Timestamp:     r.timestamp(),
 		SessionID:     sessionID,
+		WorktreeID:    r.worktreeID,
 		Round:         round,
 		EventType:     EventTypeGuardrailTriggered,
 		Guardrail:     &payload,
@@ -105,6 +114,7 @@ func (r *Recorder) RecordSessionAborted(sessionID string, round int, payload Ses
 		SchemaVersion:  protocol.SchemaVersion,
 		Timestamp:      r.timestamp(),
 		SessionID:      sessionID,
+		WorktreeID:     r.worktreeID,
 		Round:          round,
 		EventType:      EventTypeSessionAborted,
 		SessionAborted: &payload,
@@ -118,6 +128,9 @@ func (r *Recorder) RecordOutcome(outcome *Outcome) {
 		return
 	}
 	clean := sanitizeOutcome(outcome)
+	if clean.WorktreeID == "" {
+		clean.WorktreeID = r.worktreeID
+	}
 	if clean.EndedAt == "" {
 		clean.EndedAt = r.timestamp()
 	}

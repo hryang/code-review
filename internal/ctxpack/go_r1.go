@@ -2,16 +2,12 @@ package ctxpack
 
 import (
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"io/fs"
 	"path"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
-
-	"github.com/hryang/code-review/internal/diffpack"
 )
 
 var (
@@ -47,10 +43,16 @@ type callerSite struct {
 }
 
 func analyzeContractChanges(states []*sourceFileState, src fs.FS) []*contractChange {
+	return analyzeContractChangesWithIndex(newSnapshotIndex(src), states)
+}
+
+func analyzeContractChangesWithIndex(idx *snapshotIndex, states []*sourceFileState) []*contractChange {
 	changes := collectContractChangeMap(states)
-	filePaths, modulePath := listSnapshotGoFiles(src)
+	if idx == nil {
+		return nil
+	}
 	allStates := statesByPath(states)
-	out := attachCallerSites(src, filePaths, modulePath, changes, allStates)
+	out := attachCallerSites(idx, changes, allStates)
 	slices.SortFunc(out, compareContractChange)
 	return out
 }
@@ -98,9 +100,7 @@ func addContractChange(changes map[string]*contractChange, ch *contractChange) {
 }
 
 func attachCallerSites(
-	src fs.FS,
-	filePaths []string,
-	modulePath string,
+	idx *snapshotIndex,
 	changes map[string]*contractChange,
 	allStates map[string]*sourceFileState,
 ) []*contractChange {
@@ -108,7 +108,7 @@ func attachCallerSites(
 	for _, ch := range changes {
 		ch.DefDir = path.Dir(ch.Path)
 		if ch.Sites == nil {
-			ch.Sites = findCallerSites(src, filePaths, modulePath, ch, allStates)
+			ch.Sites = idx.findCallerSites(ch, allStates)
 		}
 		if len(ch.Sites) == 0 {
 			continue
@@ -567,75 +567,8 @@ func readModulePath(src fs.FS) string {
 	return ""
 }
 
-func findCallerSites(
-	src fs.FS,
-	goFiles []string,
-	modulePath string,
-	ch *contractChange,
-	states map[string]*sourceFileState,
-) []callerSite {
-	var sites []callerSite
-	for _, filePath := range goFiles {
-		data, err := fs.ReadFile(src, filePath)
-		if err != nil {
-			continue
-		}
-		if !strings.Contains(string(data), ch.SearchName) {
-			continue
-		}
-		fileDir := path.Dir(filePath)
-		if !isSamePackageDir(fileDir, ch.DefDir) && !fileImportsDefDir(data, ch.DefDir, modulePath) {
-			continue
-		}
-		sites = append(sites, collectCallerSitesInFile(filePath, fileDir, data, ch, states)...)
-	}
-	slices.SortFunc(sites, func(a, b callerSite) int {
-		if a.InShard != b.InShard {
-			if a.InShard {
-				return 1
-			}
-			return -1
-		}
-		if a.IsTest != b.IsTest {
-			if a.IsTest {
-				return 1
-			}
-			return -1
-		}
-		if a.Dist != b.Dist {
-			return a.Dist - b.Dist
-		}
-		if a.Path != b.Path {
-			return strings.Compare(a.Path, b.Path)
-		}
-		if a.StartLine != b.StartLine {
-			return a.StartLine - b.StartLine
-		}
-		return strings.Compare(a.Function, b.Function)
-	})
-	return sites
-}
-
 func isSamePackageDir(a, b string) bool {
 	return path.Clean(a) == path.Clean(b)
-}
-
-func fileImportsDefDir(data []byte, defDir, modulePath string) bool {
-	fset := token.NewFileSet()
-	file, err := parserParseFile(fset, "", data)
-	if err != nil {
-		return false
-	}
-	for _, imp := range file.Imports {
-		val, err := strconv.Unquote(imp.Path.Value)
-		if err != nil {
-			continue
-		}
-		if importMatchesDefDir(val, defDir, modulePath) {
-			return true
-		}
-	}
-	return false
 }
 
 func importMatchesDefDir(imp, defDir, modulePath string) bool {
@@ -647,67 +580,6 @@ func importMatchesDefDir(imp, defDir, modulePath string) bool {
 		return true
 	}
 	return imp == defDir || strings.HasSuffix(imp, "/"+defDir)
-}
-
-func collectCallerSitesInFile(
-	filePath, fileDir string,
-	data []byte,
-	ch *contractChange,
-	states map[string]*sourceFileState,
-) []callerSite {
-	fset := token.NewFileSet()
-	file, err := parserParseFile(fset, filePath, data)
-	if err != nil {
-		return nil
-	}
-	lines := splitSourceLines(string(data))
-	declPositions := collectDeclarationPositions(file)
-	type functionSlice struct {
-		funcName string
-		start    int
-		end      int
-	}
-	byFunc := make(map[string]*functionSlice)
-	visitor := &callerVisitor{
-		fset:          fset,
-		searchName:    ch.SearchName,
-		declPositions: declPositions,
-		fieldOnly:     ch.IsField,
-		methodOnly:    ch.IsMethod,
-	}
-	ast.Walk(visitor, file)
-	for _, match := range visitor.matches {
-		key := match.funcName
-		if existing, ok := byFunc[key]; ok {
-			existing.start = min(existing.start, match.start)
-			existing.end = max(existing.end, match.end)
-			continue
-		}
-		byFunc[key] = &functionSlice{funcName: match.funcName, start: match.start, end: match.end}
-	}
-	if len(byFunc) == 0 {
-		return nil
-	}
-	inShard := states[filePath] != nil
-	sites := make([]callerSite, 0, len(byFunc))
-	for _, fsSlice := range byFunc {
-		sites = append(sites, callerSite{
-			Path:      filePath,
-			PkgDir:    fileDir,
-			Function:  fsSlice.funcName,
-			StartLine: fsSlice.start,
-			EndLine:   fsSlice.end,
-			Body:      renderCallerSlice(lines, fsSlice.start, fsSlice.end),
-			InShard:   inShard,
-			IsTest:    diffpack.IsTestCodePath(filePath),
-			Dist:      packageDirDistance(fileDir, ch.DefDir),
-		})
-	}
-	return sites
-}
-
-func parserParseFile(fset *token.FileSet, filename string, data []byte) (*ast.File, error) {
-	return parser.ParseFile(fset, filename, data, parser.ParseComments)
 }
 
 func collectDeclarationPositions(file *ast.File) map[token.Pos]bool {
@@ -804,97 +676,6 @@ func astFuncSymbol(node *ast.FuncDecl) string {
 		return "(" + recv + ")." + node.Name.Name
 	}
 	return node.Name.Name
-}
-
-type callerMatch struct {
-	funcName string
-	start    int
-	end      int
-}
-
-type callerVisitor struct {
-	fset          *token.FileSet
-	searchName    string
-	declPositions map[token.Pos]bool
-	fieldOnly     bool
-	methodOnly    bool
-	stack         []ast.Node
-	matches       []callerMatch
-}
-
-func (v *callerVisitor) Visit(n ast.Node) ast.Visitor {
-	if n == nil {
-		if len(v.stack) > 0 {
-			v.stack = v.stack[:len(v.stack)-1]
-		}
-		return nil
-	}
-	v.stack = append(v.stack, n)
-	if ident, ok := n.(*ast.Ident); ok {
-		if ident.Name == v.searchName && !v.declPositions[ident.Pos()] && v.acceptIdent(ident) {
-			v.recordMatch(ident)
-		}
-	}
-	return v
-}
-
-func (v *callerVisitor) acceptIdent(ident *ast.Ident) bool {
-	if !v.fieldOnly && !v.methodOnly {
-		return true
-	}
-	if len(v.stack) < 2 {
-		return false
-	}
-	parent := v.stack[len(v.stack)-2]
-	switch p := parent.(type) {
-	case *ast.SelectorExpr:
-		return p.Sel == ident
-	case *ast.KeyValueExpr:
-		return p.Key == ident
-	default:
-		return false
-	}
-}
-
-func (v *callerVisitor) recordMatch(ident *ast.Ident) {
-	line := v.fset.Position(ident.Pos()).Line
-	start, end := max(1, line-8), line+8
-	funcName := "<file>"
-	funcStart, funcEnd := 0, 0
-	compoundStart, compoundEnd := 0, 0
-	for _, ancestor := range slices.Backward(v.stack) {
-		switch node := ancestor.(type) {
-		case *ast.FuncDecl:
-			funcName = astFuncSymbol(node)
-			funcStart = v.fset.Position(node.Pos()).Line
-			funcEnd = v.fset.Position(node.End()).Line
-		case *ast.FuncLit:
-			if funcName == "<file>" {
-				funcName = "<closure>"
-			}
-			if funcStart == 0 {
-				funcStart = v.fset.Position(node.Pos()).Line
-				funcEnd = v.fset.Position(node.End()).Line
-			}
-		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.CaseClause, *ast.CommClause:
-			if compoundStart == 0 {
-				compoundStart = v.fset.Position(node.Pos()).Line
-				compoundEnd = v.fset.Position(node.End()).Line
-			}
-		}
-	}
-	if compoundStart > 0 {
-		start, end = compoundStart, compoundEnd
-	}
-	if funcStart > 0 {
-		start = max(start, funcStart)
-		end = min(end, funcEnd)
-	}
-	start = max(1, start)
-	if end < start {
-		end = start
-	}
-	v.matches = append(v.matches, callerMatch{funcName: funcName, start: start, end: end})
 }
 
 func renderCallerSlice(lines []string, start, end int) string {

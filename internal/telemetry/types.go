@@ -174,44 +174,46 @@ type RoundLifecyclePayload struct {
 
 // RunnerInvocationPayload carries whitelist-only metadata for a runner_invocation event.
 type RunnerInvocationPayload struct {
-	Role                    string                `json:"role"`
-	LensSource              LensSource            `json:"lens_source"`
-	SandboxMode             protocol.SandboxMode  `json:"sandbox_mode"`
-	Runner                  string                `json:"runner"`
-	Model                   string                `json:"model"`
-	Status                  RunnerStatus          `json:"status"`
-	SkipOrErrorCode         string                `json:"skip_or_error_code,omitempty"`
-	ArchitectureSignals     []string              `json:"architecture_signals,omitempty"`
-	DurationMs              int64                 `json:"duration_ms"`
-	PromptBytes             int64                 `json:"prompt_bytes"`
-	OutputBytes             int64                 `json:"output_bytes"`
-	InputTokens             *int64                `json:"input_tokens,omitempty"`
-	UncachedInputTokens     *int64                `json:"uncached_input_tokens,omitempty"`
-	CacheWriteTokens        *int64                `json:"cache_write_tokens,omitempty"`
-	CachedTokens            *int64                `json:"cached_tokens,omitempty"`
-	OutputTokens            *int64                `json:"output_tokens,omitempty"`
-	NumTurns                *int                  `json:"num_turns,omitempty"`
-	MaxTurns                *int                  `json:"max_turns,omitempty"`
-	CostUSD                 *float64              `json:"cost_usd,omitempty"`
-	CostAccuracy            protocol.CostAccuracy `json:"cost_accuracy,omitempty"`
-	CtxpackComplete         *bool                 `json:"ctxpack_complete,omitempty"`
-	CtxpackR0Bytes          *int                  `json:"ctxpack_r0_bytes,omitempty"`
-	CtxpackR1Bytes          *int                  `json:"ctxpack_r1_bytes,omitempty"`
-	CtxpackFolded           *int                  `json:"ctxpack_folded,omitempty"`
-	CtxpackUnexpanded       *int                  `json:"ctxpack_unexpanded,omitempty"`
-	CtxpackParseFallbacks   *int                  `json:"ctxpack_parse_fallbacks,omitempty"`
-	SpecDocsBytes           *int                  `json:"spec_docs_bytes,omitempty"`
-	SpecDocsOmitted         *int                  `json:"spec_docs_omitted,omitempty"`
-	PromptGlobalHeaderBytes *int                  `json:"prompt_global_header_bytes,omitempty"`
-	PromptAuthorityBytes    *int                  `json:"prompt_authority_bytes,omitempty"`
-	PromptPayloadBytes      *int                  `json:"prompt_payload_bytes,omitempty"`
-	PromptLedgerBytes       *int                  `json:"prompt_ledger_bytes,omitempty"`
-	LeadRawCandidates       *int                  `json:"lead_raw_candidates,omitempty"`
-	LeadValidCandidates     *int                  `json:"lead_valid_candidates,omitempty"`
-	LeadClusters            *int                  `json:"lead_clusters,omitempty"`
-	LeadMergedFindings      *int                  `json:"lead_merged_findings,omitempty"`
-	LeadAdvisoryDropped     *int                  `json:"lead_advisory_dropped,omitempty"`
-	LeadTierReason          string                `json:"lead_tier_reason,omitempty"`
+	Role                           string                `json:"role"`
+	LensSource                     LensSource            `json:"lens_source"`
+	SandboxMode                    protocol.SandboxMode  `json:"sandbox_mode"`
+	Runner                         string                `json:"runner"`
+	Model                          string                `json:"model"`
+	Status                         RunnerStatus          `json:"status"`
+	SkipOrErrorCode                string                `json:"skip_or_error_code,omitempty"`
+	ArchitectureSignals            []string              `json:"architecture_signals,omitempty"`
+	DurationMs                     int64                 `json:"duration_ms"`
+	PromptBytes                    int64                 `json:"prompt_bytes"`
+	OutputBytes                    int64                 `json:"output_bytes"`
+	InputTokens                    *int64                `json:"input_tokens,omitempty"`
+	UncachedInputTokens            *int64                `json:"uncached_input_tokens,omitempty"`
+	CacheWriteTokens               *int64                `json:"cache_write_tokens,omitempty"`
+	CachedTokens                   *int64                `json:"cached_tokens,omitempty"`
+	OutputTokens                   *int64                `json:"output_tokens,omitempty"`
+	NumTurns                       *int                  `json:"num_turns,omitempty"`
+	MaxTurns                       *int                  `json:"max_turns,omitempty"`
+	CostUSD                        *float64              `json:"cost_usd,omitempty"`
+	CostAccuracy                   protocol.CostAccuracy `json:"cost_accuracy,omitempty"`
+	CtxpackComplete                *bool                 `json:"ctxpack_complete,omitempty"`
+	CtxpackR0Bytes                 *int                  `json:"ctxpack_r0_bytes,omitempty"`
+	CtxpackR1Bytes                 *int                  `json:"ctxpack_r1_bytes,omitempty"`
+	CtxpackFolded                  *int                  `json:"ctxpack_folded,omitempty"`
+	CtxpackUnexpanded              *int                  `json:"ctxpack_unexpanded,omitempty"`
+	CtxpackParseFallbacks          *int                  `json:"ctxpack_parse_fallbacks,omitempty"`
+	SpecDocsBytes                  *int                  `json:"spec_docs_bytes,omitempty"`
+	SpecDocsOmitted                *int                  `json:"spec_docs_omitted,omitempty"`
+	PromptGlobalHeaderBytes        *int                  `json:"prompt_global_header_bytes,omitempty"`
+	PromptAuthorityBytes           *int                  `json:"prompt_authority_bytes,omitempty"`
+	PromptPayloadBytes             *int                  `json:"prompt_payload_bytes,omitempty"`
+	PromptLedgerBytes              *int                  `json:"prompt_ledger_bytes,omitempty"`
+	PromptSharedEvidenceBytes      *int                  `json:"prompt_shared_evidence_bytes,omitempty"`
+	PromptVerificationPacketsBytes *int                  `json:"prompt_verification_packets_bytes,omitempty"`
+	LeadRawCandidates              *int                  `json:"lead_raw_candidates,omitempty"`
+	LeadValidCandidates            *int                  `json:"lead_valid_candidates,omitempty"`
+	LeadClusters                   *int                  `json:"lead_clusters,omitempty"`
+	LeadMergedFindings             *int                  `json:"lead_merged_findings,omitempty"`
+	LeadAdvisoryDropped            *int                  `json:"lead_advisory_dropped,omitempty"`
+	LeadTierReason                 string                `json:"lead_tier_reason,omitempty"`
 }
 
 // GuardrailPayload carries whitelist-only fields for a guardrail_triggered event.
@@ -234,6 +236,7 @@ type Event struct {
 	SchemaVersion    int                      `json:"schema_version"`
 	Timestamp        string                   `json:"ts"`
 	SessionID        string                   `json:"session_id"`
+	WorktreeID       string                   `json:"worktree_id,omitempty"`
 	Round            int                      `json:"round"`
 	EventType        EventType                `json:"event_type"`
 	RoundLifecycle   *RoundLifecyclePayload   `json:"-"`
@@ -246,6 +249,7 @@ type eventHeader struct {
 	SchemaVersion int       `json:"schema_version"`
 	Timestamp     string    `json:"ts"`
 	SessionID     string    `json:"session_id"`
+	WorktreeID    string    `json:"worktree_id,omitempty"`
 	Round         int       `json:"round"`
 	EventType     EventType `json:"event_type"`
 }
@@ -277,6 +281,7 @@ func (e Event) MarshalJSON() ([]byte, error) { //nolint:gocritic // value receiv
 		SchemaVersion: e.SchemaVersion,
 		Timestamp:     e.Timestamp,
 		SessionID:     sanitizeIdentifier(e.SessionID),
+		WorktreeID:    sanitizeIdentifier(e.WorktreeID),
 		Round:         e.Round,
 		EventType:     e.EventType,
 	}
@@ -328,6 +333,7 @@ func (e *Event) UnmarshalJSON(data []byte) error {
 		SchemaVersion: hdr.SchemaVersion,
 		Timestamp:     hdr.Timestamp,
 		SessionID:     hdr.SessionID,
+		WorktreeID:    hdr.WorktreeID,
 		Round:         hdr.Round,
 		EventType:     hdr.EventType,
 	}
@@ -369,6 +375,7 @@ func (e *Event) UnmarshalJSON(data []byte) error {
 type Outcome struct {
 	SchemaVersion              int                    `json:"schema_version"`
 	SessionID                  string                 `json:"session_id"`
+	WorktreeID                 string                 `json:"worktree_id,omitempty"`
 	EndedAt                    string                 `json:"ended_at"`
 	FinalStatus                protocol.SessionStatus `json:"final_status"`
 	TotalRounds                int                    `json:"total_rounds"`
@@ -439,6 +446,7 @@ func sanitizeOutcome(o *Outcome) Outcome {
 		clean.SchemaVersion = protocol.SchemaVersion
 	}
 	clean.SessionID = sanitizeIdentifier(clean.SessionID)
+	clean.WorktreeID = sanitizeIdentifier(clean.WorktreeID)
 
 	findings := make([]FindingOutcome, len(clean.Findings))
 	for i := range clean.Findings {

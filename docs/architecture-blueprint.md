@@ -177,7 +177,7 @@ type RunRequest struct {
     ResumeToken  string          // 可选：Runner 通用会话恢复标识（按 ADR-0009 Lead Reviewer 恒为空）
     Model        string          // 可选：覆盖指定模型
     MaxTurns     int             // 可选：防失控轮次硬上限（0 = 不限；当前仅 claude 映射为 --max-turns，其余 Runner 忽略）
-    DisableTools bool            // 可选：零工具收尾重试时由 claude 映射为 --tools "" 并省略允许工具列表
+    DisableTools bool            // 可选：零工具收尾重试或内置 vendored simplification 时由 claude 映射为 --tools "" 并省略允许工具列表
     Timeout      time.Duration
 }
 ```
@@ -188,7 +188,8 @@ type RunRequest struct {
 - **`claude` Runner**：调用 `claude -p --output-format json`（使用 `cmd.Dir`、`--model`、`--permission-mode dontAsk`、`--permission-prompts none`、`--strict-mcp-config`、`--disable-slash-commands`、`--no-chrome`）；`repo-read-only` 锁定 `Read,Grep,Glob`，`ephemeral-worktree-exec` 禁用进程内 `Write`/`Edit` 并通过 `--settings` 强制开启子命令 `Bash` OS 内核沙箱（Seatbelt/`bwrap`，`failIfUnavailable: true`、`allowUnsandboxedCommands: false`、禁外网放回环）。
 - **`models: { heavy, light }` 异构路由与内部推理调度**：遵循 [ADR-0010](./adr/0010-heavy-light-model-tiers-and-prefix-aligned-shard-inlining.md)，`models.heavy` 默认承载 `architecture` 与 **Lead Reviewer** 的 heavy 决策（`< 64k` 上下文窗口直接 Fail-Fast 报错拒跑），`models.light` 默认承载其余 `6` 路 **Review Lens** 与例行 `fix` 核验（显式 `lead_reviewer.{runner,model}` 锁定始终优先）；支持在 `~/.cr/config.yaml`（或通过 `cr --config <path>` / `CR_CONFIG` 显式指定的配置文件）与 `runners.claude` 端点隔离中自由组合异构后端打破同源盲区，推理等级与单向窗口下钳均由程序内部决策。
 - **Shard Context Pack 与分类轮次上限**：遵循 [ADR-0011](./adr/0011-deterministic-shard-context-pack-over-runtime-exploration.md)，每个 **Review Shard** 在调用模型前由 `internal/ctxpack` 从本轮 `TreeSHA` 确定性预编译带 `-`/`+` 标记的外围作用域（R0）、契约类变更的 1-hop 调用点（R1）与删除文件骨架，在单一共享预算内按“保底 + 共享池 + 轮转升级”分配，未展开项以 `<cr_unexpanded>` 显式告知；同分片全部透镜共享同一前缀。`claude` 按“透镜类别 × Pack 是否完整”施加 `--max-turns` 防失控上限，触顶后走零工具单轮收尾重试（Spec 20，设计论证见 [token-and-cost-optimization.md](./token-and-cost-optimization.md)）。
-- **四角色规格分层、同片内聚架构分片与按决策分级仲裁（[Spec 21](./specs/21-co-located-architecture-shards-and-clustered-lead-arbitration/spec.md)）**：遵循 [ADR-0012](./adr/0012-role-stratified-context-co-located-arch-shards-and-decision-tiered-arbitration.md)（论证见 [architecture-and-lead-reviewer-optimization.md](./architecture-and-lead-reviewer-optimization.md)），`Spec` 全文仅供给 `spec` 与 `architecture`；四路分片静态透镜移除 `spec_paths`/`spec_boundary_paths`（`simplification` 用 `0` 字节指令划界 + Lead 过滤）并置顶 `<= 6 KiB eff` 轻量全局头打通跨片缓存；`architecture` 采用置顶共享骨架头 + 未改权威文档 + 规格-代码同片全文分片（`100%` 保留函数体 diff）+ 跨片 1-hop `R1`，并按完整度设置 `MaxTurns` `2`/`3`（最多 `1` 轮并行 `Read`）（`correctness` `R1` 召回经评测达标前暂不收窄跨文件正确性）；**Lead Reviewer** 前置 Go 聚类分批（Round 1 `DisableTools: true`）并按决策细化 `Arbiter >= Max(Source)`（削弱 `heavy` 结论、跨透镜矛盾、权衡免疫、**Rebuttal**、`Spec` 变更重审与 `final_check` 必用 `models.heavy`，例行 `fix` 核验跨 Runner 降档 `models.light`）。可观测性与离线重放底座记录 prompt 区块、候选漏斗、近重复/跨边界/迟发现遥测，仅在 `CR_CAPTURE_REPLAY=1` 且未禁遥测时以 `*os.Root` 原子捕获脱敏重放包（`<= 512 KiB` 单文件、`8 MiB` 单会话上限，默认不建目录），`cr guide` 引导 **Author Agent** 对硬依据误报或已免疫权衡优先 `action: "rebut"`（非占优分叉 `escalate`）。
+- **四角色规格分层、同片内聚架构分片与按决策分级仲裁（[Spec 21](./specs/21-co-located-architecture-shards-and-clustered-lead-arbitration/spec.md)）**：遵循 [ADR-0012](./adr/0012-role-stratified-context-co-located-arch-shards-and-decision-tiered-arbitration.md)（论证见 [architecture-and-lead-reviewer-optimization.md](./architecture-and-lead-reviewer-optimization.md)），`Spec` 全文仅供给 `spec` 与 `architecture`；四路分片静态透镜移除 `spec_paths`/`spec_boundary_paths`（`simplification` 用 `0` 字节指令划界 + Lead 过滤）并置顶 `<= 6 KiB eff` 轻量全局头打通跨片缓存；`architecture` 采用置顶共享骨架头 + 未改权威文档 + 规格-代码同片全文分片（`100%` 保留函数体 diff）+ 跨片 1-hop `R1`，并按完整度设置 `MaxTurns` `2`/`3`（最多 `1` 轮并行 `Read`），Spec 22 已正式启动 Stage D 将其收窄至 `>= 2` 包依赖拓扑、`T0 ↔ T1` 契约失配与跨轮持久化状态生命周期演进；**Lead Reviewer** 前置 Go 聚类分批（Round 1 `DisableTools: true`）并按决策细化 `Arbiter >= Max(Source)`（削弱 `heavy` 结论、跨透镜矛盾、权衡免疫、**Rebuttal**、`Spec` 变更重审与 `final_check` 必用 `models.heavy`，例行 `fix` 核验跨 Runner 降档 `models.light`）。可观测性与离线重放底座记录 prompt 区块、候选漏斗、近重复/跨边界/迟发现遥测，仅在 `CR_CAPTURE_REPLAY=1` 且未禁遥测时以 `*os.Root` 原子捕获脱敏重放包（`<= 512 KiB` 单文件、`8 MiB` 单会话上限，默认不建目录），`cr guide` 引导 **Author Agent** 对硬依据误报或已免疫权衡优先 `action: "rebut"`（非占优分叉 `escalate`）。
+- **模型能力分档编译态装箱、透镜正交去重、共享证据范式化与按包实证门禁（[Spec 22](./specs/22-reasoning-tiering-compiled-packing-and-evidence-normalization/spec.md)，设计定稿）**：遵循 [ADR-0013](./adr/0013-capability-tiered-packing-orthogonal-lenses-and-normalized-evidence.md)（分析见 [reasoning-and-context-normalization.md](./reasoning-and-context-normalization.md)），静态分片波按四档模型能力（封顶 `72/88 KiB eff` / `12` 文件，`deepseek-*` 属 `48/64 KiB eff` / `8` 文件）取最小值共享唯一分片树单趟编译态装箱，按三类产物依赖解耦 Go AST 完备度，`spec` 改用优先级渐进内联；内置 `simplification` 直接去冗余收敛单一职责并锁零工具 `ReasoningEffortNone`（`repo`/`external` 挂载版本保留只读工具与常规 `MaxTurns`，`native_cmd` 走原生命令执行器），`standards` 聚焦成文规范与 `rule` **Precedent**（仓库级 `CanonicalDocs` 为空且分片无命中 `rule` **Precedent** 时记 `no_documented_standards` 零调用跳过；`simplification` 关闭时回退 `EffortNone`），正式启动 `architecture` Stage D 收窄（`>= 2` 包依赖拓扑、`T0 ↔ T1` 契约失配、跨轮持久化状态生命周期）并将波次检查点 `prompt_schema_version` 由 `2` 递增至 `3`；同级内部推理表将 `T0`/代码 `standards`、全局 `spec`、常规 Round 1 **Lead Reviewer** 与全部零工具收尾重试调度为 `ReasoningEffortMedium`，主缺陷透镜保持 `High`（严格禁止 `None`，仅 `< 4 KiB eff` 零契约变更 `Complete=true` 单文件 `correctness` 微小片降 `Medium`），并在 `Complete=true` 零工具 `<cr_execution_override>` 注入单遍前向负向停机契约；Round 1 / Round 2..N 提示词与重放快照采用顶层 `<shared_evidence>` 外键范式化（`<= 64 KiB eff` 且 `<= 15` 项，超限不相交拆批）；前置风险守恒漏斗保护缺陷类与多透镜共指簇，豁免守卫改为问题级原子移除，实证门禁按包放行已绿 `fixed` 并保留会话级 `HardFailure` 硬阻断假绿。
 
 ---
 
@@ -201,7 +202,7 @@ type RunRequest struct {
 ├── GLOSSARY.md
 ├── docs/
 │   ├── architecture-blueprint.md
-│   └── adr/0001..0012.md           # 0002 已由 0009 替代
+│   └── adr/0001..0013.md           # 0002 已由 0009 替代
 ├── cmd/cr/                         # CLI 入口
 ├── internal/
 │   ├── cli/                        # 子命令参数解析与终端/JSON 输出渲染
@@ -228,7 +229,7 @@ type RunRequest struct {
   - `cr resolve <session-id>`：人类裁决 **Escalation**（确认阻塞有效、推翻误报或豁免），并自动生成候选 **Precedent**。
   - `cr learn [flags] | list | accept | reject | rm`：历史已合并 PR 挖掘草稿，及本地判例缓冲审批与转正后清理（兼容保留 `precedent` 隐藏别名）。
   - `cr lens list`：查看当前激活的 **Review Lens** 清单及每个透镜实际命中的来源层级（业务仓定制 / 本机 `.agents/skills/` 外部版 / 内置 Vendored 快照）。
-  - `cr stats [--since <duration|date>] [--lens <id>] [--last <N>] [--json]`：只读离线聚合 `~/.cr/repos/<key>/stats/`，输出会话收敛总览、P50/P95 耗时与 Token 画像、各 **Review Lens** 信噪比与 **Precedent** 命中健康度。
+  - `cr stats [--since <duration|date>] [--lens <id>] [--last <N>] [--session <id>] [--top <N>] [--json]`：只读离线聚合 `~/.cr/repos/<key>/stats/`，输出会话收敛总览、P50/P95 耗时与 Token 画像、各 **Review Lens** 信噪比与 **Precedent** 命中健康度；`--session <id>` 提供单会话剖析（四桶计费、可见输出字节与 output_tokens 思考比、`ctxpack_complete` 分组与 Top-N 最贵调用），并记录 `worktree_id` 区分跨 Worktree 同名会话。
   - `cr guide`：向 **Author Agent** 动态输出当前二进制版本的完整调用协议与响应 JSON 格式。
   - `cr skill setup|remove [--name cr]`：向 `~/.agents/skills/` 及宿主目录安装/卸载版本解耦的薄 Stub `SKILL.md`。
 - **Phase 2 扩展命令**：

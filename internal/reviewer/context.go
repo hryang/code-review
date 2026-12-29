@@ -134,6 +134,8 @@ type RepoContextSummary struct {
 	TotalShards              int
 	ShardFiles               []string
 	ShardEffBytes            int
+	ShardTier                int
+	ShardTierKnown           bool
 	ShardPack                *ctxpack.Pack
 	SpecDocsBlock            string
 	OmittedSpecDocs          []string
@@ -142,7 +144,9 @@ type RepoContextSummary struct {
 	SpecDocsOmitted          int
 	SpecInlineDiff           string
 	SpecDiffComplete         bool
+	SpecDiffUnexpanded       []string
 	SpecDeltaDiff            string
+	SpecDeltaUnexpanded      []string
 	ArchPackedDiff           *diffpack.PackedDiff
 	WaveManifest             DiffManifest
 	WaveChangedSymbols       []ctxpack.ChangedSymbol
@@ -424,7 +428,7 @@ func writeArchitectureLensPrompt(b *strings.Builder, in *LensPromptInput) {
 	}
 	b.WriteString("</cr_context>\n")
 	writePromptInstructions(b, in.Lens)
-	writeExecutionOverride(b, true, zeroTool, nil, false, false, false, false)
+	writeExecutionOverride(b, in.Lens, true, zeroTool, nil, false, false, false)
 }
 
 func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
@@ -470,7 +474,7 @@ func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
 	}
 	b.WriteString("</cr_context>\n")
 	writePromptInstructions(b, in.Lens)
-	writeExecutionOverride(b, false, false, pack, isSpec, specPromptComplete(ctx), specPromptDocsOnly(ctx), in.Lens.ID == lensIDSimplification)
+	writeExecutionOverride(b, in.Lens, false, false, pack, isSpec, specPromptComplete(ctx), specPromptDocsOnly(ctx))
 }
 
 func globalHeaderForPrompt(ctx *RepoContextSummary) string {
@@ -494,7 +498,7 @@ func shardPackForPrompt(ctx *RepoContextSummary, l *lens.ResolvedLens) *ctxpack.
 	if ctx.ShardPack != nil {
 		return ctx.ShardPack
 	}
-	budget := inlineCapForModel(l.Model)
+	budget := PackingProfileForModel(l.Model).HardBytes
 	pack := ctxpack.Compile(nil, ctx.NetDiff, budget)
 	return &pack
 }
@@ -579,7 +583,10 @@ func writePromptInstructions(b *strings.Builder, l *lens.ResolvedLens) {
 	writeCandidateOutputContract(b, l)
 }
 
-func writeExecutionOverride(b *strings.Builder, isArch, archZeroTool bool, pack *ctxpack.Pack, isSpec, specComplete, specDocsOnly, isSimplification bool) {
+func writeExecutionOverride(b *strings.Builder, l *lens.ResolvedLens, isArch, archZeroTool bool, pack *ctxpack.Pack, isSpec, specComplete, specDocsOnly bool) {
+	isSimplification := l != nil && l.ID == lensIDSimplification
+	isStandards := l != nil && l.ID == lensIDStandards
+	disableToolsLocked := isSimplification && l != nil && l.ResolvedSource == protocol.LensResolvedVendored
 	b.WriteString("\n<cr_execution_override>\n")
 	b.WriteString("- Headless read-only single-process review: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")
 	b.WriteString("- Do NOT spawn nested subagents or workflows (invoke_subagent, define_subagent, run_workflow).\n")
@@ -588,18 +595,40 @@ func writeExecutionOverride(b *strings.Builder, isArch, archZeroTool bool, pack 
 	if isSimplification {
 		b.WriteString("- SIMPLIFICATION RESPONSIBILITY BOUNDARY: Requirement conformance and `Out of Scope` are exclusively owned by the dedicated `spec` Review Lens; do NOT call tools to read any `Spec` document. Single-implementation interfaces or abstractions may be reported as `advisory` ONLY when no in-package test double exists and there is no cross-package contract role.\n")
 	}
+	if isStandards {
+		b.WriteString("- STANDARDS RESPONSIBILITY BOUNDARY: Generic code smells and code simplification are exclusively owned by the `simplification` Review Lens; do NOT report generic Fowler smells or simplification suggestions here. Do NOT raise retroactive blocking findings against archived or superseded historical `Spec` documents; audit only documented repository standards and active `rule` Precedents.\n")
+	}
 	switch {
 	case isArch:
 		writeArchTurnBudget(b, archZeroTool)
 	case isSpec:
 		writeSpecTurnBudget(b, specComplete, specDocsOnly)
+	case pack != nil && disableToolsLocked && !pack.Complete:
+		b.WriteString("- HARD TURN BUDGET: " + promptContextZeroToolLocked + "\n")
 	case pack != nil:
 		writeShardPackTurnBudget(b, pack)
 	default:
-		writeDefaultLensTurnBudget(b, false)
+		if disableToolsLocked {
+			b.WriteString("- HARD TURN BUDGET: " + promptContextZeroToolLocked + "\n")
+		} else {
+			writeDefaultLensTurnBudget(b, false)
+		}
+	}
+	if zeroToolComplete(isArch, archZeroTool, isSpec, specComplete, pack) {
+		b.WriteString(promptNegativeStopContract)
 	}
 	b.WriteString("- Output your review directly as free-form Markdown in your final message.\n")
 	b.WriteString("</cr_execution_override>\n")
+}
+
+func zeroToolComplete(isArch, archZeroTool, isSpec, specComplete bool, pack *ctxpack.Pack) bool {
+	if isArch && archZeroTool {
+		return true
+	}
+	if isSpec && specComplete {
+		return true
+	}
+	return pack != nil && pack.Complete
 }
 
 // WriteOptionalBlock appends a trimmed non-empty pre-formatted XML/Markdown block.
@@ -1310,12 +1339,13 @@ func writeArchTurnBudget(b *strings.Builder, zeroTool bool) {
 }
 
 func writeArchitectureOutputContract(b *strings.Builder) {
-	b.WriteString("\n[ARCHITECTURE OUTPUT CONTRACT — SINGLE ROOT CAUSE COMPACT]\n")
+	b.WriteString("\n[ARCHITECTURE OUTPUT CONTRACT — STAGE D CROSS-BOUNDARY COMPACT]\n")
 	b.WriteString("- Report exactly one root cause per finding; NEVER combine multiple issues into a single (A)(B) compound entry.\n")
 	b.WriteString("- Keep each title <= 80 characters, each falsification chain <= 3 steps (Trigger -> State Trace -> Broken Invariant), and each fix direction <= 2 sentences.\n")
+	b.WriteString("- Stage D scope: report only (1) dependency topology across >= 2 packages, (2) T0 design/spec <-> T1 implementation contract mismatches, and (3) cross-round persistent state lifecycle evolution.\n")
 	b.WriteString("- Every finding MUST declare the module or document boundary crossed (for example `Boundary: <module or doc boundary>`); a finding with no crossed boundary is outside architecture scope.\n")
+	b.WriteString("- Localized implementation-level defects are owned by `correctness` (with whole-repo R1); do NOT report them here and do NOT emit handoff placeholders.\n")
 	b.WriteString("- Report non-dominated architectural trade-offs in a separate `trade-off escalation` channel with pros/cons; NEVER mark them blocking.\n")
-	b.WriteString("- Until Stage D, retain cross-2+hop or cross-package state correctness coverage. If a single-file non-document defect is merely noticed in passing, output only a one-line handoff `suggested_owner: correctness` with the file:line instead of a long finding.\n")
 }
 
 func writeArchShardPayload(

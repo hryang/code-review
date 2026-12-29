@@ -86,6 +86,8 @@ func BuildOutcome(state *State, endedAt time.Time) *telemetry.Outcome {
 		FinalStatus:                state.SessionStatus,
 		TotalRounds:                state.Round,
 		TotalDurationMs:            totalDurationMs,
+		TotalInputTokens:           state.CumulativeInputTokens,
+		TotalOutputTokens:          state.CumulativeOutputTokens,
 		CandidatePrecedentsDrafted: len(state.CandidatePrecedents),
 		Findings:                   findings,
 		PrecedentHits:              hits,
@@ -174,8 +176,11 @@ func executeReplyRound(
 
 	escalateReasons := append([]string(nil), preflight.escalateReasons...)
 	budgetExceeded := false
-	if len(preflight.eligible) > 0 {
-		updateReasons, exceeded, replyAbort, replyErr := runEligibleReplyRound(ctx, stateRoot, root, rec, opts, state, cfg, findingByID, &preflight, &captured)
+	verificationOnly := false
+	if len(preflight.eligible) > 0 || state.PendingEmpiricalFailure {
+		zeroDelta := len(captured.deltaDiff.Files) == 0 && strings.TrimSpace(captured.deltaDiff.Patch) == ""
+		verificationOnly = len(preflight.eligible) == 0 && state.PendingEmpiricalFailure && zeroDelta
+		updateReasons, exceeded, replyAbort, replyErr := runEligibleReplyRound(ctx, stateRoot, root, rec, opts, state, cfg, findingByID, &preflight, &captured, verificationOnly)
 		if replyErr != nil {
 			*abortClass = replyAbort
 			return protocol.SessionEnvelope{}, replyErr
@@ -184,7 +189,7 @@ func executeReplyRound(
 		escalateReasons = append(escalateReasons, updateReasons...)
 	}
 
-	if !budgetExceeded {
+	if !budgetExceeded && !verificationOnly {
 		var sweepExceeded bool
 		if sweepExceeded, err = maybeRunHeavyRewriteSweep(ctx, rec, opts, state, &cfg.Session, &captured, &captured.netDiff, &captured.deltaDiff, captured.netPath); err != nil {
 			*abortClass = "final_check_failed"
@@ -196,8 +201,8 @@ func executeReplyRound(
 	stallReasons := applyStallBreaker(rec, state, nextRound, &cfg.Session)
 	escalateReasons = append(escalateReasons, stallReasons...)
 
-	finalizeReplyState(state, escalateReasons)
-	if (budgetExceeded || (cfg.Session.MaxInputTokens > 0 && state.CumulativeInputTokens > cfg.Session.MaxInputTokens)) && state.SessionStatus != protocol.SessionStatusApproved {
+	finalizeReplyState(state, escalateReasons, cfg.Session.StalledFixLimit)
+	if (budgetExceeded || (cfg.Session.MaxInputTokens > 0 && state.BudgetInputTokens() > cfg.Session.MaxInputTokens)) && state.SessionStatus != protocol.SessionStatusApproved {
 		applyTokenBudgetEscalation(state, cfg.Session.MaxInputTokens)
 	}
 
@@ -328,6 +333,7 @@ func runEligibleReplyRound(
 	findingByID map[string]*protocol.Finding,
 	preflight *preflightResult,
 	captured *replySnapshot,
+	verificationOnly bool,
 ) (reasons []string, budgetExceeded bool, abortCode string, err error) {
 	if opts.Orchestrator == nil {
 		return nil, false, "reply_orchestrator_missing", errors.New("review orchestrator not configured")
@@ -335,33 +341,37 @@ func runEligibleReplyRound(
 	findingTestTouched, testVerifyDiff := computeFindingTestTouched(ctx, root, state, findingByID, preflight.eligible, captured)
 	specPaths, rerunPaths, specDeltaPatch := specDeltaRequestFields(captured.specDelta, state)
 	res, err := opts.Orchestrator.ReplyRound(ctx, protocol.ReplyRoundRequest{
-		RepoRoot:           root,
-		SessionID:          state.SessionID,
-		Round:              state.Round,
-		BaseRef:            state.BaseRef,
-		TreeSHA:            captured.treeSHA,
-		NetDiff:            captured.netDiff.Patch,
-		DeltaDiff:          captured.deltaDiff.Patch,
-		PatchPath:          captured.netPath,
-		ResolvedSpecPath:   state.ResolvedSpecPath,
-		ResolvedSpecPaths:  specPaths,
-		SpecRerunPaths:     rerunPaths,
-		SpecDeltaDiff:      specDeltaPatch,
-		Findings:           snapshotFindings(state.Findings),
-		Responses:          preflight.eligible,
-		ResumeToken:        "",
-		IsFinalCheck:       false,
-		NoExecVerify:       state.NoExecVerify,
-		TestVerifyDiff:     testVerifyDiff,
-		FindingTestTouched: findingTestTouched,
-		PriorInputTokens:   state.CumulativeInputTokens,
-		MaxInputTokens:     cfg.Session.MaxInputTokens,
+		RepoRoot:                   root,
+		SessionID:                  state.SessionID,
+		Round:                      state.Round,
+		BaseRef:                    state.BaseRef,
+		TreeSHA:                    captured.treeSHA,
+		NetDiff:                    captured.netDiff.Patch,
+		DeltaDiff:                  captured.deltaDiff.Patch,
+		PatchPath:                  captured.netPath,
+		ResolvedSpecPath:           state.ResolvedSpecPath,
+		ResolvedSpecPaths:          specPaths,
+		SpecRerunPaths:             rerunPaths,
+		SpecDeltaDiff:              specDeltaPatch,
+		Findings:                   snapshotFindings(state.Findings),
+		Responses:                  preflight.eligible,
+		ResumeToken:                "",
+		IsFinalCheck:               false,
+		NoExecVerify:               state.NoExecVerify,
+		TestVerifyDiff:             testVerifyDiff,
+		FindingTestTouched:         findingTestTouched,
+		ForceEmpiricalVerification: state.PendingEmpiricalFailure,
+		VerificationOnly:           verificationOnly,
+		EmpiricalFailureTargets:    slices.Clone(state.EmpiricalFailureTargets),
+		PriorInputTokens:           state.BudgetInputTokens(),
+		MaxInputTokens:             cfg.Session.MaxInputTokens,
 	})
 	if err != nil {
 		return nil, false, "reply_round_failed", fmt.Errorf("round %d review: %w", state.Round, err)
 	}
 
 	mergeReplyMetadata(state, &res)
+	applyEmpiricalRoundState(state, &res, captured)
 	captured.specRerunReport = res.SpecRerunReport
 	updateReasons := applyFindingUpdates(
 		stateRoot,
@@ -374,6 +384,49 @@ func runEligibleReplyRound(
 	)
 	applyDeltaNewFindings(rec, state, captured.deltaDiff, res.Output.DeltaNewFindings, true, captured.specDelta, nil)
 	return updateReasons, res.BudgetExceeded, "", nil
+}
+
+func applyEmpiricalRoundState(state *State, res *protocol.ReplyRoundResult, captured *replySnapshot) {
+	if state == nil || res == nil || !res.EmpiricalVerificationPerformed {
+		return
+	}
+	if res.EmpiricalVerificationPassed && !res.EmpiricalFailure {
+		state.PendingEmpiricalFailure = false
+		state.EmpiricalFailureTargets = nil
+		state.PendingEmpiricalFailureStrikes = 0
+		return
+	}
+	state.PendingEmpiricalFailure = true
+	state.PendingEmpiricalFailureStrikes++
+	targets := res.EmpiricalFailureTargets
+	if len(targets) == 0 {
+		targets = res.FailedScopes
+	}
+	if len(targets) == 0 || (len(targets) == 1 && targets[0] == "unattributed") {
+		fallback := empiricalFallbackTargets(state, captured)
+		if len(fallback) > 0 {
+			targets = fallback
+		}
+	}
+	if len(targets) == 0 {
+		targets = []string{"unattributed"}
+	}
+	copied := make([]string, len(targets))
+	copy(copied, targets)
+	state.EmpiricalFailureTargets = copied
+}
+
+func empiricalFallbackTargets(state *State, captured *replySnapshot) []string {
+	var files []string
+	if captured != nil {
+		files = appendUniquePaths(files, captured.deltaDiff.ChangedPaths())
+	}
+	for i := range state.Findings {
+		if f := state.Findings[i].File; f != "" {
+			files = appendUniquePaths(files, []string{f})
+		}
+	}
+	return files
 }
 
 type preflightResult struct {
@@ -927,7 +980,7 @@ func maybeRunHeavyRewriteSweep(
 	patchPath string,
 ) (bool, error) {
 	counts := ComputeCounts(state.Findings)
-	if counts.BlockingOpen != 0 || counts.BlockingEscalated != 0 || state.FinalCheckDone {
+	if counts.BlockingOpen != 0 || counts.BlockingEscalated != 0 || state.FinalCheckDone || state.PendingEmpiricalFailure {
 		return false, nil
 	}
 	if state.Round1NetLines <= 0 || cfg.HeavyRewriteRatio <= 0 {
@@ -976,7 +1029,7 @@ func maybeRunHeavyRewriteSweep(
 		IsFinalCheck:      true,
 		NoExecVerify:      state.NoExecVerify,
 		TestVerifyDiff:    netDiff.Patch,
-		PriorInputTokens:  state.CumulativeInputTokens,
+		PriorInputTokens:  state.BudgetInputTokens(),
 		MaxInputTokens:    cfg.MaxInputTokens,
 	})
 	if err != nil {
@@ -1046,9 +1099,18 @@ func applyStallBreaker(
 	return reasons
 }
 
-func finalizeReplyState(state *State, escalateReasons []string) {
+func finalizeReplyState(state *State, escalateReasons []string, stalledFixLimit int) {
 	counts := ComputeCounts(state.Findings)
 	switch {
+	case state.PendingEmpiricalFailure && stalledFixLimit > 0 && state.PendingEmpiricalFailureStrikes >= stalledFixLimit:
+		state.SessionStatus = protocol.SessionStatusEscalated
+		state.ExitCode = protocol.ExitEscalated
+		reason := protocol.EscalationReasonEmpiricalVerificationStalled
+		state.EscalationReason = &reason
+		state.NextActionHint = fmt.Sprintf(
+			"Session escalated (%s: %d strike(s), limit %d); fix the failing tests or ask a human to run 'cr resolve %s --action uphold|overrule|exempt'.",
+			reason, state.PendingEmpiricalFailureStrikes, stalledFixLimit, state.SessionID,
+		)
 	case counts.BlockingEscalated > 0:
 		state.SessionStatus = protocol.SessionStatusEscalated
 		state.ExitCode = protocol.ExitEscalated
@@ -1063,6 +1125,11 @@ func finalizeReplyState(state *State, escalateReasons []string) {
 		state.ExitCode = protocol.ExitChangesRequested
 		state.EscalationReason = nil
 		state.NextActionHint = fmt.Sprintf("Fix %d open blocking Finding(s) and submit verification output or evidence-backed Rebuttal via 'cr reply %s --input <payload>'.", counts.BlockingOpen, state.SessionID)
+	case state.PendingEmpiricalFailure:
+		state.SessionStatus = protocol.SessionStatusActive
+		state.ExitCode = protocol.ExitChangesRequested
+		state.EscalationReason = nil
+		state.NextActionHint = empiricalPendingNextActionHint(state)
 	default:
 		state.SessionStatus = protocol.SessionStatusApproved
 		state.ExitCode = protocol.ExitApproved
@@ -1071,8 +1138,24 @@ func finalizeReplyState(state *State, escalateReasons []string) {
 	}
 }
 
+func empiricalPendingNextActionHint(state *State) string {
+	targets := ""
+	if state != nil && len(state.EmpiricalFailureTargets) > 0 {
+		targets = " (" + strings.Join(state.EmpiricalFailureTargets, ", ") + ")"
+	}
+	sessionID := ""
+	if state != nil {
+		sessionID = state.SessionID
+	}
+	return fmt.Sprintf(
+		"Empirical verification failed%s; fix the failing tests, then submit cr reply %s --input '{\"responses\":[]}' to re-run sandbox verification.",
+		targets, sessionID,
+	)
+}
+
 func mergeReplyMetadata(state *State, res *protocol.ReplyRoundResult) {
 	state.CumulativeInputTokens += res.TotalInputTokens
+	state.CumulativeOutputTokens += res.TotalOutputTokens
 	state.LensRuns = append(state.LensRuns, res.LensRuns...)
 	state.Warnings = append(state.Warnings, res.Warnings...)
 	state.SuppressedByPrecedent = append(state.SuppressedByPrecedent, res.Output.SuppressedByPrecedent...)

@@ -15,7 +15,10 @@ import (
 	"github.com/hryang/code-review/internal/eval"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/runner"
+	"github.com/hryang/code-review/internal/verify"
 )
+
+const evalSandboxReasonCode = "nested_kernel_sandbox_unavailable"
 
 func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
@@ -27,6 +30,7 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 	runnerName := fs.String("runner", "agy", "runner binary name when no EvalRunnerFactory is injected (agy|codex|qoder|claude; accepts qodercli alias)")
 	baselinePath := fs.String("baseline", "", "optional baseline JSON report path for parity comparison")
 	minRecall := fs.Float64("min-recall", -1, "override minimum recall threshold in [0, 1]")
+	allowKnownFailures := fs.String("allow-known-failures", "", "comma-separated exact known boundary case IDs allowed to fail acceptance gates")
 	asJSON := fs.Bool("json", false, "output structured JSON SuiteReport to stdout")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -52,13 +56,10 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 		return protocol.ExitRuntimeError
 	}
 
-	thresholds := eval.DefaultThresholds()
-	if *minRecall >= 0 {
-		if *minRecall > 1 {
-			_, _ = fmt.Fprintf(stderr, "eval: invalid --min-recall %v (must be in [0, 1])\n", *minRecall)
-			return protocol.ExitRuntimeError
-		}
-		thresholds.MinRecall = *minRecall
+	thresholds, err := parseEvalThresholds(*minRecall)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "eval: %v\n", err)
+		return protocol.ExitRuntimeError
 	}
 
 	allCases, err := eval.LoadCases(evalDir)
@@ -71,35 +72,27 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 		_, _ = fmt.Fprintf(stderr, "eval: no eval cases matched filters (subset=%q case=%q)\n", subsetFilter, *caseFlag)
 		return protocol.ExitRuntimeError
 	}
-
-	var cfg *config.Config
-	if !hasInjectedEvalRunner(deps) {
-		loaded, loadErr := loadEvalConfig(deps)
-		if loadErr != nil {
-			_, _ = fmt.Fprintf(stderr, "eval: %v\n", loadErr)
-			return protocol.ExitRuntimeError
-		}
-		cfg = &loaded
-	}
-	factory, err := resolveEvalRunnerFactory(deps, cfg, strings.TrimSpace(*runnerName))
+	allowedKnownFailures, err := parseAllowedKnownFailures(*allowKnownFailures, cases)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "eval: %v\n", err)
 		return protocol.ExitRuntimeError
 	}
 
-	var baselineReport *eval.SuiteReport
-	if bp := strings.TrimSpace(*baselinePath); bp != "" {
-		loaded, loadErr := loadEvalBaselineReport(bp)
-		if loadErr != nil {
-			_, _ = fmt.Fprintf(stderr, "eval: %v\n", loadErr)
-			return protocol.ExitRuntimeError
-		}
-		baselineReport = &loaded
+	setup, ok := prepareEvalRunSetup(stderr, cases, deps, strings.TrimSpace(*runnerName), *baselinePath)
+	if !ok {
+		return protocol.ExitRuntimeError
 	}
+	sandboxProbe := setup.sandboxProbe
+	factory := setup.factory
+	baselineReport := setup.baselineReport
 
 	results := make([]eval.CaseResult, 0, len(cases))
+	runOpts := eval.RunOptions{SandboxProbe: sandboxProbe}
+	if deps != nil {
+		runOpts.VerificationRunner = deps.VerificationRunner
+	}
 	for i := range cases {
-		results = append(results, eval.RunCase(ctx, &cases[i], factory))
+		results = append(results, eval.RunCaseWithOptions(ctx, &cases[i], factory, runOpts))
 	}
 
 	var cmp *eval.BaselineComparison
@@ -109,7 +102,7 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 		cmp = &c
 	}
 
-	report := eval.ScoreSuite(results, cmp, thresholds)
+	report := eval.ScoreSuite(results, cmp, thresholds, allowedKnownFailures)
 	if *asJSON {
 		if writeErr := writeJSON(stdout, &report); writeErr != nil {
 			_, _ = fmt.Fprintf(stderr, "eval: %v\n", writeErr)
@@ -119,10 +112,85 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 		_, _ = io.WriteString(stdout, eval.FormatMarkdownReport(&report))
 	}
 
+	if len(allowedKnownFailures) > 0 {
+		if report.AcceptancePassed {
+			return protocol.ExitApproved
+		}
+		return protocol.ExitChangesRequested
+	}
 	if report.Passed {
 		return protocol.ExitApproved
 	}
 	return protocol.ExitChangesRequested
+}
+
+func parseAllowedKnownFailures(raw string, cases []eval.Case) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	known := make(map[string]bool, len(cases))
+	for i := range cases {
+		known[cases[i].ID] = true
+	}
+	seen := make(map[string]bool)
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		id := strings.TrimSpace(part)
+		if id == "" {
+			return nil, fmt.Errorf("invalid --allow-known-failures list %q: empty case ID", raw)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("invalid --allow-known-failures list: duplicate case ID %q", id)
+		}
+		if !known[id] {
+			return nil, fmt.Errorf("invalid --allow-known-failures list: unknown case ID %q", id)
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+type evalRunSetup struct {
+	sandboxProbe   any
+	factory        eval.RunnerFactory
+	baselineReport *eval.SuiteReport
+}
+
+func prepareEvalRunSetup(
+	stderr io.Writer,
+	cases []eval.Case,
+	deps *Dependencies,
+	runnerName, baselinePath string,
+) (evalRunSetup, bool) {
+	sandboxProbe, ok := preflightEvalSandbox(stderr, cases, deps)
+	if !ok {
+		return evalRunSetup{}, false
+	}
+
+	var cfg *config.Config
+	if !hasInjectedEvalRunner(deps) {
+		loaded, loadErr := loadEvalConfig(deps)
+		if loadErr != nil {
+			_, _ = fmt.Fprintf(stderr, "eval: %v\n", loadErr)
+			return evalRunSetup{}, false
+		}
+		cfg = &loaded
+	}
+	factory, err := resolveEvalRunnerFactory(deps, cfg, runnerName)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "eval: %v\n", err)
+		return evalRunSetup{}, false
+	}
+
+	baselineReport, _, err := loadOptionalEvalBaseline(baselinePath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "eval: %v\n", err)
+		return evalRunSetup{}, false
+	}
+	return evalRunSetup{sandboxProbe: sandboxProbe, factory: factory, baselineReport: baselineReport}, true
 }
 
 func resolveEvalDir(explicit string, deps *Dependencies) (string, error) {
@@ -151,6 +219,17 @@ func parseSubsetFilter(raw string) (eval.Subset, error) {
 		return "", fmt.Errorf("invalid --subset %q (expected positive, negative, adversarial, ablation, learn, or architecture)", trimmed)
 	}
 	return s, nil
+}
+
+func parseEvalThresholds(minRecall float64) (eval.Thresholds, error) {
+	thresholds := eval.DefaultThresholds()
+	if minRecall >= 0 {
+		if minRecall > 1 {
+			return eval.Thresholds{}, fmt.Errorf("invalid --min-recall %v (must be in [0, 1])", minRecall)
+		}
+		thresholds.MinRecall = minRecall
+	}
+	return thresholds, nil
 }
 
 func filterEvalCases(cases []eval.Case, subset eval.Subset, caseID string) []eval.Case {
@@ -224,6 +303,18 @@ func (e *evalDefaultModelClearer) Run(ctx context.Context, req protocol.RunReque
 	return e.inner.Run(ctx, req)
 }
 
+func loadOptionalEvalBaseline(rawPath string) (*eval.SuiteReport, bool, error) {
+	bp := strings.TrimSpace(rawPath)
+	if bp == "" {
+		return nil, false, nil
+	}
+	loaded, err := loadEvalBaselineReport(bp)
+	if err != nil {
+		return nil, false, err
+	}
+	return &loaded, true, nil
+}
+
 func loadEvalBaselineReport(filePath string) (eval.SuiteReport, error) {
 	cleanPath := filepath.Clean(filePath)
 	raw, err := os.ReadFile(cleanPath)
@@ -239,9 +330,58 @@ func loadEvalBaselineReport(filePath string) (eval.SuiteReport, error) {
 
 func printEvalHelp(w io.Writer) {
 	_, _ = fmt.Fprintf(w, `Usage:
-  cr eval [--dir <path>] [--subset <positive|negative|adversarial|ablation|learn|architecture>] [--case <id>] [--runner <agy|codex|qoder|claude>] [--baseline <report.json>] [--min-recall <float>] [--json]
+  cr eval [--dir <path>] [--subset <positive|negative|adversarial|ablation|learn|architecture>] [--case <id>] [--runner <agy|codex|qoder|claude>] [--baseline <report.json>] [--min-recall <float>] [--allow-known-failures <id,id,...>] [--json]
 
 Runs golden evaluation cases and prints the report strictly to stdout (never writes inside the repo).
+Without --allow-known-failures strict SuiteReport.Passed controls exit codes; with a non-empty comma-separated exact case ID allowlist, acceptance_passed controls 0/10 exit codes.
 Exit codes: 0 passed, 10 gate failure, 1 runtime or argument error.
 `)
+}
+
+func preflightEvalSandbox(stderr io.Writer, cases []eval.Case, deps *Dependencies) (sandboxProbe any, ok bool) {
+	if deps != nil {
+		sandboxProbe = deps.SandboxProbe
+	}
+	sandbox := verify.RunSandboxProbe(sandboxProbe)
+	requiredIDs := eval.CasesRequiringKernelSandbox(cases)
+	if len(requiredIDs) > 0 && !sandbox.Available {
+		reason := strings.TrimSpace(sandbox.Reason)
+		if reason == "" {
+			reason = "nested Seatbelt/bwrap probe failed"
+		}
+		_, _ = fmt.Fprintf(stderr,
+			"eval: %s: selected case(s) require nested kernel sandbox (Seatbelt/bwrap) but it is unavailable (%s): %s; run cr eval from a native terminal outside a restricted sandbox/container\n",
+			evalSandboxReasonCode, reason, strings.Join(requiredIDs, ", "))
+		return sandboxProbe, false
+	}
+	if len(requiredIDs) == 0 && !sandbox.Available {
+		if warnErr := writeEvalSandboxWarning(stderr, sandbox); warnErr != nil {
+			_, _ = fmt.Fprintf(stderr, "eval: failed to encode sandbox warning: %v\n", warnErr)
+		}
+	}
+	return sandboxProbe, true
+}
+
+type evalSandboxWarning struct {
+	Level     string `json:"level"`
+	Code      string `json:"code"`
+	Component string `json:"component"`
+	Mechanism string `json:"mechanism,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Message   string `json:"message"`
+	Hint      string `json:"hint"`
+}
+
+func writeEvalSandboxWarning(w io.Writer, result verify.SandboxProbeResult) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(evalSandboxWarning{
+		Level:     "warning",
+		Code:      evalSandboxReasonCode,
+		Component: "eval",
+		Mechanism: result.Mechanism,
+		Reason:    result.Reason,
+		Message:   "nested kernel sandbox (Seatbelt/bwrap) unavailable; selected eval cases are single-round non-empirical, continuing; run from a native terminal for empirical cases",
+		Hint:      "run cr eval from a native terminal outside a restricted sandbox/container for empirical verification cases",
+	})
 }

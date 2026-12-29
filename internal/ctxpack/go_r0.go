@@ -204,7 +204,7 @@ func buildGeneratedSummary(st *sourceFileState) generatedScopeSummary {
 	return summary
 }
 
-func buildFallbackWindowCandidates(st *sourceFileState) []*scopeCandidate {
+func buildFallbackWindowCandidates(st *sourceFileState, budget int) []*scopeCandidate {
 	if st == nil {
 		return nil
 	}
@@ -212,29 +212,62 @@ func buildFallbackWindowCandidates(st *sourceFileState) []*scopeCandidate {
 	if len(st.lines) == 0 {
 		start, end = 1, 1
 	}
-	groups := st.diff.Hunks
-	if len(groups) == 0 {
-		groups = []diffHunk{{NewStart: 1, NewCount: 1}}
+	windows := scopeWindows(st.diff.Hunks, start, end)
+	if len(st.lines) == 0 || len(windows) == 0 {
+		windows = []scopeWindowRange{{Start: start, End: end}}
 	}
-	out := make([]*scopeCandidate, 0, len(groups))
-	for _, h := range groups {
-		windows := scopeWindows([]diffHunk{h}, start, end)
-		if len(st.lines) == 0 {
-			windows = []scopeWindowRange{{Start: 1, End: 1}}
+	candidate := &scopeCandidate{
+		Path:        st.diff.Path,
+		Symbol:      path.Base(st.diff.Path),
+		Risk:        2,
+		StartLine:   start,
+		EndLine:     end,
+		WindowStart: windows[0].Start,
+		WindowEnd:   windows[len(windows)-1].End,
+		Windows:     windows,
+		WindowBody:  renderWindows(st.lines, st.diff.Hunks, windows),
+		WindowForm:  formHunkWindow,
+	}
+	if len(st.lines) > 0 && st.category != categoryASTSource {
+		fullBody := renderMarkedRange(st.lines, st.diff.Hunks, start, end)
+		candidate.FullBody = fullBody
+		if budget > 0 && !fitsPromptBudget(renderScopeBlock(candidate, true), budget) {
+			candidate.FullBody = ""
 		}
-		out = append(out, &scopeCandidate{
-			Path:        st.diff.Path,
-			Symbol:      path.Base(st.diff.Path),
-			Risk:        2,
-			StartLine:   start,
-			EndLine:     end,
-			WindowStart: windows[0].Start,
-			WindowEnd:   windows[len(windows)-1].End,
-			Windows:     windows,
-			FullBody:    "",
-			WindowBody:  renderWindows(st.lines, st.diff.Hunks, windows),
-			WindowForm:  formHunkWindow,
-		})
 	}
-	return out
+	return []*scopeCandidate{candidate}
+}
+
+func buildAddedGoScopeCandidate(st *sourceFileState, budget int) *scopeCandidate {
+	if st == nil {
+		return nil
+	}
+	start, end := 1, max(1, len(st.lines))
+	if len(st.lines) == 0 {
+		start, end = 1, 1
+	}
+	symbol := path.Base(st.diff.Path)
+	if st.goInfo != nil && st.goInfo.File != nil && st.goInfo.File.Name != nil {
+		symbol = st.goInfo.File.Name.Name
+	}
+	candidate := &scopeCandidate{
+		Path:        st.diff.Path,
+		Symbol:      symbol,
+		Risk:        2,
+		StartLine:   start,
+		EndLine:     end,
+		WindowStart: start,
+		WindowEnd:   end,
+		Windows:     []scopeWindowRange{{Start: start, End: end}},
+		WindowForm:  formHunkWindow,
+	}
+	if len(st.lines) > 0 {
+		fullBody := renderMarkedRange(st.lines, st.diff.Hunks, start, end)
+		candidate.WindowBody = fullBody
+		candidate.FullBody = fullBody
+		if budget > 0 && !fitsPromptBudget(renderScopeBlock(candidate, true), budget) {
+			candidate.FullBody = ""
+		}
+	}
+	return candidate
 }

@@ -13,7 +13,7 @@ import (
 // Compile deterministically builds the budget-bounded Shard Context Pack for
 // netDiff using src as the read-only snapshot filesystem.
 func Compile(src fs.FS, netDiff string, budget int) Pack {
-	return compileInternal(src, netDiff, budget)
+	return NewCompiler(src).Compile(netDiff, budget)
 }
 
 type renderedSelection struct {
@@ -37,27 +37,24 @@ type upgradeUnit struct {
 }
 
 type compileState struct {
-	files             []diffFile
-	states            []*sourceFileState
-	scopes            []*scopeCandidate
-	generated         []generatedScopeSummary
-	changes           []*contractChange
-	readFailures      []*sourceFileState
-	excludedLockPaths []string
-	deletedPaths      []string
-	excludedLocks     int
-	deletedCount      int
-	parseFallbacks    int
-	readFallbacks     int
-	diffContent       string
-	budget            int
+	files               []diffFile
+	states              []*sourceFileState
+	scopes              []*scopeCandidate
+	generated           []generatedScopeSummary
+	changes             []*contractChange
+	readFailures        []*sourceFileState
+	excludedLockPaths   []string
+	deletedPaths        []string
+	addedGoExternalRefs map[string]bool
+	excludedLocks       int
+	deletedCount        int
+	parseFallbacks      int
+	readFallbacks       int
+	diffContent         string
+	budget              int
 }
 
-func compileInternal(src fs.FS, netDiff string, budget int) Pack {
-	cs := buildCompileState(src, netDiff)
-	if cs.budget = max(0, budget); cs.budget == 0 && strings.TrimSpace(cs.diffContent) != "" {
-		return fallbackPack(cs, 0)
-	}
+func finishCompileState(cs *compileState) Pack {
 	diffEff := diffpack.EffectivePromptBytes(renderDiffBlock(cs.diffContent))
 	if diffEff > cs.budget {
 		if len(cs.states) > 1 {
@@ -211,8 +208,11 @@ func (cs *compileState) finishPack(sel renderedSelection) Pack {
 	return pack
 }
 
-func buildCompileState(src fs.FS, netDiff string) *compileState {
-	cs := &compileState{files: parseDiffFiles(netDiff)}
+func buildCompileStateWithCompiler(c *Compiler, netDiff string, budget int) *compileState {
+	if c == nil {
+		c = NewCompiler(nil)
+	}
+	cs := &compileState{files: parseDiffFiles(netDiff), budget: max(0, budget)}
 	for i := range cs.files {
 		f := &cs.files[i]
 		if isLockfileFile(f) {
@@ -220,9 +220,10 @@ func buildCompileState(src fs.FS, netDiff string) *compileState {
 			cs.excludedLockPaths = append(cs.excludedLockPaths, f.Path)
 			continue
 		}
-		st := cs.analyzeSourceFile(src, f)
+		st := cs.analyzeSourceFileWithCompiler(c, f)
 		cs.states = append(cs.states, st)
 	}
+	c.stats.ChangedFilesAnalyzed += len(cs.states)
 	var diffParts []string
 	for i := range cs.states {
 		st := cs.states[i]
@@ -240,7 +241,8 @@ func buildCompileState(src fs.FS, netDiff string) *compileState {
 		diffParts = append(diffParts, st.diff.RawPatch)
 	}
 	cs.diffContent = strings.Join(diffParts, "")
-	cs.changes = analyzeContractChanges(cs.states, src)
+	cs.addedGoExternalRefs = computeAddedGoExternalRefsWithIndex(c.snapshot, cs.states)
+	cs.changes = analyzeContractChangesWithIndex(c.snapshot, cs.states)
 	cs.buildCandidates()
 	slices.SortFunc(cs.scopes, func(a, b *scopeCandidate) int {
 		if a.Path != b.Path {
@@ -254,43 +256,21 @@ func buildCompileState(src fs.FS, netDiff string) *compileState {
 	return cs
 }
 
-func (cs *compileState) analyzeSourceFile(src fs.FS, f *diffFile) *sourceFileState {
+func (cs *compileState) analyzeSourceFileWithCompiler(c *Compiler, f *diffFile) *sourceFileState {
 	st := &sourceFileState{diff: *f, isGo: strings.HasSuffix(f.Path, ".go")}
-	if f.Status == "A" {
-		return st
-	}
-	if f.Status == "D" {
-		oldSrc := deletedGoSource(f)
-		st.lines = splitSourceLines(oldSrc)
-		if st.isGo {
-			info, err := parseGoFile(f.Path, []byte(oldSrc))
-			if err != nil {
-				st.parseFailed = true
-				cs.parseFallbacks++
-			} else {
-				st.goInfo = info
-				st.generated = info.Generated
-			}
-		}
-		return st
-	}
-	data, err := readSnapshotFile(src, f.Path)
-	if err != nil {
-		st.readFailed = true
+	st.category = classifyFileCategory(f.Path, st.isGo)
+	analysis := c.analyzeSourceFile(f)
+	st.lines = analysis.lines
+	st.goInfo = analysis.goInfo
+	st.generated = analysis.generated
+	st.parseFailed = analysis.parseFailed
+	st.readFailed = analysis.readFailed
+	if st.readFailed {
 		cs.readFallbacks++
 		cs.readFailures = append(cs.readFailures, st)
-		return st
 	}
-	st.lines = splitSourceLines(string(data))
-	if st.isGo {
-		info, err := parseGoFile(f.Path, data)
-		if err != nil {
-			st.parseFailed = true
-			cs.parseFallbacks++
-			return st
-		}
-		st.goInfo = info
-		st.generated = info.Generated
+	if st.parseFailed {
+		cs.parseFallbacks++
 	}
 	return st
 }
@@ -312,18 +292,18 @@ func (cs *compileState) buildCandidates() {
 			continue
 		}
 		switch {
-		case st.diff.Status == "A":
-			continue
 		case st.diff.Status == "D":
 			continue
 		case st.generated:
 			if st.goInfo != nil {
 				cs.generated = append(cs.generated, buildGeneratedSummary(st))
 			}
+		case st.diff.Status == "A" && st.goInfo != nil:
+			cs.scopes = append(cs.scopes, buildAddedGoScopeCandidate(st, cs.budget))
 		case st.goInfo != nil:
 			cs.scopes = append(cs.scopes, buildGoR0Candidates(st)...)
 		default:
-			cs.scopes = append(cs.scopes, buildFallbackWindowCandidates(st)...)
+			cs.scopes = append(cs.scopes, buildFallbackWindowCandidates(st, cs.budget)...)
 		}
 	}
 	for i := range cs.scopes {
@@ -688,6 +668,18 @@ func (cs *compileState) isComplete(sel renderedSelection) bool {
 	}
 	if cs.parseFallbacks > 0 || cs.readFallbacks > 0 {
 		return false
+	}
+	for i := range cs.states {
+		st := cs.states[i]
+		if st.isGo && st.generated {
+			return false
+		}
+		if st.category == categoryNonASTSource {
+			return false
+		}
+		if st.diff.Status == "A" && st.isGo && cs.addedGoExternalRefs[st.diff.Path] {
+			return false
+		}
 	}
 	for i := range cs.scopes {
 		if cs.scopes[i].FullBody == "" || !scopeSelected(sel, i) {

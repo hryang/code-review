@@ -14,7 +14,7 @@ Phase 1 原型将运行态、判例草稿、生效判例与遥测全部存放在
 
 全面落地 [ADR-0008](../../adr/0008-strict-repo-read-only-and-user-home-state-dir.md)，将全部运行态迁出仓库至单一根目录 **`~/.cr/`**（`CR_HOME`），用 Go 1.27 `*os.Root` + `go/ast` 架构单测在代码层面硬锁仓外写边界，并将学习/判例生命周期统一收敛至极简命令树 **`cr learn`**（兼容保留 `precedent` 隐藏别名）：
 - **单一根路径 `~/.cr/` 与显式配置加载**：默认配置位于 `~/.cr/config.yaml`，支持全局标志 `cr --config <path>`（或环境变量 `CR_CONFIG`）加载用户放在仓库内或其他位置的配置文件；多 `git worktree` 按 `git-common-dir` 共享 `candidates/`、`precedents/` 与 `stats/`，按各自 worktree 隔离 `workspace.lock` 与 `sessions/`。
-- **代码级零写仓硬锁**：新增 `internal/statefs` 基于 Go 1.27 标准库 `os.OpenRoot` 封装全部仓外状态写删操作；新增 `internal/arch_test.go` 扫描所有面向仓库的包，禁止直接调用裸 `os` 写删 API。
+- **代码级零写仓硬锁**：新增 `internal/statefs` 基于 Go 1.27 标准库 `os.OpenRoot` 封装全部仓外状态写删操作；`internal/statefs` 内的 `go/ast` 架构单测自动发现并扫描全部 `internal/*` 包（仅豁免 `internal/statefs`、`internal/testutil`、`internal/verify`、`internal/upgrade`），禁止直接调用裸 `os` 写删 API。
 - **临时缓冲池定位 + `unpromoted_precedents` 告警**：正式 Git 追踪文档与确定性自动检查（Linter/单测）是 **Author Agent** 唯一真相源；只要本地 `<repo_state_dir>/precedents/` 非空，`cr start` / `cr reply` / `cr status` 自动发出 `unpromoted_precedents` 非阻塞告警，提醒将其固化进 Linter 或正式文档后通过 `cr learn rm` 清空。
 - **统一 `cr learn` 四动作命令树**：无子命令直接 `cr learn` 从历史已合并 PR 挖掘草稿至 `candidates/`（复用本机 `gh` 或离线 `--input <prs.json>`，结合现有 Linter 配置去重并标注 `enforcement_hint`）；配合 `cr learn list`、`cr learn accept`、`cr learn reject` 与 `cr learn rm` 完成人工审批与转正后清理。
 
@@ -47,9 +47,9 @@ Phase 1 原型将运行态、判例草稿、生效判例与遥测全部存放在
     - `<CR_HOME>/repos/<repo-slug>-<hash8>/worktrees/<wt-hash8>/sessions/<session-id>/{session.json, round-<k>.patch, round-<k>.delta.patch, tmp.index}`
   - **Go 1.27 `*os.Root` 强隔离封装**：
     - `internal/statefs` 创建 `<CR_HOME>/repos/<repo_key>/` 后通过 `os.OpenRoot` 返回受内核目录 FD 约束的句柄，暴露 `MkdirAll`、`ReadFile`、`WriteFileAtomic`、`OpenAppend`、`Rename`、`Remove`、`ReadDir`；严禁任何路径逃逸或经软链逃出 `<CR_HOME>/repos/<repo_key>/`。
-  - **`go/ast` 架构静态门禁（`internal/arch_test.go`）**：
-    - 扫描 `internal/cli`、`internal/session`、`internal/memory`、`internal/telemetry`、`internal/config`、`internal/reviewer`、`internal/eval` 非测试 `.go` 文件，禁止直接调用 `os.WriteFile`、`os.Create`、`os.CreateTemp`、`os.Mkdir`、`os.MkdirAll`、`os.Rename`、`os.Remove`、`os.RemoveAll`（如需创建 `/tmp` 临时文件或原子写，统一经由 `internal/statefs` 或受控白名单函数）。
-    - 明确白名单放行：`internal/statefs`（锚定 `CR_HOME`）、`internal/snapshot`（锚定 `CR_HOME` 会话临时索引）、`internal/verify`（锚定 `os.TempDir()/cr-verify-*`）、`internal/lens`（锚定 `CR_HOME/cache/lenses`）、`internal/skill`（锚定 `HomeDir/.agents/skills`）、`internal/upgrade`（锚定 `os.Executable()` 同目录）、`internal/runner`（锚定 `os.TempDir()` 临时输出/schema 文件）。
+  - **`go/ast` 架构静态门禁（`internal/statefs` 内的 AST 单测）**：
+    - 自动发现并扫描全部 `internal/*` 包（跳过 `testdata` 与 `_test.go`）下的非测试 `.go` 文件，禁止直接调用 `os.WriteFile`、`os.Create`、`os.CreateTemp`、`os.Mkdir`、`os.MkdirAll`、`os.Rename`、`os.Remove`、`os.RemoveAll`（如需创建 `/tmp` 临时文件或原子写，统一经由 `internal/statefs` 或受控白名单函数）。
+    - 仅保留极小的豁免包清单：`internal/statefs`（锚定 `CR_HOME` 的实现本身）、`internal/testutil`（测试夹具）、`internal/verify`（锚定 `os.TempDir()/cr-verify-*`）、`internal/upgrade`（锚定 `os.Executable()` 同目录）；其余 `internal/*` 包一律纳入门禁。
 
 - **全局 `--config <path>` / `CR_CONFIG` 配置加载优先级**：
   - `CLI 标志` **>** `cr --config <path>`（显式指定时若文件不存在或解析失败立即退出码 `1`） **>** `CR_CONFIG` 环境变量 **>** `<CR_HOME>/config.yaml`（缺失忽略） **>** 内置默认值。
@@ -93,7 +93,7 @@ Phase 1 原型将运行态、判例草稿、生效判例与遥测全部存放在
   1. **仓库零写入与 `*os.Root` 沙箱测试**：
      - 对真实临时 Git 仓库运行完整 `start` → `reply` → `resolve` → `learn accept` → `stats` 周期，对 `<repoRoot>`（含 `.git/index` 与 `HEAD`）执行运行前后全目录树快照比对，**硬性断言零新增、零修改、零删除**，且无 `.review/` 目录产生；
      - `internal/statefs` 单测验证 `../escape`、绝对路径与内部向外软链全部被 `*os.Root` 内核级拦截；
-     - `internal/arch_test.go` 运行 `go/ast` 扫描并验证全仓达标；
+     - `internal/statefs` 内的 `go/ast` 架构单测自动发现全部 `internal/*` 包并验证全仓达标；
      - 多 `git worktree` 测试验证两个 worktree 共享 `precedents/` 与 `stats/`，同时拥有各自独立的 `sessions/` 与 `workspace.lock`。
   2. **`--config` 与 `unpromoted_precedents` 测试**：
      - 验证 `--config <repo/docs/cr.yaml>` 覆盖 `<CR_HOME>/config.yaml`；显式缺失文件返回退出码 `1`；

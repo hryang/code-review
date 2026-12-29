@@ -26,13 +26,14 @@ type statsLensJSON struct {
 }
 
 type statsJSONEnvelope struct {
-	SchemaVersion int                       `json:"schema_version"`
-	Window        protocol.StatsWindow      `json:"window"`
-	Warnings      []protocol.Warning        `json:"warnings"`
-	Sessions      protocol.StatsSessions    `json:"sessions"`
-	Latency       protocol.StatsLatency     `json:"latency"`
-	Lenses        []statsLensJSON           `json:"lenses"`
-	Precedents    []protocol.PrecedentStats `json:"precedents"`
+	SchemaVersion int                               `json:"schema_version"`
+	Window        protocol.StatsWindow              `json:"window"`
+	Warnings      []protocol.Warning                `json:"warnings"`
+	Sessions      protocol.StatsSessions            `json:"sessions"`
+	Latency       protocol.StatsLatency             `json:"latency"`
+	Lenses        []statsLensJSON                   `json:"lenses"`
+	Precedents    []protocol.PrecedentStats         `json:"precedents"`
+	Session       *protocol.StatsSessionDiagnostics `json:"session,omitempty"`
 }
 
 func runStats(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
@@ -41,12 +42,22 @@ func runStats(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	since := fs.String("since", "", "filter window start (duration like 7d, 24h or date YYYY-MM-DD)")
 	lens := fs.String("lens", "", "filter latency and signal-to-noise metrics to a single Review Lens ID")
 	last := fs.Int("last", 0, "limit aggregation to the last N sessions")
+	session := fs.String("session", "", "profile a single Review Session ID")
+	top := fs.Int("top", 10, "number of most expensive calls to show with --session")
 	asJSON := fs.Bool("json", false, "output structured JSON report")
 	if err := fs.Parse(args); err != nil {
 		return protocol.ExitRuntimeError
 	}
 	if fs.NArg() > 0 {
 		_, _ = fmt.Fprintf(stderr, "stats: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return protocol.ExitRuntimeError
+	}
+	if *top < 0 {
+		_, _ = fmt.Fprintf(stderr, "stats: --top must be non-negative, got %d\n", *top)
+		return protocol.ExitRuntimeError
+	}
+	if strings.TrimSpace(*session) != "" && *last > 0 {
+		_, _ = fmt.Fprintln(stderr, "stats: --session cannot be combined with --last")
 		return protocol.ExitRuntimeError
 	}
 
@@ -57,9 +68,11 @@ func runStats(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	}
 
 	opts := telemetry.StatsOptions{
-		Since: *since,
-		Lens:  *lens,
-		Last:  *last,
+		Since:   *since,
+		Lens:    *lens,
+		Last:    *last,
+		Session: *session,
+		Top:     *top,
 	}
 	if deps != nil && deps.Now != nil {
 		opts.Now = deps.Now
@@ -129,10 +142,16 @@ func toStatsJSONEnvelope(env *protocol.StatsEnvelope) statsJSONEnvelope {
 		Latency:       env.Latency,
 		Lenses:        lenses,
 		Precedents:    env.Precedents,
+		Session:       env.Session,
 	}
 }
 
 func printStatsText(w io.Writer, env *protocol.StatsEnvelope) {
+	if env.Session != nil {
+		printSessionProfile(w, env.Session, env.Latency.ByRole)
+		printStatsWarnings(w, env.Warnings)
+		return
+	}
 	isEmpty := env.Sessions.Total == 0 &&
 		len(env.Latency.ByRole) == 0 &&
 		len(env.Lenses) == 0 &&
@@ -248,5 +267,108 @@ func printStatsWarnings(w io.Writer, warnings []protocol.Warning) {
 	_, _ = fmt.Fprintln(w, "\nWarnings")
 	for _, warn := range warnings {
 		_, _ = fmt.Fprintf(w, "  [%s] %s\n", warn.Code, warn.Message)
+	}
+}
+
+func printSessionProfile(w io.Writer, session *protocol.StatsSessionDiagnostics, roles []protocol.RoleLatency) {
+	status := ""
+	rounds := 0
+	durationMs := int64(0)
+	if session.Outcome != nil {
+		status = string(session.Outcome.FinalStatus)
+		rounds = session.Outcome.TotalRounds
+		durationMs = session.Outcome.TotalDurationMs
+	}
+	if status == "" {
+		status = "n/a"
+	}
+	_, _ = fmt.Fprintln(w, "Session Profile")
+	_, _ = fmt.Fprintf(w, "  Session: %s  Worktree: %s  Status: %s  Rounds: %d  Duration: %dms\n",
+		session.SessionID, session.WorktreeID, status, rounds, durationMs)
+	_, _ = fmt.Fprintf(w, "  Calls: executed=%d  skipped=%d\n", session.ExecutedCalls, session.SkippedCalls)
+
+	b := session.Billing
+	_, _ = fmt.Fprintf(w, "  Billing: total=$%.4f  uncached_input=%d ($%.4f)  cache_write=%d ($%.4f)  cached_input=%d ($%.4f)  output=%d ($%.4f)\n",
+		b.CostUSD,
+		b.UncachedInput.Tokens, b.UncachedInput.CostUSD,
+		b.CacheWrite.Tokens, b.CacheWrite.CostUSD,
+		b.CachedInput.Tokens, b.CachedInput.CostUSD,
+		b.Output.Tokens, b.Output.CostUSD,
+	)
+	_, _ = fmt.Fprintf(w, "  Output vs visible: visible_output_bytes=%d  output_tokens=%d  tokens_per_visible_byte=%.3f  est_visible_tokens=%d  est_thinking_tokens=%d  est_thinking_ratio=%.1f%%\n",
+		b.VisibleOutputBytes,
+		b.Output.Tokens,
+		b.OutputTokensPerVisibleByte,
+		b.EstimatedVisibleTokens,
+		b.EstimatedThinkingTokens,
+		b.EstimatedThinkingRatio*100,
+	)
+
+	_, _ = fmt.Fprintln(w, "  Ctxpack complete groups:")
+	if len(session.CtxpackGroups) == 0 {
+		_, _ = fmt.Fprintln(w, "    (none)")
+	} else {
+		_, _ = fmt.Fprintf(w, "    %-8s %5s %10s %10s %10s %10s %10s %10s %10s\n",
+			"COMPLETE", "CALLS", "COST($)", "IN_TOK", "UNCACHE", "CACHE_W", "CACHED", "OUT_TOK", "VIS_BYTES")
+		for _, group := range session.CtxpackGroups {
+			_, _ = fmt.Fprintf(w, "    %-8s %5d %10.4f %10d %10d %10d %10d %10d %10d\n",
+				group.CtxpackComplete,
+				group.Calls,
+				group.CostUSD,
+				group.InputTokens,
+				group.UncachedInputTokens,
+				group.CacheWriteTokens,
+				group.CachedTokens,
+				group.OutputTokens,
+				group.VisibleOutputBytes,
+			)
+		}
+	}
+
+	_, _ = fmt.Fprintln(w, "  Roles:")
+	if len(roles) == 0 {
+		_, _ = fmt.Fprintln(w, "    (none)")
+	} else {
+		printRoleLatencyTable(w, roles)
+	}
+
+	_, _ = fmt.Fprintf(w, "  Top %d expensive calls:\n", len(session.TopCalls))
+	if len(session.TopCalls) == 0 {
+		_, _ = fmt.Fprintln(w, "    (none)")
+		return
+	}
+	_, _ = fmt.Fprintf(w, "    %3s %9s %-18s %-28s %5s %-12s %8s %9s %9s %9s %9s %9s %9s %-8s %s\n",
+		"#", "COST($)", "ROLE", "RUNNER/MODEL", "ROUND", "STATUS", "DUR(ms)", "IN_TOK", "UNCACHE", "CACHE_W", "CACHED", "OUT_TOK", "VIS_BYTES", "CTXPACK", "TS")
+	for i := range session.TopCalls {
+		call := &session.TopCalls[i]
+		ctxpack := "unset"
+		if call.CtxpackComplete != nil {
+			if *call.CtxpackComplete {
+				ctxpack = "true"
+			} else {
+				ctxpack = "false"
+			}
+		}
+		runnerModel := call.Runner
+		if call.Model != "" {
+			runnerModel += "/" + call.Model
+		}
+		_, _ = fmt.Fprintf(w, "    %3d %9.4f %-18s %-28s %5d %-12s %8d %9d %9d %9d %9d %9d %9d %-8s %s\n",
+			i+1,
+			call.CostUSD,
+			call.Role,
+			runnerModel,
+			call.Round,
+			call.Status,
+			call.DurationMs,
+			call.InputTokens,
+			call.UncachedInputTokens,
+			call.CacheWriteTokens,
+			call.CachedTokens,
+			call.OutputTokens,
+			call.OutputBytes,
+			ctxpack,
+			call.Timestamp,
+		)
 	}
 }

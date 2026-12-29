@@ -23,21 +23,22 @@ const (
 // RawCandidate is one normalized Review Lens finding candidate produced by the
 // Go-side zero-token preprocessing pipeline before clustering.
 type RawCandidate struct {
-	CandidateID        string                      `json:"candidate_id"`
-	LensID             string                      `json:"lens_id"`
-	LensTier           string                      `json:"lens_tier"`
-	Source             protocol.LensResolvedSource `json:"source"`
-	UnverifiedRetry    bool                        `json:"unverified_retry,omitempty"`
-	SeverityHint       protocol.FindingSeverity    `json:"severity_hint"`
-	File               string                      `json:"file"`
-	StartLine          int                         `json:"start_line"`
-	EndLine            int                         `json:"end_line"`
-	Symbol             string                      `json:"symbol"`
-	Claim              string                      `json:"claim"`
-	Evidence           string                      `json:"evidence"`
-	RuleOrSpecRef      string                      `json:"rule_or_spec_ref"`
-	BoundaryCrossed    string                      `json:"boundary_crossed"`
-	CitationUnverified bool                        `json:"citation_unverified,omitempty"`
+	CandidateID         string                      `json:"candidate_id"`
+	LensID              string                      `json:"lens_id"`
+	LensTier            string                      `json:"lens_tier"`
+	Source              protocol.LensResolvedSource `json:"source"`
+	UnverifiedRetry     bool                        `json:"unverified_retry,omitempty"`
+	SeverityHint        protocol.FindingSeverity    `json:"severity_hint"`
+	File                string                      `json:"file"`
+	StartLine           int                         `json:"start_line"`
+	EndLine             int                         `json:"end_line"`
+	Symbol              string                      `json:"symbol"`
+	Claim               string                      `json:"claim"`
+	Evidence            string                      `json:"evidence"`
+	RuleOrSpecRef       string                      `json:"rule_or_spec_ref"`
+	BoundaryCrossed     string                      `json:"boundary_crossed"`
+	CitationUnverified  bool                        `json:"citation_unverified,omitempty"`
+	MatchedExemptionIDs []string                    `json:"matched_exemption_ids,omitempty"`
 }
 
 // CandidateCluster is a connected component of same-root-cause candidates that
@@ -48,6 +49,11 @@ type CandidateCluster struct {
 	Candidates        []RawCandidate     `json:"candidates"`
 	MatchedPrecedents []memory.Precedent `json:"matched_precedents,omitempty"`
 	CodeSnippetR0     string             `json:"code_snippet_r0,omitempty"`
+	R0Path            string             `json:"r0_path,omitempty"`
+	R0StartLine       int                `json:"r0_start_line,omitempty"`
+	R0EndLine         int                `json:"r0_end_line,omitempty"`
+	R0Form            string             `json:"r0_form,omitempty"`
+	R0Truncated       bool               `json:"r0_truncated,omitempty"`
 	RequiresHeavy     bool               `json:"requires_heavy"`
 }
 

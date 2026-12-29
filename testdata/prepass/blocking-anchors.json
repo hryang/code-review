@@ -1,0 +1,534 @@
+{
+  "schema_version": 1,
+  "anchor_count": 34,
+  "source_report_count": 161,
+  "round1_file_count": 142,
+  "base_ref": "spec20-base",
+  "base_tree_sha": "57f567325ce5df0e12fa0339dcdb60e92417463d",
+  "tree_sha": "1693154c0700f23175d294d56e57b086dcbd9d7f",
+  "historical_batches": 10,
+  "description": "Sanitized 34 blocking anchor ground truth derived from the historical finalized session ledger.",
+  "findings": [
+    {
+      "id": "F-001",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "standards"
+      ],
+      "file": "CODING_STANDARDS.md",
+      "start_line": 14,
+      "end_line": 14,
+      "title": "New falsification gate not synced to declared SSOT protocol doc",
+      "summary": "CODING_STANDARDS.md:14 declares docs/agents/architecture-falsification.md the unique source of truth, but the new paired state-chain gate and interactive-discussion triggers were added only to AGENTS.md and CODING_STANDARDS.md; the protocol doc and its vendored mirror still define the old design-onl",
+      "evidence": "CODING_STANDARDS.md:14 names docs/agents/architecture-falsification.md as the unique source of truth yet omits gate ② (`Trigger -> State Trace -> Consequence/Guard`) and discussion triggers; AGENTS.md:35 claims verbatim mirroring but the vendored architecture skill at internal/lens/vendored/architec",
+      "rule_or_spec_ref": "CODING_STANDARDS.md §1.4 SSOT declaration; AGENTS.md:35 verbatim-mirror invariant"
+    },
+    {
+      "id": "F-002",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "standards"
+      ],
+      "file": "docs/specs/14-cr-home-session-and-worktree-retention/spec.md",
+      "start_line": 80,
+      "end_line": 81,
+      "title": "Spec 14 fabricates manifest.json timestamp and status fields",
+      "summary": "Spec 14 orphan-GC steps 2–3 treat wave_checkpoint/manifest.json as a session status ledger with updated_at and ESCALATED/corruption semantics. Canonical schema has only fingerprint fields and retention.go Stats the file for ModTime, so the prescribed primary timestamp/status source cannot exist.",
+      "evidence": "docs/protocol-and-config-schema.md:53 defines manifest.json as {whole_repo_tree_sha, base_tree_sha, precedents_sha, config_sha} without updated_at/status; internal/session/retention.go:505-514 only Stats manifest.json and uses ModTime().",
+      "rule_or_spec_ref": "CODING_STANDARDS.md §1.3 canonical cross-module schema; docs/protocol-and-config-schema.md:53"
+    },
+    {
+      "id": "F-003",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "standards"
+      ],
+      "file": "docs/specs/16-doc-aware-architecture-scheduling-and-cjk-budget/spec.md",
+      "start_line": 3,
+      "end_line": 5,
+      "title": "Spec 16 stays ready-for-agent while prescribing retired mechanisms",
+      "summary": "Spec 16 remains Status: ready-for-agent, yet its own line 5 and ADR-0009/Spec 18 retire batch_coverage.json, defer_arch_to_holistic, holistic_final, spec_pinned and the serial batch state machine. Lines 57, 67, 85-98 and 129 still prescribe those retired mechanisms as active.",
+      "evidence": "docs/specs/16-doc-aware-architecture-scheduling-and-cjk-budget/spec.md:3-5 leaves ready-for-agent alongside a partial supersession note; docs/specs/18-wave-sharded-execution-and-token-latency-optimization/spec.md:20 replaces batch_coverage and serial batch with Wave Sweep.",
+      "rule_or_spec_ref": "ADR-0009; Spec 18; docs/specs/16-doc-aware-architecture-scheduling-and-cjk-budget/spec.md:5"
+    },
+    {
+      "id": "F-004",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "standards"
+      ],
+      "file": "docs/specs/17-qoder-cli-runner-support/spec.md",
+      "start_line": 44,
+      "end_line": 44,
+      "title": "Spec 17 still mandates stateful --resume Lead Reviewer",
+      "summary": "User Story 9 requires qoder to act as stateful Lead Reviewer, persist session_id and resume via --resume. ADR-0009 makes Lead Reviewer stateless (Ephemeral:true, ResumeToken:\"\"), so the normative body contradicts the active ADR and its own evolution note.",
+      "evidence": "docs/specs/17-qoder-cli-runner-support/spec.md:44 requires stateful Lead Reviewer persistence and --resume; ADR-0009:5-19 fixes Ephemeral:true and stateless ledger convergence.",
+      "rule_or_spec_ref": "ADR-0009; AGENTS.md receipt coherence"
+    },
+    {
+      "id": "F-006",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "standards"
+      ],
+      "file": "docs/specs/18-wave-sharded-execution-and-token-latency-optimization/spec.md",
+      "start_line": 124,
+      "end_line": 124,
+      "title": "Spec 18 Out of Scope bans context pack now adopted by ADR-0011/Spec 20",
+      "summary": "Spec 18 line 124 (added in this diff; line 3 still declares Status: ready-for-agent with no supersession note) forbids pre-packaged Evidence Pack for regular lenses, directly conflicting with canonical ADR-0011 and Spec 20's deterministic shard context pack. An agent treating Spec 18 as normative wo",
+      "evidence": "docs/specs/18-wave-sharded-execution-and-token-latency-optimization/spec.md:124 bans '为常规透镜构建重型预打包 Evidence Pack ... 严禁实施'; line 3 keeps '**Status:** ready-for-agent'; docs/adr/0011-deterministic-shard-context-pack-over-runtime-exploration.md adopts deterministic shard context packs implemented by S",
+      "rule_or_spec_ref": "ADR-0003 canonical-doc authority; canonical docs/adr/0011 precedence over Spec"
+    },
+    {
+      "id": "F-009",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture",
+        "correctness"
+      ],
+      "file": "internal/ctxpack/compile.go",
+      "start_line": 507,
+      "end_line": 519,
+      "title": "omitScopes drop still emits hunk pointers and R0 telemetry",
+      "summary": "When degradeSelection sets sel.omitScopes, render skips all scope blocks, yet collectUnexpanded still emits 'shown as hunk ±40 lines' pointers and usage() counts dropped scope bytes in R0Bytes. A shard pack over budget therefore claims absent scope content and over-reports R0 telemetry, breaking ADR",
+      "evidence": "internal/ctxpack/compile.go:507-519 collectUnexpanded appends scope hunk pointers with no sel.omitScopes guard; internal/ctxpack/compile.go:711-716 usage() adds renderScopeBlock bytes for the omitted scopes to R0Bytes.",
+      "rule_or_spec_ref": "docs/adr/0011 (R0 folding truthfulness; telemetry must reflect inlined bytes)"
+    },
+    {
+      "id": "F-010",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture",
+        "correctness"
+      ],
+      "file": "internal/ctxpack/compile.go",
+      "start_line": 344,
+      "end_line": 351,
+      "title": "baseSymbol strips receivers, colliding same-named methods in a file",
+      "summary": "baseSymbol strips the '(Recv).' prefix, so (*A).Run and (*B).Run in one file share key path::Run. buildCandidates cross-matches contract changes to both scopes and mergeUpgradeUnit keeps only the first scope/change, silently dropping the second method from upgrade steps even with unlimited budget. T",
+      "evidence": "internal/ctxpack/compile.go:344-351 baseSymbol strips receiver; internal/ctxpack/compile.go:639-653 mergeUpgradeUnit keys by baseSymbol and stores only the first scope/change.",
+      "rule_or_spec_ref": "docs/adr/0011 (upgrade allocation completeness; distinct declaration identity)"
+    },
+    {
+      "id": "F-012",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/ctxpack/go_ast.go",
+      "start_line": 150,
+      "end_line": 155,
+      "title": "Grouped type declarations collapse to the first TypeSpec",
+      "summary": "For a grouped `type (...)` block, every TypeSpec is assigned the enclosing GenDecl start/end lines, so findContainingDecl keeps the first equal-span declaration. An edit inside a later type is attributed to the first type, corrupting symbol, fields, and caller metadata.",
+      "evidence": "go_ast.go:150-155 sets start/end from d.Pos()/d.End() for every TypeSpec when d.Lparen.IsValid(); findContainingDecl at go_ast.go:270-283 returns the first equal-span decl.",
+      "rule_or_spec_ref": "Go AST scope attribution / ctxpack R0 symbol contract"
+    },
+    {
+      "id": "F-013",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/ctxpack/go_ast.go",
+      "start_line": 141,
+      "end_line": 141,
+      "title": "Generated summary inlines unbounded var/const initializers",
+      "summary": "VAR/CONST GenDecls set Signature to printNode(fset, d), which prints all initializer expressions, and buildGeneratedSummary concatenates every Signature without a cap. A generated .pb.go with a large var table emits an unbounded summary that can blow the shard budget.",
+      "evidence": "go_ast.go:141 `Signature: printNode(fset, d)` for d.Tok VAR/CONST; buildGeneratedSummary concatenates all decl.Signature with no size limit.",
+      "rule_or_spec_ref": "ctxpack shard budget invariant (generated-file summary)"
+    },
+    {
+      "id": "F-014",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/ctxpack/go_r0.go",
+      "start_line": 147,
+      "end_line": 163,
+      "title": "Deletions at end of rendered range are silently dropped",
+      "summary": "renderMarkedRange stores deletions at deletedAt[cursor] but iterates only n=start..end, so a deletion after the last new line is never emitted. For a 1-line new file with hunk `@@ -1,2 +1 @@` and `-line2`, the deletion is omitted; pure-deletion hunks also place deletions before NewStart.",
+      "evidence": "go_r0.go:156 `deletedAt[cursor] = append(deletedAt[cursor], hl)`; go_r0.go:162 `for n := start; n <= end; n++` never visits end+1.",
+      "rule_or_spec_ref": "ctxpack R0 full-body/hunk-window rendering correctness"
+    },
+    {
+      "id": "F-017",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/protocol/types.go",
+      "start_line": 628,
+      "end_line": 629,
+      "title": "Non-Claude runners silently ignore RunRequest.MaxTurns and DisableTools",
+      "summary": "RunRequest adds runner-agnostic MaxTurns/DisableTools, and Spec 20 requires classified turn caps plus zero-tool retry, but only ClaudeRunner translates them. AgyRunner and CodexRunner build args without either field and cannot emit ErrMaxTurns, so selecting agy/codex for a lens skips the cap and too",
+      "evidence": "internal/protocol/types.go:628-629 adds MaxTurns/DisableTools; internal/runner/claude.go:427-431 handles them while internal/runner/agy.go:85-103 and internal/runner/codex.go:87-121 never read either field.",
+      "rule_or_spec_ref": "Spec 20 classified turn caps and zero-tool retry (docs/specs/20-shard-context-pack-and-turn-caps/spec.md:132,150)"
+    },
+    {
+      "id": "F-018",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/reviewer/architecture.go",
+      "start_line": 118,
+      "end_line": 118,
+      "title": "Extensionless narrative docs bypass non-source filter in import summary",
+      "summary": "ExtractPackageImportSummary switched from IsNonDesignDocPath to IsDocPath; IsDocPath requires a doc extension, so extensionless narrative docs (LICENSE, COPYING, CHANGELOG) pass the tier filter and path.Dir(\"LICENSE\")==\".\" is passed to depgraph.SummarizeArchitectureImports. A LICENSE-only diff scans",
+      "evidence": "internal/reviewer/architecture.go:118; diffpack.IsDocPath requires docExts[ext] (diffpack.go:263), so extensionless LICENSE fails IsDocPath while ClassifyPath returns TierT1Production, passing path.Dir('LICENSE')=='.' to depgraph.",
+      "rule_or_spec_ref": "Doc-aware architecture scheduling invariant (internal/reviewer/architecture_test.go:463-478)"
+    },
+    {
+      "id": "F-019",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture",
+        "correctness"
+      ],
+      "file": "internal/reviewer/arch_shards.go",
+      "start_line": 297,
+      "end_line": 303,
+      "title": "Split hunk loses @@ header on third and later continuation chunks",
+      "summary": "continuationPrefix becomes fileHeader + lastHunkHeaderLine(cut). After the first cut rest starts mid-hunk, so the next cut has no '@@ ' line, lastHunkHeaderLine returns empty, and continuationPrefix becomes fileHeader alone. Third and later chunks then emit raw diff body without an @@ hunk header, p",
+      "evidence": "internal/reviewer/arch_shards.go:297-303; lastHunkHeaderLine at 317-325 returns '' once cut starts mid-hunk, overwriting continuationPrefix with fileHeader.",
+      "rule_or_spec_ref": "Unified diff shard validity (Spec 18 wave-sharded execution; diffpack patch parser)"
+    },
+    {
+      "id": "F-020",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture",
+        "correctness",
+        "simplification",
+        "standards"
+      ],
+      "file": "internal/config/config.go",
+      "start_line": 514,
+      "end_line": 521,
+      "title": "validateHeavyModelContextWindows ignores explicit tier: light override",
+      "summary": "validateHeavyModelContextWindows checks id != LensIDArchitecture && !EqualsFold(tier, \"heavy\"), so an architecture lens configured with tier: light is still validated as heavy. LensTier/routeLensModel resolve it to models.light; Config.Validate rejects the config with heavy roles require at least 65",
+      "evidence": "internal/config/config.go:514 `if id != LensIDArchitecture && !strings.EqualFold(strings.TrimSpace(l.Tier), pricing.TierHeavy) { continue }`; LensTier at config.go:752-760 returns light for architecture/light; ev-015/ev-119.",
+      "rule_or_spec_ref": "docs/protocol-and-config-schema.md:110; docs/specs/19-claude-runner-heavy-light-tiers-and-cost-telemetry/spec.md:56-60"
+    },
+    {
+      "id": "F-021",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture",
+        "correctness"
+      ],
+      "file": "internal/reviewer/orchestrator.go",
+      "start_line": 1009,
+      "end_line": 1019,
+      "title": "Failed lens runs drop consumed tokens from MaxInputTokens accounting",
+      "summary": "executeLenses only adds res.inputTokens for successful results; executeSkillLens, executeNativeCmdLens and executeVerificationLens return recordLensFailure with inputTokens 0 even though res.Tokens/outcome.Tokens are in scope. A lens that consumes tokens then times out contributes 0, so MaxInputToke",
+      "evidence": "internal/reviewer/orchestrator.go:1009-1016 and 1311-1319; recordLensFailure never sets inputTokens while res.Tokens is available (ev-097/ev-138).",
+      "rule_or_spec_ref": "MaxInputTokens budget accounting invariant; Spec 18"
+    },
+    {
+      "id": "F-022",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture",
+        "correctness"
+      ],
+      "file": "internal/reviewer/zero_tool_retry.go",
+      "start_line": 61,
+      "end_line": 80,
+      "title": "Architecture timeout retry does not disable tools or cap turns",
+      "summary": "executeArchZeroToolRetry leaves retryMaxTurns 0 and disableTools false, unlike the max-turns retry which sets retryMaxTurns: maxTurnsZeroToolRetry and disableTools: true. An architecture timeout retry sends MaxTurns: 0 and DisableTools: false despite a prompt saying to call zero tools.",
+      "evidence": "internal/reviewer/zero_tool_retry.go:61-80,162-163; ev-154/ev-102.",
+      "rule_or_spec_ref": "Forced zero-tool retry contract; Spec 20"
+    },
+    {
+      "id": "F-023",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness",
+        "standards"
+      ],
+      "file": "internal/verify/executor.go",
+      "start_line": 169,
+      "end_line": 179,
+      "title": "Sandbox-unavailable baseline notice is silently dropped",
+      "summary": "When seatbelt is unavailable, runBaselineInDir builds ReplyVerificationOutcome{Status: EnvUnavailable, EnvUnavailable: true} with empty Layers and calls FormatReplyVerificationBlock, which returns empty string when len(Layers)==0. buildVerificationPrompt then omits the baseline block while instructi",
+      "evidence": "internal/verify/executor.go:169-179; reply_runner.go:1820-1823 returns empty for empty Layers; ev-061/ev-151/ev-177.",
+      "rule_or_spec_ref": "documented helper contract in reply_runner.go:1820-1823"
+    },
+    {
+      "id": "F-024",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/verify/executor.go",
+      "start_line": 188,
+      "end_line": 217,
+      "title": "Missing test runners are ignored when baseline layers exist",
+      "summary": "runBaselineInDir obtains missingRunners from buildReplyTestLayers but never folds it into anyEnvUnavail/envReason. With Go tests plus an unavailable pytest, layers is nonzero and the outcome reports status passed and env_unavailable false, masking the unrun Python layer.",
+      "evidence": "internal/verify/executor.go:188-217; compare internal/verify/reply_runner.go:228-235; ev-152/ev-178.",
+      "rule_or_spec_ref": "Gate integrity baseline evidence contract"
+    },
+    {
+      "id": "F-025",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture",
+        "correctness"
+      ],
+      "file": "internal/reviewer/wave_checkpoint.go",
+      "start_line": 32,
+      "end_line": 127,
+      "title": "Wave checkpoint cache hit drops lens warning metadata",
+      "summary": "cachedWaveTask persists only Report and Summary; load reconstructs lensExecResult with warning unset. A max-turns zero-tool retry stores Status ok with a WarningLensMaxTurns warning, but on cache hit that warning disappears.",
+      "evidence": "internal/reviewer/wave_checkpoint.go:32-35,104-127; zero_tool_retry.go:205-210; ev-100/ev-156.",
+      "rule_or_spec_ref": "Completeness gaps / warning propagation"
+    },
+    {
+      "id": "F-026",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness",
+        "simplification"
+      ],
+      "file": "internal/lens/resolve.go",
+      "start_line": 119,
+      "end_line": 122,
+      "title": "Synthesized lens gets empty model when non-default runner lacks model",
+      "summary": "fallbackLensModelRouting only substitutes a default model when the runner equals config.DefaultRunner. If models.light/heavy.runner is codex and model is unset, it returns an empty model; ResolveAll stores that empty Model on ResolvedLens and validation resolves a context window against an empty mod",
+      "evidence": "internal/lens/resolve.go:119-122; ResolveAll:85-92; newBaseResolvedLens:309; ev-121.",
+      "rule_or_spec_ref": "previous model-resolution contract via config.DefaultModelForRunner"
+    },
+    {
+      "id": "F-027",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture"
+      ],
+      "file": "internal/reviewer/orchestrator.go",
+      "start_line": 777,
+      "end_line": 781,
+      "title": "Spec lens marked complete after lockfile or deletion stripping",
+      "summary": "prepareRound1 discards excludedLockfiles and hasDeleted from buildInlineShardDiff and then sets SpecDiffComplete=true when the size fits. inlineShardStateForPrompt requires excludedLockfiles==0 && !hasDeleted, so a spec prompt can claim completeness while deleted bodies or lockfiles are absent.",
+      "evidence": "internal/reviewer/orchestrator.go:777-781; shard_inline.go:38-41; ev-096.",
+      "rule_or_spec_ref": "Spec 20 completeness invariant / maxTurnsStaticComplete"
+    },
+    {
+      "id": "F-028",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/reviewer/orchestrator.go",
+      "start_line": 913,
+      "end_line": 925,
+      "title": "globalLensSkipReason bypasses path filter for spec lens",
+      "summary": "globalLensSkipReason handles lensIDSpec only with l.ID == lensIDSpec && !specFound and no longer falls through to ShouldActivate. With paths configured and always false, a spec lens is scheduled even when changed files do not match its paths.",
+      "evidence": "internal/reviewer/orchestrator.go:913-925; ev-137.",
+      "rule_or_spec_ref": "Review Lens path-activation contract"
+    },
+    {
+      "id": "F-029",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture"
+      ],
+      "file": "internal/diffpack/diffpack.go",
+      "start_line": 425,
+      "end_line": 427,
+      "title": "Design-doc marker promotion overrides runtime/skill doc T1 tier",
+      "summary": "SplitUnifiedDiff promotes any non-exempt doc with HasDesignDocMarkers to TierT0DesignOrManifest, omitting !IsRuntimeDocAsset(cur.Path). A changed skills/.../SKILL.md containing schema/invariant markers flips from T1 production to T0, consumes inline budget and triggers Complete=false omissions.",
+      "evidence": "internal/diffpack/diffpack.go:425-427; ClassifyPath:368-374; ev-087.",
+      "rule_or_spec_ref": "diffpack.go:368-374 classification contract / ADR-0010"
+    },
+    {
+      "id": "F-030",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/reviewer/arch_shards.go",
+      "start_line": 165,
+      "end_line": 232,
+      "title": "Oversized single-file shard bypasses repacking and is truncated",
+      "summary": "packArchShardsGreedy lets one file exceed caps when the shard is empty, and buildArchShardContextsForModel repacks only when len(rawShards) > maxShards. A 120KB file with a 50KB cap yields 2 shards against maxShards 3, so repack is skipped and PackArchitectureDiff omits it under the same cap.",
+      "evidence": "internal/reviewer/arch_shards.go:165-232 (greedy 223, repack condition 183); ev-135.",
+      "rule_or_spec_ref": "Architecture shard coverage / prompt cap"
+    },
+    {
+      "id": "F-031",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/reviewer/circuit_breaker.go",
+      "start_line": 64,
+      "end_line": 71,
+      "title": "Circuit breaker rejects split marker-promoted design doc chunk",
+      "summary": "SplitUnifiedDiff promotes docs by per-slice markers; when repackArchShardsToCap cuts a promoted doc into chunks, later chunks lack the marker lines. Breaker 2 calls SplitUnifiedDiff on the chunk, reclassifies it as TierT1Production/boilerplate and aborts StartRound1 for a valid diff.",
+      "evidence": "internal/reviewer/circuit_breaker.go:64-71; arch_shards.go:267-305; diffpack.go:425-427,503-505; ev-136.",
+      "rule_or_spec_ref": "Gate integrity / diffpack tier contract"
+    },
+    {
+      "id": "F-032",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "architecture"
+      ],
+      "file": "internal/session/retention.go",
+      "start_line": 497,
+      "end_line": 513,
+      "title": "Orphan GC never validates wave_checkpoint manifest JSON",
+      "summary": "inspectOrphanWorktree only Stats wave_checkpoint/manifest.json and the directory, never ReadFile/json.Unmarshal. A corrupt or unreadable manifest leaves protected false, so a past-grace orphan worktree is deleted despite Spec 14 requiring protection and forensic preservation.",
+      "evidence": "internal/session/retention.go:497-513; docs/specs/14-cr-home-session-and-worktree-retention/spec.md:80-81; ev-108.",
+      "rule_or_spec_ref": "docs/specs/14-cr-home-session-and-worktree-retention/spec.md:80-81"
+    },
+    {
+      "id": "F-033",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/ctxpack/go_r1.go",
+      "start_line": 146,
+      "end_line": 152,
+      "title": "Exported method dedup collapses same-named methods on other receivers",
+      "summary": "deletedFileContractChanges dedups by seen[decl.Name], deletedContractChanges skips if newExported[sym.Name], and deletedExportedSymbols keys seen by sym.Name even though symbols are receiver-qualified. Deleting (A).Close while (B).Close remains is suppressed, and two deleted methods share one key.",
+      "evidence": "internal/ctxpack/go_r1.go:146-152,255,456; ev-124.",
+      "rule_or_spec_ref": "Contract-change collection completeness"
+    },
+    {
+      "id": "F-034",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/ctxpack/go_r1.go",
+      "start_line": 527,
+      "end_line": 533,
+      "title": "receiverTypeFromText splits generic receiver type on whitespace",
+      "summary": "receiverTypeFromText returns the last strings.Fields element of the raw receiver. For func (m *Map[K, V]) Foo() it returns V], producing symbol (V]).Foo that never merges with declSymbol's receiver-qualified key.",
+      "evidence": "internal/ctxpack/go_r1.go:527-533; ev-125.",
+      "rule_or_spec_ref": "Symbol formatting/keying for deleted methods"
+    },
+    {
+      "id": "F-035",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/runner/qoder.go",
+      "start_line": 223,
+      "end_line": 231,
+      "title": "Qoder single-line assistant envelope drops nested message text",
+      "summary": "parseQoderOutput handles a single JSON envelope via populateFromQoderEnvelope, which reads only top-level Result/Response/Text/Content/Output/StructuredOutput. A one-line assistant envelope with message.content[] returns nil error and empty Output.",
+      "evidence": "internal/runner/qoder.go:223-231,348-394; ev-115.",
+      "rule_or_spec_ref": "runner JSON output contract"
+    },
+    {
+      "id": "F-036",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/reviewer/pricing.go",
+      "start_line": 43,
+      "end_line": 46,
+      "title": "Legacy token usage drops uncached input tokens when cache is present",
+      "summary": "finalizeInvocationTokens defaults uncached only when uncached, cacheWrite and cached are all zero. A runner reporting InputTokens 1000 plus CachedInputTokens 400 without UncachedInputTokens leaves uncached=0, so 600 uncached tokens are never priced.",
+      "evidence": "internal/reviewer/pricing.go:43-46; ev-141.",
+      "rule_or_spec_ref": "legacy runner compatibility at internal/reviewer/pricing.go:24-25"
+    },
+    {
+      "id": "F-037",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "standards"
+      ],
+      "file": "internal/reviewer/orchestrator.go",
+      "start_line": 408,
+      "end_line": 415,
+      "title": "Reply model escalation ignores skipped or env-unavailable verification",
+      "summary": "selectReplyLeadModel escalates only when replyVerify != nil && replyVerify.HardFailure. maybeRunReplyVerification never normalizes ReplyVerifyEnvUnavailable or ReplyVerifySkipped into HardFailure, so non-green verification falls through to light-tier carbon-medium routing, against ADR-0009's all-gre",
+      "evidence": "internal/reviewer/orchestrator.go:408-415,567-587; ev-047.",
+      "rule_or_spec_ref": "ADR-0009 Round 2..N heavy only when sandbox run all green"
+    },
+    {
+      "id": "F-038",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "standards"
+      ],
+      "file": "internal/reviewer/orchestrator.go",
+      "start_line": 410,
+      "end_line": 412,
+      "title": "Delta routing analysis reads working tree instead of round TreeSHA",
+      "summary": "deltaTouchesTier0 and deltaHasArchSignals call classifyShardTier(repoRoot, ...) and AnalyzeArchitecture(repoRoot, ...), ignoring req.TreeSHA. Under a dirty or advancing working tree, tier/architecture classification can differ from the round snapshot, violating ADR-0011's fixed-TreeSHA source rule.",
+      "evidence": "internal/reviewer/orchestrator.go:410-412,471,483; ev-048.",
+      "rule_or_spec_ref": "ADR-0011 P2 src reads round TreeSHA"
+    },
+    {
+      "id": "F-039",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/reviewer/wave_checkpoint.go",
+      "start_line": 104,
+      "end_line": 127,
+      "title": "Wave checkpoint fingerprint omits companion-skill inputs",
+      "summary": "taskFingerprint hashes lens ID, Runner, Model, ResolvedSource, SkillContent, ShardFiles, NetDiff and specPaths, but not task.lens.CompanionSkills although companion principles are embedded in the prompt. A companion-skill change outside TreeSHA reproduces the same fingerprint and returns a stale cac",
+      "evidence": "internal/reviewer/wave_checkpoint.go:104-127; ev-153.",
+      "rule_or_spec_ref": "cache-key completeness / ADR-0011 determinism"
+    },
+    {
+      "id": "F-044",
+      "severity": "blocking",
+      "status": "open",
+      "lenses": [
+        "correctness"
+      ],
+      "file": "internal/runner/qoder.go",
+      "start_line": 99,
+      "end_line": 120,
+      "title": "Qoder runner drops classified max-turn cap",
+      "summary": "buildQoderArgs never maps a request's turn cap to --max-turns or any other limit, so qoder lens runs with a nonzero classified cap execute unbounded until the runner timeout instead of honoring Spec 20 turn caps.",
+      "evidence": "internal/runner/qoder.go:99-120 ends args with --output-format json -p and contains no turn-cap flag; Run executes these args for requests carrying a nonzero classified cap.",
+      "rule_or_spec_ref": "docs/specs/20-shard-context-pack-and-turn-caps/spec.md classified turn caps / max-turns runner contract"
+    }
+  ]
+}

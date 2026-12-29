@@ -1,6 +1,6 @@
 # 首轮按内聚分片并发隔离运行 Review Lens 并由账本驱动的无状态 Lead Reviewer 收敛
 
-> **Supersedes:** [ADR-0002](./0002-parallel-isolated-lenses-with-stateful-lead-reviewer.md)（已删除）。
+> **Supersedes:** ADR-0002（已删除）。
 
 多视角代码评审必须保持不同审查维度（`spec`、`standards`、`correctness`、`simplification`、`security`、`architecture`、`verification`）的上下文物理隔离（遵循 `1 Review Lens = 1 Skill`），同时在大规模变更与多轮对齐中不能稀释注意力、制造多道串行停顿屏障或让底层会话历史随轮次滚雪球。我们决定将 **Review Session** 拆解为两个正交维度：**Review Shard**（单轮内部并发静态审查切分单元）与 **Review Round**（面向 **Author Agent** 的整仓对齐轮次）——在 Round 1 内按 `64 KiB` 内聚 **Review Shard** 并发隔离运行常规 **Review Lens**，同时并发启动全局单实例 `spec`、单沙箱 `verification`（Go 零 Token 预跑基线单测）与按 `160 KiB` 自适应并发切分的 Carbon `architecture`，一次性产出统一的 `session.json` **Finding** 账本；随后由 **Lead Reviewer** 将领域状态完全收口在 `session.json`（Round 2..N 折叠已 `fixed` 项为单行回归锚点、无损保留 `open`/`partial` 项原文与 `<delta_diff>`），每次均通过**无状态单轮 `Ephemeral: true` 调用**执行仲裁（零 `--resume` 历史重放、零非终检 `<net_diff>` 重放），并按风险分级选择模型（Round 1 固定 `gemini-4-carbon-medium`；Round 2..N 仅在全部待验收项为非 `architecture` 代码缺陷、纯 `fix`、未触碰 `Tier 0` 文档、增量零新架构信号、未删测试断言且沙箱实跑全绿时使用 `gemini-helium-high`，否则升至 `gemini-4-carbon-medium`，含 **Rebuttal** 或重度改写终检时升至 `gemini-4-carbon-high`）。
 

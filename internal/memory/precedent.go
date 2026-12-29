@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,7 +42,11 @@ var (
 	ErrCandidateNotFound = errors.New("candidate precedent not found")
 )
 
-var validIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+var (
+	validIDPattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+	scopeLineAnchorRE   = regexp.MustCompile(`^(.*):(\d+)(?:-(\d+))?$`)
+	scopeLineAnchorBody = regexp.MustCompile(`(?i)\blines?\s+(\d+)(?:\s*[-–]\s*(\d+))?`)
+)
 
 // Precedent represents a scoped rule or exemption stored under CR_HOME precedents/
 // or drafted as a candidate under candidates/.
@@ -49,6 +54,8 @@ type Precedent struct {
 	ID              string                   `json:"id"`
 	Kind            protocol.PrecedentKind   `json:"kind"`
 	Scope           []string                 `json:"scope"`
+	LineStart       int                      `json:"line_start,omitempty"`
+	LineEnd         int                      `json:"line_end,omitempty"`
 	Source          string                   `json:"source"`
 	CreatedAt       string                   `json:"created_at"`
 	EnforcementHint protocol.EnforcementHint `json:"enforcement_hint,omitempty"`
@@ -77,6 +84,8 @@ type precedentFrontmatter struct {
 	ID              string                   `yaml:"id"`
 	Kind            protocol.PrecedentKind   `yaml:"kind"`
 	Scope           []string                 `yaml:"scope"`
+	LineStart       int                      `yaml:"line_start,omitempty"`
+	LineEnd         int                      `yaml:"line_end,omitempty"`
 	Source          string                   `yaml:"source"`
 	CreatedAt       string                   `yaml:"created_at"`
 	EnforcementHint protocol.EnforcementHint `yaml:"enforcement_hint,omitempty"`
@@ -113,6 +122,8 @@ func ParsePrecedent(data []byte, filePath string) (Precedent, error) {
 		ID:              strings.TrimSpace(fm.ID),
 		Kind:            fm.Kind,
 		Scope:           normalizeScopes(fm.Scope),
+		LineStart:       fm.LineStart,
+		LineEnd:         fm.LineEnd,
 		Source:          strings.TrimSpace(fm.Source),
 		CreatedAt:       strings.TrimSpace(fm.CreatedAt),
 		EnforcementHint: fm.EnforcementHint,
@@ -153,6 +164,8 @@ func FormatPrecedent(p *Precedent) ([]byte, error) {
 		ID:              normalized.ID,
 		Kind:            normalized.Kind,
 		Scope:           normalized.Scope,
+		LineStart:       normalized.LineStart,
+		LineEnd:         normalized.LineEnd,
 		Source:          normalized.Source,
 		CreatedAt:       normalized.CreatedAt,
 		EnforcementHint: normalized.EnforcementHint,
@@ -587,9 +600,16 @@ func validatePrecedent(p *Precedent) error {
 		if pat == "" {
 			return fmt.Errorf("%w: scope contains an empty pattern", ErrInvalidFrontmatter)
 		}
-		if _, err := pathglob.Match(pat, "probe"); err != nil {
+		pathPattern := stripScopeLineAnchor(pat)
+		if _, err := pathglob.Match(pathPattern, "probe"); err != nil {
 			return fmt.Errorf("%w: invalid scope glob %q: %w", ErrInvalidFrontmatter, pat, err)
 		}
+	}
+	if p.LineStart < 0 || p.LineEnd < 0 {
+		return fmt.Errorf("%w: line anchors must be non-negative", ErrInvalidFrontmatter)
+	}
+	if p.LineStart > 0 && p.LineEnd > 0 && p.LineEnd < p.LineStart {
+		return fmt.Errorf("%w: line_end %d precedes line_start %d", ErrInvalidFrontmatter, p.LineEnd, p.LineStart)
 	}
 	if p.Source == "" {
 		return fmt.Errorf("%w: source is required", ErrInvalidFrontmatter)
@@ -641,7 +661,8 @@ func normalizeScopes(raw []string) []string {
 func matchesAnyFile(scope, changedFiles []string) bool {
 	for _, file := range changedFiles {
 		for _, pat := range scope {
-			ok, err := pathglob.Match(pat, file)
+			pathPattern := stripScopeLineAnchor(pat)
+			ok, err := pathglob.Match(pathPattern, file)
 			if err == nil && ok {
 				return true
 			}
@@ -652,7 +673,7 @@ func matchesAnyFile(scope, changedFiles []string) bool {
 
 func hasExistingStaticPrefix(repoRoot string, scope []string) bool {
 	for _, pat := range scope {
-		prefix := pathglob.StaticPrefix(pat)
+		prefix := pathglob.StaticPrefix(stripScopeLineAnchor(pat))
 		if prefix == "" {
 			return true
 		}
@@ -662,4 +683,111 @@ func hasExistingStaticPrefix(repoRoot string, scope []string) bool {
 		}
 	}
 	return false
+}
+
+// SplitScopeLineAnchor separates an optional `:start-end` or `:line` line
+// anchor suffix from a scope glob pattern. It returns the bare path glob and
+// the normalized 1-based line window when present.
+func SplitScopeLineAnchor(pattern string) (pathPattern string, start, end int, hasAnchor bool) {
+	trimmed := strings.TrimSpace(pattern)
+	m := scopeLineAnchorRE.FindStringSubmatch(trimmed)
+	if len(m) < 2 || strings.TrimSpace(m[1]) == "" {
+		return trimmed, 0, 0, false
+	}
+	start, errStart := strconv.Atoi(m[2])
+	if errStart != nil || start <= 0 {
+		return trimmed, 0, 0, false
+	}
+	end = start
+	if m[3] != "" {
+		parsedEnd, errEnd := strconv.Atoi(m[3])
+		if errEnd != nil || parsedEnd < start {
+			return trimmed, 0, 0, false
+		}
+		end = parsedEnd
+	}
+	return strings.TrimSpace(m[1]), start, end, true
+}
+
+func stripScopeLineAnchor(pattern string) string {
+	bare, _, _, ok := SplitScopeLineAnchor(pattern)
+	if !ok {
+		return strings.TrimSpace(pattern)
+	}
+	return bare
+}
+
+// MatchPrecedentLineWindow reports whether file matches the Precedent scope and
+// returns the line-anchor coverage window when the Precedent is line-scoped.
+// A path-only exemption yields matched=true with hasWindow=false (whole-file
+// coverage). Scope entries may carry a `:start-end` suffix; explicit
+// LineStart/LineEnd fields apply to any matched scope path.
+func MatchPrecedentLineWindow(p *Precedent, file string) (start, end int, hasWindow, matched bool) {
+	if p == nil || strings.TrimSpace(file) == "" {
+		return 0, 0, false, false
+	}
+	if p.LineStart > 0 || p.LineEnd > 0 {
+		ws, we := p.LineStart, p.LineEnd
+		if ws <= 0 {
+			ws = we
+		}
+		if we <= 0 || we < ws {
+			we = ws
+		}
+		if matchesAnyFile(p.Scope, []string{file}) {
+			return ws, we, true, true
+		}
+		return 0, 0, false, false
+	}
+	var (
+		found      bool
+		windowSet  bool
+		windowFrom = 0
+		windowTo   = 0
+	)
+	for _, pat := range p.Scope {
+		pathPattern, ws, we, anchored := SplitScopeLineAnchor(pat)
+		ok, err := pathglob.Match(pathPattern, file)
+		if err != nil || !ok {
+			continue
+		}
+		found = true
+		if !anchored {
+			return 0, 0, false, true
+		}
+		if !windowSet {
+			windowSet, windowFrom, windowTo = true, ws, we
+			continue
+		}
+		windowFrom = min(windowFrom, ws)
+		windowTo = max(windowTo, we)
+	}
+	if !found {
+		return 0, 0, false, false
+	}
+	if !windowSet {
+		return 0, 0, false, true
+	}
+	return windowFrom, windowTo, true, true
+}
+
+// LineAnchorFromBody extracts a simple `line N` / `lines N-M` reference from
+// the Precedent body when no structured line window was supplied.
+func LineAnchorFromBody(body string) (start, end int, ok bool) {
+	m := scopeLineAnchorBody.FindStringSubmatch(strings.TrimSpace(body))
+	if m == nil {
+		return 0, 0, false
+	}
+	start, err := strconv.Atoi(m[1])
+	if err != nil || start <= 0 {
+		return 0, 0, false
+	}
+	end = start
+	if m[2] != "" {
+		parsed, errEnd := strconv.Atoi(m[2])
+		if errEnd == nil && parsed >= start {
+			end = parsed
+		}
+	}
+	return start, end, true
 }

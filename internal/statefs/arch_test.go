@@ -1,31 +1,28 @@
 package statefs
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
 
-var gatedPackages = []string{
-	"internal/cli",
-	"internal/config",
-	"internal/depgraph",
-	"internal/diffpack",
-	"internal/doctor",
-	"internal/eval",
-	"internal/learn",
-	"internal/memory",
-	"internal/procgroup",
-	"internal/protocol",
-	"internal/reviewer",
-	"internal/session",
-	"internal/telemetry",
-	"internal/timewindow",
+// exemptPackages is the minimal explicit allowlist of internal packages that may
+// still call raw os write/remove/mutate APIs. Every other internal package is
+// discovered automatically and gated.
+var exemptPackages = map[string]bool{
+	"internal/statefs":  true,
+	"internal/testutil": true,
+	"internal/verify":   true,
+	"internal/upgrade":  true,
 }
 
 var forbiddenOSFuncs = map[string]bool{
@@ -48,8 +45,67 @@ var forbiddenOSFuncs = map[string]bool{
 	"Link":       true,
 }
 
+func discoverInternalPackages(moduleRoot string) ([]string, error) {
+	internalDir := filepath.Join(moduleRoot, "internal")
+	entries, err := os.ReadDir(internalDir)
+	if err != nil {
+		return nil, fmt.Errorf("read internal dir %s: %w", internalDir, err)
+	}
+	packages := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() == "testdata" {
+			continue
+		}
+		hasGo, checkErr := containsNonTestGoFile(filepath.Join(internalDir, entry.Name()))
+		if checkErr != nil {
+			return nil, checkErr
+		}
+		if hasGo {
+			packages = append(packages, path.Join("internal", entry.Name()))
+		}
+	}
+	slices.Sort(packages)
+	return packages, nil
+}
+
+func containsNonTestGoFile(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, fmt.Errorf("read package dir %s: %w", dir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func activeGatedPackages(moduleRoot string) ([]string, error) {
+	discovered, err := discoverInternalPackages(moduleRoot)
+	if err != nil {
+		return nil, err
+	}
+	gated := make([]string, 0, len(discovered))
+	for _, pkg := range discovered {
+		if exemptPackages[pkg] {
+			continue
+		}
+		gated = append(gated, pkg)
+	}
+	return gated, nil
+}
+
 func TestZeroRepoWriteASTGate(t *testing.T) {
 	moduleRoot := filepath.Clean(filepath.Join("..", ".."))
+	gatedPackages, err := activeGatedPackages(moduleRoot)
+	if err != nil {
+		t.Fatalf("discover gated packages: %v", err)
+	}
 	fset := token.NewFileSet()
 
 	var violations []string
@@ -104,6 +160,90 @@ func TestZeroRepoWriteASTGate(t *testing.T) {
 
 	if len(violations) > 0 {
 		t.Fatalf("zero-repo-write AST gate violated:\n  %s", strings.Join(violations, "\n  "))
+	}
+}
+
+func TestGatedPackageDiscoveryCoversNewPackages(t *testing.T) {
+	moduleRoot := filepath.Clean(filepath.Join("..", ".."))
+	discovered, err := discoverInternalPackages(moduleRoot)
+	if err != nil {
+		t.Fatalf("discover internal packages: %v", err)
+	}
+	if !slices.IsSorted(discovered) {
+		t.Fatalf("discovered packages must be sorted deterministically: %v", discovered)
+	}
+	gated, err := activeGatedPackages(moduleRoot)
+	if err != nil {
+		t.Fatalf("discover gated packages: %v", err)
+	}
+
+	for _, pkg := range []string{
+		"internal/ctxpack",
+		"internal/replay",
+		"internal/pricing",
+		"internal/pathglob",
+		"internal/skill",
+	} {
+		if !slices.Contains(discovered, pkg) {
+			t.Errorf("package %s was not discovered under internal/", pkg)
+		}
+		if exemptPackages[pkg] {
+			t.Errorf("package %s must not be exempt from the write gate", pkg)
+		}
+		if !slices.Contains(gated, pkg) {
+			t.Errorf("package %s was discovered but not gated", pkg)
+		}
+	}
+
+	wantExempt := []string{
+		"internal/statefs",
+		"internal/testutil",
+		"internal/upgrade",
+		"internal/verify",
+	}
+	gotExempt := make([]string, 0, len(exemptPackages))
+	for pkg, exempt := range exemptPackages {
+		if !exempt {
+			continue
+		}
+		gotExempt = append(gotExempt, pkg)
+	}
+	slices.Sort(gotExempt)
+	if !slices.Equal(gotExempt, wantExempt) {
+		t.Fatalf("exemptPackages = %v, want minimal explicit list %v", gotExempt, wantExempt)
+	}
+	for _, pkg := range wantExempt {
+		if slices.Contains(gated, pkg) {
+			t.Errorf("exempt package %s must not be gated", pkg)
+		}
+	}
+}
+
+func TestDiscoverInternalPackagesSkipsTestdataAndTestOnlyDirs(t *testing.T) {
+	moduleRoot := t.TempDir()
+	write := func(rel string) {
+		t.Helper()
+		full := filepath.Join(moduleRoot, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir for %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte("package p\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	write("internal/alpha/alpha.go")
+	write("internal/testdata/data.go")
+	write("internal/testdata/nested/nested.go")
+	write("internal/onlytests/only_test.go")
+	write("internal/cmd/main.go")
+
+	discovered, err := discoverInternalPackages(moduleRoot)
+	if err != nil {
+		t.Fatalf("discoverInternalPackages: %v", err)
+	}
+	want := []string{"internal/alpha", "internal/cmd"}
+	if !slices.Equal(discovered, want) {
+		t.Fatalf("discovered = %v, want %v", discovered, want)
 	}
 }
 

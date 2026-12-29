@@ -3,6 +3,7 @@ package replay
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -167,6 +168,118 @@ func TestReplayCaptureLimitsRedactionCandidateSnapshotAndOfflineRead(t *testing.
 		round, err := LoadRound(readOnly, sid, 1)
 		if err != nil || round.Round != 1 {
 			t.Fatalf("LoadRound = %+v, err=%v", round, err)
+		}
+	})
+}
+
+func TestCandidateClustersSnapshotV1V2CompatibilityAndCaptureSize(t *testing.T) {
+	const sharedBody = "   3 func Alpha() int {\n   4 -\treturn 1\n   4 +\treturn 2\n   5 }\n"
+	v2 := []byte(`{
+  "snapshot_version": 2,
+  "round": 1,
+  "shared_r0": [
+    {"id":"r0_1","path":"pkg/a/a.go","lines":"3-5","start_line":3,"end_line":5,"form":"full","body":"` +
+		strings.ReplaceAll(strings.ReplaceAll(sharedBody, "\n", `\n`), "\t", `\t`) + `"}
+  ],
+  "clusters": [
+    {"cluster_id":"cluster-001","primary_package":"pkg/a","candidates":[{"file":"pkg/a/a.go","start_line":4,"end_line":4}],"r0_refs":["r0_1@pkg/a/a.go:3-5"],"requires_heavy":false}
+  ],
+  "batches": []
+}`)
+	decodedV2, err := DecodeCandidateClusters(v2)
+	if err != nil {
+		t.Fatalf("DecodeCandidateClusters(v2): %v", err)
+	}
+	if decodedV2.SnapshotVersion != CandidateClustersSnapshotV2 || len(decodedV2.SharedR0) != 1 {
+		t.Fatalf("v2 decoded version=%d shared=%d, want 2/1", decodedV2.SnapshotVersion, len(decodedV2.SharedR0))
+	}
+	if len(decodedV2.Clusters) != 1 || decodedV2.Clusters[0].CodeSnippetR0 != sharedBody || len(decodedV2.Clusters[0].R0Refs) != 1 {
+		t.Fatalf("v2 cluster R0 resolution failed: %+v", decodedV2.Clusters)
+	}
+
+	v1Embedded := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSuffix(sharedBody, "\n"), "\n", `\n`), "\t", `\t`)
+	v1 := []byte(`{
+  "round": 1,
+  "clusters": [
+    {"cluster_id":"cluster-001","primary_package":"pkg/a","candidates":[{"file":"pkg/a/a.go","start_line":4,"end_line":4}],"code_snippet_r0":"` + v1Embedded + `","requires_heavy":false},
+    {"cluster_id":"cluster-002","primary_package":"pkg/b","candidates":[{"file":"pkg/b/b.go","start_line":4,"end_line":4}],"code_snippet_r0":"` + v1Embedded + `","requires_heavy":false}
+  ],
+  "batches": []
+}`)
+	decodedV1, err := DecodeCandidateClusters(v1)
+	if err != nil {
+		t.Fatalf("DecodeCandidateClusters(v1): %v", err)
+	}
+	if decodedV1.SnapshotVersion != CandidateClustersSnapshotV1 {
+		t.Fatalf("v1 decoded version=%d, want 1", decodedV1.SnapshotVersion)
+	}
+	if len(decodedV1.Clusters) != 2 || decodedV1.Clusters[0].CodeSnippetR0 == "" || decodedV1.Clusters[1].CodeSnippetR0 == "" {
+		t.Fatalf("v1 embedded R0 must stay readable: %+v", decodedV1.Clusters)
+	}
+	if len(decodedV1.SharedR0) != 1 {
+		t.Fatalf("v1 compatibility shared_r0 must dedupe identical embedded R0 bodies, got %d", len(decodedV1.SharedR0))
+	}
+	for i := range decodedV1.Clusters {
+		if len(decodedV1.Clusters[i].R0Refs) != 1 {
+			t.Fatalf("v1 cluster %d missing synthesized R0 ref: %+v", i, decodedV1.Clusters[i])
+		}
+	}
+	if _, err := DecodeCandidateClusters([]byte(`{"snapshot_version":2,"shared_r0":[],"clusters":[{"cluster_id":"c","r0_refs":["r0_9@pkg/a.go:1-2"]}]}`)); err == nil {
+		t.Fatalf("v2 missing shared_r0 reference must error")
+	}
+
+	t.Run("v2 deduplicated snapshot fits 512 KiB capture path while v1 embedded is skipped", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		rr := f.OpenRepoRoot()
+		sid := "sess_20261228_v2size"
+		var stderr bytes.Buffer
+		capture := NewCaptureWithLimits(rr, sid, true, &stderr, time.Now, MaxFileBytes, MaxSessionBytes)
+		bigBody := strings.Repeat("shared snippet line with padding xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", 400) // ~36 KiB
+		clusters := make([]map[string]any, 0, 20)
+		for i := range 20 {
+			clusters = append(clusters, map[string]any{
+				"cluster_id":      fmt.Sprintf("cluster-%03d", i+1),
+				"primary_package": "pkg/a",
+				"candidates":      []map[string]any{{"file": "pkg/a/a.go", "start_line": 4, "end_line": 4}},
+				"requires_heavy":  false,
+			})
+		}
+		capture.WriteCandidateClusters(1, map[string]any{
+			"snapshot_version": 2,
+			"round":            1,
+			"shared_r0":        []map[string]any{{"id": "r0_1", "path": "pkg/a/a.go", "lines": "1-400", "start_line": 1, "end_line": 400, "body": bigBody}},
+			"clusters":         clusters,
+			"batches":          []any{},
+		})
+		if stderr.Len() != 0 {
+			t.Fatalf("v2 shared snapshot must fit 512 KiB: %s", stderr.String())
+		}
+		snap, err := LoadCandidateClusters(rr, sid, 1)
+		if err != nil {
+			t.Fatalf("LoadCandidateClusters v2: %v", err)
+		}
+		if snap.SnapshotVersion != 2 || len(snap.SharedR0) != 1 {
+			t.Fatalf("loaded v2 snapshot = %+v", snap)
+		}
+		info, err := rr.Stat(filepath.Join("sessions", sid, DirName, "round-1", "candidate-clusters.json"))
+		if err == nil && info.Size() > MaxFileBytes {
+			t.Fatalf("candidate-clusters.json size=%d > 512 KiB", info.Size())
+		}
+
+		sidV1 := "sess_20261228_v1size"
+		var stderrV1 bytes.Buffer
+		captureV1 := NewCaptureWithLimits(rr, sidV1, true, &stderrV1, time.Now, MaxFileBytes, MaxSessionBytes)
+		v1Clusters := make([]map[string]any, 0, 20)
+		for i := range 20 {
+			v1Clusters = append(v1Clusters, map[string]any{
+				"cluster_id":      "cluster-" + string(rune('a'+i)),
+				"code_snippet_r0": bigBody,
+				"requires_heavy":  false,
+			})
+		}
+		captureV1.WriteCandidateClusters(1, map[string]any{"round": 1, "clusters": v1Clusters})
+		if !strings.Contains(stderrV1.String(), "file limit") {
+			t.Fatalf("redundant v1 embedded snapshot should exceed 512 KiB and be skipped, stderr=%q", stderrV1.String())
 		}
 	})
 }

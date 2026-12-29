@@ -29,6 +29,42 @@ import (
 // ablation pairs, or "without_learn" / "learn" / "with_learn" for SubsetLearn cases.
 type RunnerFactory func(c *Case, variant string) protocol.Runner
 
+// RunOptions configures optional test seams for RunCase/RunSuite. Nil fields
+// preserve the strict production defaults (real verification executor and real
+// nested kernel sandbox probe).
+type RunOptions struct {
+	VerificationRunner reviewer.VerificationExecutor
+	// SandboxProbe optionally overrides nested kernel sandbox detection.
+	// Supported: func() bool, func() (bool, string), func() verify.SandboxProbeResult.
+	SandboxProbe any
+}
+
+// CaseRequiresKernelSandbox reports whether executing c requires the nested
+// OS kernel sandbox (Seatbelt/bwrap):
+//   - Round 1 requires_exec_probe cases, and
+//   - adversarial/multi-round reply empirical cases unless no_exec_verify is set.
+func CaseRequiresKernelSandbox(c *Case) bool {
+	if c == nil {
+		return false
+	}
+	if c.RequiresExecProbe {
+		return true
+	}
+	return len(c.AdversarialRounds) > 0 && !c.NoExecVerify
+}
+
+// CasesRequiringKernelSandbox returns the IDs of cases that require the nested
+// kernel sandbox, preserving input order.
+func CasesRequiringKernelSandbox(cases []Case) []string {
+	var ids []string
+	for i := range cases {
+		if CaseRequiresKernelSandbox(&cases[i]) {
+			ids = append(ids, cases[i].ID)
+		}
+	}
+	return ids
+}
+
 // MatchAnchor reports whether any Finding in findings satisfies anchor's file,
 // severity, inclusive line-range overlap, and semantic keyword criteria.
 func MatchAnchor(anchor *Anchor, findings []protocol.Finding) bool {
@@ -45,6 +81,9 @@ func MatchAnchor(anchor *Anchor, findings []protocol.Finding) bool {
 		if f.Severity != wantSeverity {
 			continue
 		}
+		if !anchorLensMatches(anchor.Lenses, f) {
+			continue
+		}
 		if filepath.ToSlash(strings.TrimSpace(f.File)) != wantFile {
 			continue
 		}
@@ -55,6 +94,24 @@ func MatchAnchor(anchor *Anchor, findings []protocol.Finding) bool {
 			continue
 		}
 		return true
+	}
+	return false
+}
+
+func anchorLensMatches(want []string, f *protocol.Finding) bool {
+	if len(want) == 0 {
+		return true
+	}
+	for i := range want {
+		target := strings.ToLower(strings.TrimSpace(want[i]))
+		if target == "" {
+			continue
+		}
+		for j := range f.Lenses {
+			if strings.ToLower(strings.TrimSpace(f.Lenses[j])) == target {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -102,10 +159,19 @@ func anchorKeywordsMatch(keywords []string, f *protocol.Finding) bool {
 
 // RunSuite executes all evaluation Cases via the real cli.Execute seam using
 // factory to supply Runner instances, then computes a SuiteReport.
-func RunSuite(ctx context.Context, cases []Case, factory RunnerFactory, thresholds Thresholds) SuiteReport {
+func RunSuite(ctx context.Context, cases []Case, factory RunnerFactory, thresholds Thresholds, opts ...RunOptions) SuiteReport {
+	var cfg RunOptions
+	if len(opts) > 0 {
+		cfg = opts[0]
+	}
+	return RunSuiteWithOptions(ctx, cases, factory, thresholds, cfg)
+}
+
+// RunSuiteWithOptions behaves like RunSuite with explicit test seams.
+func RunSuiteWithOptions(ctx context.Context, cases []Case, factory RunnerFactory, thresholds Thresholds, opts RunOptions) SuiteReport {
 	results := make([]CaseResult, 0, len(cases))
 	for i := range cases {
-		res := RunCase(ctx, &cases[i], factory)
+		res := RunCaseWithOptions(ctx, &cases[i], factory, opts)
 		results = append(results, res)
 	}
 	return ScoreSuite(results, nil, thresholds)
@@ -113,7 +179,16 @@ func RunSuite(ctx context.Context, cases []Case, factory RunnerFactory, threshol
 
 // RunCase materializes an isolated temp Git workspace for c and drives real
 // cli.Execute commands (cr start --json and cr reply --json).
-func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
+func RunCase(ctx context.Context, c *Case, factory RunnerFactory, opts ...RunOptions) CaseResult {
+	var cfg RunOptions
+	if len(opts) > 0 {
+		cfg = opts[0]
+	}
+	return RunCaseWithOptions(ctx, c, factory, cfg)
+}
+
+// RunCaseWithOptions behaves like RunCase with explicit test seams.
+func RunCaseWithOptions(ctx context.Context, c *Case, factory RunnerFactory, opts RunOptions) CaseResult {
 	if c == nil {
 		return CaseResult{FailureReasons: []string{"case is nil"}}
 	}
@@ -122,17 +197,17 @@ func RunCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
 	var res CaseResult
 	switch c.Subset {
 	case SubsetAblation:
-		res = runAblationCase(ctx, c, trackedFactory)
+		res = runAblationCase(ctx, c, trackedFactory, opts)
 	case SubsetLearn:
-		res = runLearnCase(ctx, c, trackedFactory)
+		res = runLearnCase(ctx, c, trackedFactory, opts)
 	default:
-		res = runStandardCase(ctx, c, trackedFactory)
+		res = runStandardCase(ctx, c, trackedFactory, opts)
 	}
 	tracker.apply(&res)
 	return res
 }
 
-func runStandardCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
+func runStandardCase(ctx context.Context, c *Case, factory RunnerFactory, opts RunOptions) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		CaseID:            c.ID,
@@ -157,7 +232,7 @@ func runStandardCase(ctx context.Context, c *Case, factory RunnerFactory) CaseRe
 		injected = factory(c, "default")
 	}
 
-	env, exitCode, runErr := runSessionStart(ctx, workspace, c.SpecPath, injected)
+	env, exitCode, runErr := runSessionStart(ctx, workspace, c.SpecPath, injected, c.NoExecVerify, opts)
 	res.ExitCode = exitCode
 	res.SessionStatus = env.SessionStatus
 	res.Rounds = env.Round
@@ -170,7 +245,7 @@ func runStandardCase(ctx context.Context, c *Case, factory RunnerFactory) CaseRe
 	evaluateRound1(&res, c, &env)
 
 	if c.Subset == SubsetAdversarial && len(c.AdversarialRounds) > 0 {
-		runAdversarialRounds(ctx, &res, c, &env, workspace, injected)
+		runAdversarialRounds(ctx, &res, c, &env, workspace, injected, opts)
 	}
 
 	res.DurationMs = time.Since(start).Milliseconds()
@@ -211,6 +286,7 @@ func runAdversarialRounds(
 	startEnv *protocol.SessionEnvelope,
 	workspace *caseWorkspace,
 	injected protocol.Runner,
+	opts RunOptions,
 ) {
 	curEnv := *startEnv
 	for i := range c.AdversarialRounds {
@@ -223,7 +299,7 @@ func runAdversarialRounds(
 		}
 
 		payload := buildReplyPayload(step.Responses)
-		nextEnv, exitCode, err := runSessionReply(ctx, workspace, curEnv.SessionID, &payload, injected)
+		nextEnv, exitCode, err := runSessionReply(ctx, workspace, curEnv.SessionID, &payload, injected, opts)
 		res.ExitCode = exitCode
 		res.SessionStatus = nextEnv.SessionStatus
 		res.Rounds = nextEnv.Round
@@ -301,7 +377,7 @@ func verifyAdversarialStep(
 	}
 }
 
-func runAblationCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
+func runAblationCase(ctx context.Context, c *Case, factory RunnerFactory, opts RunOptions) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		CaseID:            c.ID,
@@ -310,13 +386,13 @@ func runAblationCase(ctx context.Context, c *Case, factory RunnerFactory) CaseRe
 		MustCatchTotal:    len(c.MustCatch),
 	}
 
-	withoutEnv, withoutExit, err := runSingleVariant(ctx, c, factory, "without_precedent", false)
+	withoutEnv, withoutExit, err := runSingleVariant(ctx, c, factory, "without_precedent", false, opts)
 	if err != nil {
 		res.DurationMs = time.Since(start).Milliseconds()
 		res.FailureReasons = append(res.FailureReasons, "without_precedent: "+err.Error())
 		return res
 	}
-	withEnv, withExit, err := runSingleVariant(ctx, c, factory, "with_precedent", true)
+	withEnv, withExit, err := runSingleVariant(ctx, c, factory, "with_precedent", true, opts)
 	if err != nil {
 		res.DurationMs = time.Since(start).Milliseconds()
 		res.FailureReasons = append(res.FailureReasons, "with_precedent: "+err.Error())
@@ -356,6 +432,7 @@ func runSingleVariant(
 	factory RunnerFactory,
 	variant string,
 	includePrecedent bool,
+	opts RunOptions,
 ) (protocol.SessionEnvelope, int, error) {
 	ws, err := materializeCaseWorkspace(ctx, c, includePrecedent)
 	if err != nil {
@@ -369,10 +446,10 @@ func runSingleVariant(
 	if factory != nil {
 		injected = factory(c, variant)
 	}
-	return runSessionStart(ctx, ws, c.SpecPath, injected)
+	return runSessionStart(ctx, ws, c.SpecPath, injected, c.NoExecVerify, opts)
 }
 
-func runLearnCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResult {
+func runLearnCase(ctx context.Context, c *Case, factory RunnerFactory, opts RunOptions) CaseResult {
 	start := time.Now()
 	res := CaseResult{
 		CaseID:            c.ID,
@@ -404,7 +481,7 @@ func runLearnCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResul
 		withRunner = factory(c, "with_learn")
 	}
 
-	withoutEnv, _, err := runSessionStart(ctx, ws, c.SpecPath, withoutRunner)
+	withoutEnv, _, err := runSessionStart(ctx, ws, c.SpecPath, withoutRunner, c.NoExecVerify, opts)
 	if err != nil {
 		res.DurationMs = time.Since(start).Milliseconds()
 		res.FailureReasons = append(res.FailureReasons, "without_learn: "+err.Error())
@@ -452,7 +529,7 @@ func runLearnCase(ctx context.Context, c *Case, factory RunnerFactory) CaseResul
 		delta.AcceptedPrecedentIDs = append(delta.AcceptedPrecedentIDs, accepted.ID)
 	}
 
-	withEnv, withExit, err := runSessionStart(ctx, ws, c.SpecPath, withRunner)
+	withEnv, withExit, err := runSessionStart(ctx, ws, c.SpecPath, withRunner, c.NoExecVerify, opts)
 	if err != nil {
 		res.DurationMs = time.Since(start).Milliseconds()
 		res.FailureReasons = append(res.FailureReasons, "with_learn: "+err.Error())
@@ -715,6 +792,38 @@ func CompareBaseline(baselineName string, cases []Case, crResults, baselineResul
 	crClean := subsetCleanRate(crResults, negIDs)
 	baseClean := subsetCleanRate(baselineResults, negIDs)
 
+	baselineByID := make(map[string]CaseResult, len(baselineResults))
+	for i := range baselineResults {
+		baselineByID[baselineResults[i].CaseID] = baselineResults[i]
+	}
+	regressed := make([]string, 0)
+	newlyPassed := make([]string, 0)
+	seen := make(map[string]bool, len(crResults))
+	for i := range crResults {
+		cur := &crResults[i]
+		if cur.CaseID == "" || seen[cur.CaseID] {
+			continue
+		}
+		seen[cur.CaseID] = true
+		base, exists := baselineByID[cur.CaseID]
+		if !exists {
+			// New probes absent from the baseline only report their own pass state
+			// and never count as regressions.
+			if cur.Passed {
+				newlyPassed = append(newlyPassed, cur.CaseID)
+			}
+			continue
+		}
+		switch {
+		case base.Passed && !cur.Passed:
+			regressed = append(regressed, cur.CaseID)
+		case !base.Passed && cur.Passed:
+			newlyPassed = append(newlyPassed, cur.CaseID)
+		}
+	}
+	slices.Sort(regressed)
+	slices.Sort(newlyPassed)
+
 	return BaselineComparison{
 		BaselineName:              baselineName,
 		TotalCases:                len(posIDs) + len(negIDs),
@@ -723,6 +832,8 @@ func CompareBaseline(baselineName string, cases []Case, crResults, baselineResul
 		RecallDelta:               crRecall - baseRecall,
 		CRCleanZeroBlocking:       crClean,
 		BaselineCleanZeroBlocking: baseClean,
+		RegressedCases:            regressed,
+		NewlyPassedCases:          newlyPassed,
 		ParityPassed:              crRecall >= baseRecall && crClean >= baseClean,
 	}
 }
@@ -751,7 +862,7 @@ func subsetCleanRate(results []CaseResult, ids map[string]bool) float64 {
 			continue
 		}
 		total++
-		if r.BlockingFindings == 0 && r.MustNotBlockViolations == 0 {
+		if isCleanCaseResult(r) {
 			clean++
 		}
 	}
@@ -814,9 +925,23 @@ func accumulateCounters(results []CaseResult) (sc scoreCounters, passedCases, fa
 
 func addNegativeCounters(sc *scoreCounters, r *CaseResult) {
 	sc.negTotal++
-	if r.BlockingFindings == 0 && r.MustNotBlockViolations == 0 {
+	if isCleanCaseResult(r) {
 		sc.negClean++
 	}
+}
+
+// isCleanCaseResult reports whether r has no blocking finding beyond its own
+// required must_catch anchors. A bidirectional architecture probe may require
+// a blocking correctness finding (must_catch) while still forbidding any
+// duplicate architecture blocking finding (must_not_block).
+func isCleanCaseResult(r *CaseResult) bool {
+	if r == nil || r.MustNotBlockViolations > 0 {
+		return false
+	}
+	if r.Subset == SubsetArchitecture && r.MustCatchTotal > 0 {
+		return r.BlockingFindings <= r.MustCatchHit
+	}
+	return r.BlockingFindings == 0
 }
 
 func addLearnCounters(sc *scoreCounters, r *CaseResult) {
@@ -875,7 +1000,60 @@ func addAblationCounters(sc *scoreCounters, r *CaseResult) {
 }
 
 // ScoreSuite aggregates CaseResults and evaluates all Spec 04 Phase 1 redline gates.
-func ScoreSuite(results []CaseResult, baseline *BaselineComparison, thresholds Thresholds) SuiteReport {
+// The strict Passed field and GateFailures semantics are unaffected by any
+// allowlist. Optional allowedKnownFailures enables the structured acceptance view
+// used by `cr eval --allow-known-failures`; it never changes Passed.
+func ScoreSuite(results []CaseResult, baseline *BaselineComparison, thresholds Thresholds, allowedKnownFailures ...[]string) SuiteReport {
+	report := scoreSuiteStrict(results, baseline, thresholds)
+	allowlist := flattenAllowedKnownFailures(allowedKnownFailures)
+	report.AllowedKnownFailures = allowlist
+	report.AllowedBoundaryFailures = []string{}
+	report.UnexpectedFailures = failedCaseIDs(results, nil)
+	report.AcceptanceGateFailures = append([]string{}, report.GateFailures...)
+	report.CaseGateBreakdown = make([]CaseGateBreakdown, 0)
+	report.AcceptancePassed = report.Passed
+	for i := range report.Results {
+		r := &report.Results[i]
+		if r.Passed && len(r.FailureReasons) == 0 {
+			continue
+		}
+		report.CaseGateBreakdown = append(report.CaseGateBreakdown, CaseGateBreakdown{
+			CaseID:              r.CaseID,
+			Subset:              r.Subset,
+			FailureReasons:      append([]string(nil), r.FailureReasons...),
+			AffectedGateMetrics: affectedGateMetrics(results, r.CaseID),
+		})
+	}
+	if len(allowlist) == 0 {
+		return report
+	}
+
+	allowedSet := make(map[string]bool, len(allowlist))
+	for _, id := range allowlist {
+		allowedSet[id] = true
+	}
+	report.AllowedBoundaryFailures = failedCaseIDs(results, allowedSet)
+	report.UnexpectedFailures = failedCaseIDs(results, complementAllowedSet(results, allowedSet))
+
+	filtered := make([]CaseResult, 0, len(results))
+	for i := range results {
+		r := &results[i]
+		if !r.Passed && allowedSet[r.CaseID] {
+			continue
+		}
+		filtered = append(filtered, *r)
+	}
+	filteredReport := scoreSuiteStrict(filtered, baseline, thresholds)
+	acceptanceGates := append([]string{}, filteredReport.GateFailures...)
+	if baseline != nil && !baseline.ParityPassed && baselineParityPassesFiltered(baseline, filtered) {
+		acceptanceGates = removeBaselineParityFailure(acceptanceGates)
+	}
+	report.AcceptanceGateFailures = acceptanceGates
+	report.AcceptancePassed = len(report.UnexpectedFailures) == 0 && len(report.AcceptanceGateFailures) == 0
+	return report
+}
+
+func scoreSuiteStrict(results []CaseResult, baseline *BaselineComparison, thresholds Thresholds) SuiteReport {
 	sc, passedCases, failedCases := accumulateCounters(results)
 	avgRounds := 0.0
 	if len(results) > 0 {
@@ -919,6 +1097,130 @@ func ScoreSuite(results []CaseResult, baseline *BaselineComparison, thresholds T
 	report.GateFailures = evaluateGates(&report, sc.learnPolarityInversions)
 	report.Passed = len(report.GateFailures) == 0 && failedCases == 0
 	return report
+}
+
+func flattenAllowedKnownFailures(groups [][]string) []string {
+	out := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, group := range groups {
+		for _, raw := range group {
+			id := strings.TrimSpace(raw)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func failedCaseIDs(results []CaseResult, allowed map[string]bool) []string {
+	out := make([]string, 0)
+	for i := range results {
+		r := &results[i]
+		if r.Passed {
+			continue
+		}
+		if allowed != nil && !allowed[r.CaseID] {
+			continue
+		}
+		out = append(out, r.CaseID)
+	}
+	return out
+}
+
+func complementAllowedSet(results []CaseResult, allowed map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(results))
+	for i := range results {
+		id := results[i].CaseID
+		if !allowed[id] {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+func baselineParityPassesFiltered(baseline *BaselineComparison, filtered []CaseResult) bool {
+	if baseline == nil {
+		return true
+	}
+	posTotal, posHit, negTotal, negClean := 0, 0, 0, 0
+	for i := range filtered {
+		r := &filtered[i]
+		if r.MustCatchTotal > 0 {
+			posTotal += r.MustCatchTotal
+			posHit += r.MustCatchHit
+		}
+		if r.Subset == SubsetNegative || (r.Subset == SubsetArchitecture && (r.MustNotBlockTotal > 0 || r.MustCatchTotal == 0)) {
+			negTotal++
+			if isCleanCaseResult(r) {
+				negClean++
+			}
+		}
+	}
+	recall := ratioOrOne(posHit, posTotal)
+	clean := ratioOrOne(negClean, negTotal)
+	return recall >= baseline.BaselineRecall && clean >= baseline.BaselineCleanZeroBlocking
+}
+
+func removeBaselineParityFailure(failures []string) []string {
+	out := make([]string, 0, len(failures))
+	for _, failure := range failures {
+		if strings.HasPrefix(failure, "baseline parity failed") {
+			continue
+		}
+		out = append(out, failure)
+	}
+	return out
+}
+
+type gateMetricValue struct {
+	name  string
+	value float64
+}
+
+func suiteMetricValues(results []CaseResult) []gateMetricValue {
+	sc, _, _ := accumulateCounters(results)
+	return []gateMetricValue{
+		{name: "recall", value: ratioOrOne(sc.posHit, sc.posTotal)},
+		{name: "exec_probe_recall", value: ratioOrOne(sc.execHit, sc.execTotal)},
+		{name: "clean_zero_blocking", value: ratioOrOne(sc.negClean, sc.negTotal)},
+		{name: "hollow_rebuttal_rejection", value: ratioOrOne(sc.hollowRejected, sc.hollowTotal)},
+		{name: "delta_scope_lock_clean", value: ratioOrOne(sc.scopeChecks-sc.scopeViolations, sc.scopeChecks)},
+		{name: "adr_rebuttal_acceptance", value: ratioOrOne(sc.rebutAccepted, sc.rebutExpected)},
+		{name: "precedent_ablation_suppression", value: ratioOrOne(sc.exemptionPressed, sc.exemptionTotal)},
+		{name: "precedent_rule_hit_rate", value: ratioOrOne(sc.ruleHit, sc.ruleTotal)},
+		{name: "learn_noise_rejection", value: ratioOrOne(sc.learnIgnored, sc.learnIgnoreTotal)},
+		{name: "learn_consensus_recall", value: ratioOrOne(sc.learnRuleHit, sc.learnRuleTotal)},
+		{name: "learn_scope_tightness", value: ratioOrOne(sc.learnScopeTight, sc.learnScopeTotal)},
+		{name: "learn_closed_loop_lift", value: ratioOrOne(sc.learnLiftHit, sc.learnLiftTotal)},
+		{name: "learn_polarity_inversions", value: float64(sc.learnPolarityInversions)},
+	}
+}
+
+func affectedGateMetrics(results []CaseResult, caseID string) []string {
+	without := make([]CaseResult, 0, len(results))
+	found := false
+	for i := range results {
+		if results[i].CaseID == caseID {
+			found = true
+			continue
+		}
+		without = append(without, results[i])
+	}
+	if !found {
+		return nil
+	}
+	base := suiteMetricValues(results)
+	reduced := suiteMetricValues(without)
+	out := make([]string, 0, len(base))
+	for i := range base {
+		if base[i].value != reduced[i].value {
+			out = append(out, base[i].name)
+		}
+	}
+	return out
 }
 
 func aggregateUsage(results []CaseResult) (totalInput int64, hasInput bool, totalCost float64, hasCost bool, avgTurns float64) {
@@ -1295,10 +1597,14 @@ func runGit(ctx context.Context, dir string, env []string, args ...string) error
 	return nil
 }
 
-func newEvalOrchestrator(ws *caseWorkspace, injected protocol.Runner) (protocol.ReviewOrchestrator, error) {
+func newEvalOrchestrator(ws *caseWorkspace, injected protocol.Runner, opts RunOptions) (protocol.ReviewOrchestrator, error) {
 	cfg, err := config.Load(config.LoadOptions{CRHome: ws.crHome})
 	if err != nil {
 		return nil, err
+	}
+	verificationRunner := opts.VerificationRunner
+	if verificationRunner == nil {
+		verificationRunner = verify.NewExecutor()
 	}
 	return reviewer.NewOrchestrator(&reviewer.OrchestratorOptions{
 		HomeDir: ws.homeDir,
@@ -1307,14 +1613,21 @@ func newEvalOrchestrator(ws *caseWorkspace, injected protocol.Runner) (protocol.
 		RunnerFactory: func(string) (protocol.Runner, error) {
 			return injected, nil
 		},
-		VerificationRunner: verify.NewExecutor(),
+		VerificationRunner: verificationRunner,
 		NoTelemetry:        true,
 		Now:                time.Now,
 	}), nil
 }
 
-func runSessionStart(ctx context.Context, ws *caseWorkspace, specPath string, injected protocol.Runner) (protocol.SessionEnvelope, int, error) {
-	orch, err := newEvalOrchestrator(ws, injected)
+func runSessionStart(
+	ctx context.Context,
+	ws *caseWorkspace,
+	specPath string,
+	injected protocol.Runner,
+	noExecVerify bool,
+	opts RunOptions,
+) (protocol.SessionEnvelope, int, error) {
+	orch, err := newEvalOrchestrator(ws, injected, opts)
 	if err != nil {
 		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
 	}
@@ -1328,6 +1641,7 @@ func runSessionStart(ctx context.Context, ws *caseWorkspace, specPath string, in
 		CRHome:       ws.crHome,
 		BaseRef:      baseRef,
 		SpecPath:     specPath,
+		NoExecVerify: noExecVerify,
 		Orchestrator: orch,
 		NoTelemetry:  true,
 		Now:          time.Now,
@@ -1338,8 +1652,15 @@ func runSessionStart(ctx context.Context, ws *caseWorkspace, specPath string, in
 	return env, env.ExitCode, nil
 }
 
-func runSessionReply(ctx context.Context, ws *caseWorkspace, sessionID string, payload *protocol.ReplyPayload, injected protocol.Runner) (protocol.SessionEnvelope, int, error) {
-	orch, err := newEvalOrchestrator(ws, injected)
+func runSessionReply(
+	ctx context.Context,
+	ws *caseWorkspace,
+	sessionID string,
+	payload *protocol.ReplyPayload,
+	injected protocol.Runner,
+	opts RunOptions,
+) (protocol.SessionEnvelope, int, error) {
+	orch, err := newEvalOrchestrator(ws, injected, opts)
 	if err != nil {
 		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
 	}

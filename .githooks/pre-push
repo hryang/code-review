@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$repo_root"
+
+echo "pre-push: running make lint"
+make lint
+
+echo "pre-push: running fast unit-test subset"
+GOCACHE=${GOCACHE:-/tmp/cr-go-build-cache} CGO_ENABLED=0 go test \
+  ./internal/statefs \
+  ./internal/ctxpack \
+  ./internal/replay \
+  ./internal/protocol \
+  ./internal/telemetry \
+  ./internal/session \
+  ./internal/pricing \
+  ./internal/pathglob \
+  ./internal/docscheck \
+  -count=1

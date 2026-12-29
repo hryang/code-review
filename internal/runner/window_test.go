@@ -18,6 +18,8 @@ func TestResolveModelContextWindow(t *testing.T) {
 		{runner: "codex", model: "o4-mini", want: 200000},
 		{runner: "claude", model: "deepseek-chat", want: 131072},
 		{runner: "claude", model: "deepseek-reasoner", want: 131072},
+		{runner: "claude", model: "deepseek-v4.1-flash", want: 131072},
+		{runner: "claude", model: "deepseek-v4.1-pro-1214", want: 131072},
 		{runner: "claude", model: "custom-private-model", want: 131072},
 		{runner: "claude", model: "custom-32k", want: 32768},
 		{runner: "claude", model: "my-model-64k", want: 65536},

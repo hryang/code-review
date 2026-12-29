@@ -42,10 +42,9 @@ func writeExemptionPrecedentEnforcement(b *strings.Builder, precedents []memory.
 }
 
 type findingAccessors[T any] struct {
-	file      func(*T) string
-	lenses    func(*T) []string
-	setLenses func(*T, []string)
-	lines     func(*T) (int, int)
+	file   func(*T) string
+	lenses func(*T) []string
+	lines  func(*T) (int, int)
 }
 
 func filterExplicitlySuppressed[T any](
@@ -57,33 +56,28 @@ func filterExplicitlySuppressed[T any](
 	if len(items) == 0 || len(suppressed) == 0 || len(exemptions) == 0 {
 		return items
 	}
-	remainingLenses := make([][]string, len(items))
-	for i := range items {
-		remainingLenses[i] = slices.Clone(acc.lenses(&items[i]))
-	}
 	removed := make([]bool, len(items))
 	for si := range suppressed {
 		sup := &suppressed[si]
-		lens, candidates := suppressionCandidates(items, acc, remainingLenses, removed, sup, exemptions)
-		if lens == "" || (strings.TrimSpace(sup.File) == "" && len(candidates) > 1) {
+		precedent, ok := exemptions[strings.TrimSpace(sup.PrecedentID)]
+		if !ok || precedent.Kind != protocol.PrecedentKindExemption {
+			continue
+		}
+		candidates := suppressionCandidates(items, acc, removed, sup, &precedent)
+		if len(candidates) == 0 {
+			continue
+		}
+		if strings.TrimSpace(sup.File) == "" && len(candidates) > 1 {
 			continue
 		}
 		for _, idx := range candidates {
-			remainingLenses[idx] = slices.DeleteFunc(remainingLenses[idx], func(l string) bool {
-				return l == lens
-			})
-			if len(remainingLenses[idx]) == 0 {
-				removed[idx] = true
-			}
+			removed[idx] = true
 		}
 	}
 	kept := make([]T, 0, len(items))
 	for i := range items {
 		if removed[i] {
 			continue
-		}
-		if len(remainingLenses[i]) != len(acc.lenses(&items[i])) {
-			acc.setLenses(&items[i], remainingLenses[i])
 		}
 		kept = append(kept, items[i])
 	}
@@ -93,31 +87,58 @@ func filterExplicitlySuppressed[T any](
 func suppressionCandidates[T any](
 	items []T,
 	acc findingAccessors[T],
-	remainingLenses [][]string,
 	removed []bool,
 	sup *protocol.SuppressedFinding,
-	exemptions map[string]memory.Precedent,
-) (lens string, candidates []int) {
-	precedent, ok := exemptions[strings.TrimSpace(sup.PrecedentID)]
-	lens = strings.TrimSpace(sup.Lens)
-	if !ok || lens == "" {
-		return "", nil
+	precedent *memory.Precedent,
+) []int {
+	if sup == nil || precedent == nil {
+		return nil
 	}
-	candidates = make([]int, 0)
+	lens := strings.TrimSpace(sup.Lens)
+	candidates := make([]int, 0)
 	for i := range items {
-		if removed[i] || len(remainingLenses[i]) == 0 {
+		if removed[i] {
 			continue
 		}
 		file := acc.file(&items[i])
 		startLine, endLine := acc.lines(&items[i])
-		if !fileMatchesPrecedent(&precedent, file) || !suppressionAnchorMatches(sup, file, startLine, endLine) {
+		if !fileMatchesPrecedent(precedent, file) || !suppressionAnchorMatches(sup, file, startLine, endLine) {
 			continue
 		}
-		if slices.Contains(remainingLenses[i], lens) {
-			candidates = append(candidates, i)
+		if lens != "" && !slices.Contains(acc.lenses(&items[i]), lens) {
+			continue
 		}
+		windowStart, windowEnd, hasWindow, matched := exemptionWindowForFile(precedent, file)
+		if !matched {
+			continue
+		}
+		if hasWindow && !findingWithinLineWindow(startLine, endLine, windowStart, windowEnd) {
+			continue
+		}
+		candidates = append(candidates, i)
 	}
-	return lens, candidates
+	return candidates
+}
+
+func findingWithinLineWindow(findingStart, findingEnd, windowStart, windowEnd int) bool {
+	if findingStart <= 0 && findingEnd <= 0 {
+		return false
+	}
+	fStart, fEnd := findingStart, findingEnd
+	if fStart <= 0 {
+		fStart = fEnd
+	}
+	if fEnd <= 0 || fEnd < fStart {
+		fEnd = fStart
+	}
+	wStart, wEnd := windowStart, windowEnd
+	if wStart <= 0 {
+		wStart = wEnd
+	}
+	if wEnd <= 0 || wEnd < wStart {
+		wEnd = wStart
+	}
+	return fStart >= wStart && fEnd <= wEnd
 }
 
 func fileMatchesPrecedent(precedent *memory.Precedent, file string) bool {
@@ -165,10 +186,9 @@ func applyRound1PrecedentSuppressions(out *protocol.LeadRound1Output, precedents
 	out.NewFindings = filterExplicitlySuppressed(
 		out.NewFindings,
 		findingAccessors[protocol.LeadNewFinding]{
-			file:      func(f *protocol.LeadNewFinding) string { return f.File },
-			lenses:    func(f *protocol.LeadNewFinding) []string { return f.Lenses },
-			setLenses: func(f *protocol.LeadNewFinding, lenses []string) { f.Lenses = lenses },
-			lines:     func(f *protocol.LeadNewFinding) (int, int) { return f.StartLine, f.EndLine },
+			file:   func(f *protocol.LeadNewFinding) string { return f.File },
+			lenses: func(f *protocol.LeadNewFinding) []string { return f.Lenses },
+			lines:  func(f *protocol.LeadNewFinding) (int, int) { return f.StartLine, f.EndLine },
 		},
 		out.SuppressedByPrecedent,
 		exemptions,
@@ -183,10 +203,9 @@ func applyRound2PrecedentSuppressions(out *protocol.LeadRound2Output, precedents
 	out.DeltaNewFindings = filterExplicitlySuppressed(
 		out.DeltaNewFindings,
 		findingAccessors[protocol.LeadDeltaFinding]{
-			file:      func(f *protocol.LeadDeltaFinding) string { return f.File },
-			lenses:    func(f *protocol.LeadDeltaFinding) []string { return f.Lenses },
-			setLenses: func(f *protocol.LeadDeltaFinding, lenses []string) { f.Lenses = lenses },
-			lines:     func(f *protocol.LeadDeltaFinding) (int, int) { return f.StartLine, f.EndLine },
+			file:   func(f *protocol.LeadDeltaFinding) string { return f.File },
+			lenses: func(f *protocol.LeadDeltaFinding) []string { return f.Lenses },
+			lines:  func(f *protocol.LeadDeltaFinding) (int, int) { return f.StartLine, f.EndLine },
 		},
 		out.SuppressedByPrecedent,
 		exemptions,

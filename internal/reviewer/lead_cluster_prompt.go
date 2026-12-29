@@ -20,31 +20,45 @@ type sharedCandidateText struct {
 // compresses duplicate candidate text only when a single extreme cluster would
 // exceed the Lead batch budget. Clusters are never split or dropped.
 func renderLeadCandidateCluster(cluster *CandidateCluster) string {
+	return renderLeadCandidateClusterBudget(cluster, "", leadClusterBudgetBytes)
+}
+
+func renderLeadCandidateClusterBudget(cluster *CandidateCluster, r0Ref string, budget int) string {
 	if cluster == nil {
 		return ""
 	}
-	basic := renderLeadCandidateClusterBasic(cluster)
-	if diffpack.EffectivePromptBytes(basic) <= leadClusterBudgetBytes {
+	if budget <= 0 {
+		budget = leadClusterBudgetBytes
+	}
+	basic := renderLeadCandidateClusterBasicWithRef(cluster, r0Ref)
+	if diffpack.EffectivePromptBytes(basic) <= budget {
 		return basic
 	}
-	fullCompressed := renderLeadCandidateClusterCompressed(cluster, -1)
-	if diffpack.EffectivePromptBytes(fullCompressed) <= leadClusterBudgetBytes {
+	fullCompressed := renderLeadCandidateClusterCompressedWithRef(cluster, -1, r0Ref)
+	if diffpack.EffectivePromptBytes(fullCompressed) <= budget {
 		return fullCompressed
 	}
-	return fitCompressedClusterToBudget(cluster)
+	return fitCompressedClusterToBudgetWithRef(cluster, r0Ref, budget)
 }
 
 func fitCompressedClusterToBudget(cluster *CandidateCluster) string {
+	return fitCompressedClusterToBudgetWithRef(cluster, "", leadClusterBudgetBytes)
+}
+
+func fitCompressedClusterToBudgetWithRef(cluster *CandidateCluster, r0Ref string, budget int) string {
+	if budget <= 0 {
+		budget = leadClusterBudgetBytes
+	}
 	hi := maxSharedCandidateTextEff(cluster)
-	best := renderLeadCandidateClusterCompressed(cluster, 0)
-	if diffpack.EffectivePromptBytes(best) > leadClusterBudgetBytes {
+	best := renderLeadCandidateClusterCompressedWithRef(cluster, 0, r0Ref)
+	if diffpack.EffectivePromptBytes(best) > budget {
 		return best
 	}
 	lo := 1
 	for lo <= hi {
 		mid := (lo + hi) / 2
-		candidate := renderLeadCandidateClusterCompressed(cluster, mid)
-		if diffpack.EffectivePromptBytes(candidate) <= leadClusterBudgetBytes {
+		candidate := renderLeadCandidateClusterCompressedWithRef(cluster, mid, r0Ref)
+		if diffpack.EffectivePromptBytes(candidate) <= budget {
 			best = candidate
 			lo = mid + 1
 			continue
@@ -67,9 +81,9 @@ func maxSharedCandidateTextEff(cluster *CandidateCluster) int {
 	return maxEff
 }
 
-func renderLeadCandidateClusterBasic(cluster *CandidateCluster) string {
+func renderLeadCandidateClusterBasicWithRef(cluster *CandidateCluster, r0Ref string) string {
 	var b strings.Builder
-	writeClusterHeader(&b, cluster, false)
+	writeClusterHeader(&b, cluster, false, r0Ref)
 	writeClusterPrecedents(&b, cluster.MatchedPrecedents)
 	for i := range cluster.Candidates {
 		cand := &cluster.Candidates[i]
@@ -93,15 +107,19 @@ func renderLeadCandidateClusterBasic(cluster *CandidateCluster) string {
 }
 
 func renderLeadCandidateClusterCompressed(cluster *CandidateCluster, maxBodyEff int) string {
+	return renderLeadCandidateClusterCompressedWithRef(cluster, maxBodyEff, "")
+}
+
+func renderLeadCandidateClusterCompressedWithRef(cluster *CandidateCluster, maxBodyEff int, r0Ref string) string {
 	claims, evidences, claimRefs, evidenceRefs := collectSharedCandidateText(cluster)
 	var b strings.Builder
-	writeClusterHeader(&b, cluster, true)
+	writeClusterHeader(&b, cluster, true, r0Ref)
 	writeClusterPrecedents(&b, cluster.MatchedPrecedents)
 	for i := range claims {
 		writeSharedCandidateText(&b, "shared_claim", &claims[i], maxBodyEff)
 	}
 	for i := range evidences {
-		writeSharedCandidateText(&b, "shared_evidence", &evidences[i], maxBodyEff)
+		writeSharedCandidateText(&b, "shared_candidate_evidence", &evidences[i], maxBodyEff)
 	}
 	for i := range cluster.Candidates {
 		cand := &cluster.Candidates[i]
@@ -189,20 +207,29 @@ func compressRepeatedLines(text string) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func writeClusterHeader(b *strings.Builder, cluster *CandidateCluster, compressed bool) {
-	_, _ = fmt.Fprintf(b, "<candidate_cluster id=%q primary_package=%q requires_heavy=%q compressed=%q>\n",
+func writeClusterHeader(b *strings.Builder, cluster *CandidateCluster, compressed bool, r0Ref string) {
+	_, _ = fmt.Fprintf(b, "<candidate_cluster id=%q primary_package=%q requires_heavy=%q compressed=%q",
 		cluster.ClusterID, cluster.PrimaryPackage, boolString(cluster.RequiresHeavy), boolString(compressed))
+	if strings.TrimSpace(r0Ref) != "" {
+		_, _ = fmt.Fprintf(b, " r0_refs=%q", r0Ref)
+	}
+	if ids := clusterExemptionIDs(cluster.MatchedPrecedents); len(ids) > 0 {
+		_, _ = fmt.Fprintf(b, " exemptions=%q", strings.Join(ids, ","))
+	}
+	b.WriteString(">\n")
 }
 
-func writeClusterFooter(b *strings.Builder, cluster *CandidateCluster) {
-	if strings.TrimSpace(cluster.CodeSnippetR0) != "" {
-		b.WriteString("<r0_snippet>\n")
-		b.WriteString(cluster.CodeSnippetR0)
-		if !strings.HasSuffix(cluster.CodeSnippetR0, "\n") {
-			b.WriteByte('\n')
+func clusterExemptionIDs(precedents []memory.Precedent) []string {
+	ids := make([]string, 0)
+	for i := range precedents {
+		if precedents[i].Kind == protocol.PrecedentKindExemption && strings.TrimSpace(precedents[i].ID) != "" {
+			ids = append(ids, precedents[i].ID)
 		}
-		b.WriteString("</r0_snippet>\n")
 	}
+	return ids
+}
+
+func writeClusterFooter(b *strings.Builder, _ *CandidateCluster) {
 	b.WriteString("</candidate_cluster>\n")
 }
 
@@ -281,19 +308,74 @@ func boolString(value bool) string {
 }
 
 // RenderLeadCandidateClusters renders one batch of clusters in deterministic
-// order for the Round 1 Lead Reviewer prompt.
+// order for the Round 1 Lead Reviewer prompt. <shared_evidence> is emitted as a
+// top-level sibling of <candidate_clusters>, with clusters referencing R0 via
+// readable id@path:start-end foreign keys.
 func RenderLeadCandidateClusters(clusters []CandidateCluster, batchIndex, batchTotal int) string {
+	return renderLeadCandidateClustersWithCap(clusters, batchIndex, batchTotal, leadBatchMaxEffectiveBytes)
+}
+
+func renderLeadCandidateClustersWithCap(
+	clusters []CandidateCluster,
+	batchIndex, batchTotal, maxEff int,
+) string {
 	if len(clusters) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	_, _ = fmt.Fprintf(&b, "<candidate_clusters batch=%q total=%q>\n",
-		strconv.Itoa(batchIndex), strconv.Itoa(batchTotal))
-	for i := range clusters {
-		b.WriteString(renderLeadCandidateCluster(&clusters[i]))
+	if maxEff <= 0 {
+		maxEff = leadBatchMaxEffectiveBytes
 	}
-	b.WriteString("</candidate_clusters>")
-	return b.String()
+	catalog := newLeadSharedR0Catalog()
+	refs := make([]string, len(clusters))
+	for i := range clusters {
+		refs[i] = catalog.addClusterR0(&clusters[i])
+	}
+	entries := catalog.entries
+	render := func(shared []LeadSharedR0Slice, clusterBudget int) string {
+		var b strings.Builder
+		b.WriteString(renderSharedEvidenceBlock(shared))
+		_, _ = fmt.Fprintf(&b, "<candidate_clusters batch=%q total=%q>\n",
+			strconv.Itoa(batchIndex), strconv.Itoa(batchTotal))
+		for i := range clusters {
+			b.WriteString(renderLeadCandidateClusterBudget(&clusters[i], refs[i], clusterBudget))
+		}
+		b.WriteString("</candidate_clusters>")
+		return b.String()
+	}
+	full := render(entries, leadClusterBudgetBytes)
+	if diffpack.EffectivePromptBytes(full) <= maxEff {
+		return full
+	}
+	lo, hi := 0, leadClusterBudgetBytes
+	best := render(entries, 0)
+	if diffpack.EffectivePromptBytes(best) > maxEff {
+		trimmed := fitSharedR0EntriesToBudget(entries, maxEff/2)
+		best = render(trimmed, 0)
+		if diffpack.EffectivePromptBytes(best) <= maxEff {
+			return best
+		}
+		// Keep headers and references; drop shared bodies that cannot fit.
+		emptied := make([]LeadSharedR0Slice, len(entries))
+		copy(emptied, entries)
+		for i := range emptied {
+			emptied[i].Body = ""
+			emptied[i].Truncated = true
+		}
+		entries = emptied
+		best = render(entries, 0)
+		return best
+	}
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		candidate := render(entries, mid)
+		if diffpack.EffectivePromptBytes(candidate) <= maxEff {
+			best = candidate
+			lo = mid + 1
+			continue
+		}
+		hi = mid - 1
+	}
+	return best
 }
 
 // writeCandidateOutputContract guides mounted built-in lenses to emit compact

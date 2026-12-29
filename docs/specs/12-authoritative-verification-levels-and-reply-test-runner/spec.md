@@ -42,7 +42,7 @@
 ## Implementation Decisions
 
 - **枚举与兼容策略**：`protocol.VerificationLevel` 三值 `"none" | "existing_checks" | "new_regression_test"`，附 `Valid() bool` 与 `NormalizeVerification(level VerificationLevel, legacyRequires bool) (VerificationLevel, bool)`；`store.Load` 自动回填历史 `session.json`。
-- **零仓库写入与 AST 门禁安全**：所有 `/tmp/cr-verify-*` 物化、临时文件写入、环境隔离与子进程运行全部收敛于 `internal/verify/reply_runner.go`，保证 `TestZeroRepoWriteASTGate` 全绿；宿主环境探测支持 Seatbelt 时以 `/usr/bin/sandbox-exec` 强制禁网且仅允许写入 `<tmpDir>` 与 `/dev`；若已在外部 Seatbelt 沙箱中嵌套或处于非 macOS 平台，自动回退并解除指向原仓库依赖目录（`node_modules`/`.venv`/`venv`/`vendor`）的符号链接，且所有缓存（`GOCACHE`/`HOME`/`TMPDIR`/`PYTHONPYCACHEPREFIX`/`CARGO_TARGET_DIR`/`NPM_CONFIG_CACHE`）严格收口于 `<tmpDir>` 内，严禁写入 `<repoRoot>` 或宿主目录。
+- **零仓库写入与 AST 门禁安全**：所有 `/tmp/cr-verify-*` 物化、临时文件写入、环境隔离与子进程运行全部收敛于 `internal/verify` 的 reply runner，保证 `TestZeroRepoWriteASTGate` 全绿；宿主环境探测支持 Seatbelt 时以 `/usr/bin/sandbox-exec` 强制禁网且仅允许写入 `<tmpDir>` 与 `/dev`；若已在外部 Seatbelt 沙箱中嵌套或处于非 macOS 平台，自动回退并解除指向原仓库依赖目录（`node_modules`/`.venv`/`venv`/`vendor`）的符号链接，且所有缓存（`GOCACHE`/`HOME`/`TMPDIR`/`PYTHONPYCACHEPREFIX`/`CARGO_TARGET_DIR`/`NPM_CONFIG_CACHE`）严格收口于 `<tmpDir>` 内，严禁写入 `<repoRoot>` 或宿主目录。
 - **CGO 自适应**：仅在父进程未强制 `CGO_ENABLED=0` 且确需时才考虑 `-race`；避免在 `CGO_ENABLED=0` 下触发 `go: -race requires cgo` 编译错误。
 - **遥测与告警**：新增 `GuardrailMissingRegressionTest = "missing_regression_test"` 与 `GuardrailEmpiricalTestFailed = "empirical_test_failed"`；沙箱实跑记录 `runner_invocation`（`role: "verification_reply"`），若降级为 `env_unavailable` 则追加 `WarningVerificationEnvUnavailable`。
 

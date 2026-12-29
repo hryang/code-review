@@ -28,10 +28,13 @@ const (
 
 // StatsOptions controls filtering for Aggregate.
 type StatsOptions struct {
-	Since string
-	Lens  string
-	Last  int
-	Now   func() time.Time
+	Since      string
+	Lens       string
+	Last       int
+	Session    string
+	Top        int
+	WorktreeID string
+	Now        func() time.Time
 }
 
 type parsedOutcome struct {
@@ -49,13 +52,20 @@ type parsedEvent struct {
 // <repo_state_dir>/stats/ and computes a read-only protocol.StatsEnvelope.
 // Nil root or missing files return an empty envelope with nil error; corrupt lines are
 // counted and surfaced in Warnings.
-func Aggregate(root *statefs.RepoRoot, opts StatsOptions) (protocol.StatsEnvelope, error) {
+func Aggregate(root *statefs.RepoRoot, opts StatsOptions) (protocol.StatsEnvelope, error) { //nolint:gocritic // value param preserves public StatsOptions API
 	now := opts.Now
 	if now == nil {
 		now = time.Now
 	}
 	if opts.Last < 0 {
 		return protocol.StatsEnvelope{}, fmt.Errorf("last must be non-negative, got %d", opts.Last)
+	}
+	if opts.Top < 0 {
+		return protocol.StatsEnvelope{}, fmt.Errorf("top must be non-negative, got %d", opts.Top)
+	}
+	sessionFilter := strings.TrimSpace(opts.Session)
+	if sessionFilter != "" && opts.Last > 0 {
+		return protocol.StatsEnvelope{}, errors.New("session and last filters cannot be combined")
 	}
 
 	sinceTime, hasSince, err := timewindow.ParseSince(opts.Since, now().UTC())
@@ -67,9 +77,11 @@ func Aggregate(root *statefs.RepoRoot, opts StatsOptions) (protocol.StatsEnvelop
 	env := protocol.StatsEnvelope{
 		SchemaVersion: protocol.SchemaVersion,
 		Window: protocol.StatsWindow{
-			Since: strings.TrimSpace(opts.Since),
-			Lens:  lensFilter,
-			Last:  opts.Last,
+			Since:   strings.TrimSpace(opts.Since),
+			Lens:    lensFilter,
+			Last:    opts.Last,
+			Session: sessionFilter,
+			Top:     opts.Top,
 		},
 		Warnings: []protocol.Warning{},
 		Latency: protocol.StatsLatency{
@@ -109,9 +121,18 @@ func Aggregate(root *statefs.RepoRoot, opts StatsOptions) (protocol.StatsEnvelop
 		})
 	}
 
+	currentWorktree := strings.TrimSpace(opts.WorktreeID)
+	if currentWorktree == "" {
+		currentWorktree = root.Layout().WorktreeKey
+	}
+
 	outcomes := dedupOutcomes(rawOutcomes)
 	events := filterEventsBySince(rawEvents, sinceTime, hasSince)
 	outcomes = filterOutcomesBySince(outcomes, sinceTime, hasSince)
+	if sessionFilter != "" {
+		events = filterEventsForSession(events, sessionFilter, currentWorktree)
+		outcomes = filterOutcomesForSession(outcomes, sessionFilter, currentWorktree)
+	}
 
 	if opts.Last > 0 {
 		allowed := selectLastSessions(outcomes, events, opts.Last)
@@ -123,6 +144,9 @@ func Aggregate(root *statefs.RepoRoot, opts StatsOptions) (protocol.StatsEnvelop
 	env.Latency = computeLatency(events, lensFilter)
 	env.Lenses = computeLenses(outcomes, lensFilter)
 	env.Precedents = computePrecedents(root, outcomes)
+	if sessionFilter != "" {
+		env.Session = buildSessionDiagnostics(sessionFilter, currentWorktree, outcomes, events, opts.Top)
+	}
 
 	return env, nil
 }
@@ -177,6 +201,10 @@ func readSingleJSONL[T any](root *statefs.RepoRoot, relPath string, validate fun
 	return items, corrupt, nil
 }
 
+func sessionIdentityKey(worktreeID, sessionID string) string {
+	return worktreeID + "\x00" + sessionID
+}
+
 func dedupOutcomes(raw []Outcome) []parsedOutcome {
 	bySession := make(map[string]parsedOutcome, len(raw))
 	for i := range raw {
@@ -186,9 +214,10 @@ func dedupOutcomes(raw []Outcome) []parsedOutcome {
 			endedAt = time.Time{}
 		}
 		cur := parsedOutcome{outcome: *o, endedAt: endedAt.UTC(), seq: i}
-		prev, exists := bySession[o.SessionID]
+		key := sessionIdentityKey(o.WorktreeID, o.SessionID)
+		prev, exists := bySession[key]
 		if !exists || !cur.endedAt.Before(prev.endedAt) {
-			bySession[o.SessionID] = cur
+			bySession[key] = cur
 		}
 	}
 
@@ -200,12 +229,51 @@ func dedupOutcomes(raw []Outcome) []parsedOutcome {
 		if c := a.endedAt.Compare(b.endedAt); c != 0 {
 			return c
 		}
+		if c := cmp.Compare(a.outcome.WorktreeID, b.outcome.WorktreeID); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(a.outcome.SessionID, b.outcome.SessionID); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.seq, b.seq)
 	})
 	return out
+}
+
+func filterEventsForSession(events []parsedEvent, sessionID, worktreeID string) []parsedEvent {
+	var preferred, fallback []parsedEvent
+	for i := range events {
+		e := &events[i]
+		if e.event.SessionID != sessionID {
+			continue
+		}
+		fallback = append(fallback, *e)
+		if e.event.WorktreeID == "" || worktreeID == "" || e.event.WorktreeID == worktreeID {
+			preferred = append(preferred, *e)
+		}
+	}
+	if len(preferred) > 0 {
+		return preferred
+	}
+	return fallback
+}
+
+func filterOutcomesForSession(outcomes []parsedOutcome, sessionID, worktreeID string) []parsedOutcome {
+	var preferred, fallback []parsedOutcome
+	for i := range outcomes {
+		o := &outcomes[i]
+		if o.outcome.SessionID != sessionID {
+			continue
+		}
+		fallback = append(fallback, *o)
+		if o.outcome.WorktreeID == "" || worktreeID == "" || o.outcome.WorktreeID == worktreeID {
+			preferred = append(preferred, *o)
+		}
+	}
+	if len(preferred) > 0 {
+		return preferred
+	}
+	return fallback
 }
 
 func filterOutcomesBySince(outcomes []parsedOutcome, since time.Time, hasSince bool) []parsedOutcome {
@@ -246,14 +314,16 @@ func selectLastSessions(outcomes []parsedOutcome, events []parsedEvent, last int
 	latest := make(map[string]time.Time, len(outcomes))
 	for i := range outcomes {
 		o := &outcomes[i]
-		if prev, ok := latest[o.outcome.SessionID]; !ok || o.endedAt.After(prev) {
-			latest[o.outcome.SessionID] = o.endedAt
+		key := sessionIdentityKey(o.outcome.WorktreeID, o.outcome.SessionID)
+		if prev, ok := latest[key]; !ok || o.endedAt.After(prev) {
+			latest[key] = o.endedAt
 		}
 	}
 	for i := range events {
 		e := &events[i]
-		if prev, ok := latest[e.event.SessionID]; !ok || e.ts.After(prev) {
-			latest[e.event.SessionID] = e.ts
+		key := sessionIdentityKey(e.event.WorktreeID, e.event.SessionID)
+		if prev, ok := latest[key]; !ok || e.ts.After(prev) {
+			latest[key] = e.ts
 		}
 	}
 
@@ -279,7 +349,8 @@ func selectLastSessions(outcomes []parsedOutcome, events []parsedEvent, last int
 func filterOutcomesBySessions(outcomes []parsedOutcome, allowed map[string]bool) []parsedOutcome {
 	out := make([]parsedOutcome, 0, len(outcomes))
 	for i := range outcomes {
-		if allowed[outcomes[i].outcome.SessionID] {
+		key := sessionIdentityKey(outcomes[i].outcome.WorktreeID, outcomes[i].outcome.SessionID)
+		if allowed[key] {
 			out = append(out, outcomes[i])
 		}
 	}
@@ -289,7 +360,8 @@ func filterOutcomesBySessions(outcomes []parsedOutcome, allowed map[string]bool)
 func filterEventsBySessions(events []parsedEvent, allowed map[string]bool) []parsedEvent {
 	out := make([]parsedEvent, 0, len(events))
 	for i := range events {
-		if allowed[events[i].event.SessionID] {
+		key := sessionIdentityKey(events[i].event.WorktreeID, events[i].event.SessionID)
+		if allowed[key] {
 			out = append(out, events[i])
 		}
 	}
@@ -304,7 +376,7 @@ func computeSessions(outcomes []parsedOutcome, events []parsedEvent) protocol.St
 
 	for i := range outcomes {
 		o := &outcomes[i]
-		outcomeSessions[o.outcome.SessionID] = true
+		outcomeSessions[sessionIdentityKey(o.outcome.WorktreeID, o.outcome.SessionID)] = true
 		stats.Total++
 		switch o.outcome.FinalStatus {
 		case protocol.SessionStatusApproved:
@@ -325,13 +397,15 @@ func computeSessions(outcomes []parsedOutcome, events []parsedEvent) protocol.St
 	}
 
 	abortedOnly := make(map[string]int)
-	for _, e := range events {
-		if outcomeSessions[e.event.SessionID] {
+	for i := range events {
+		e := &events[i]
+		key := sessionIdentityKey(e.event.WorktreeID, e.event.SessionID)
+		if outcomeSessions[key] {
 			continue
 		}
 		if e.event.EventType == EventTypeSessionAborted {
-			if e.event.Round > abortedOnly[e.event.SessionID] {
-				abortedOnly[e.event.SessionID] = e.event.Round
+			if e.event.Round > abortedOnly[key] {
+				abortedOnly[key] = e.event.Round
 			}
 		}
 	}
@@ -373,7 +447,8 @@ func computeLatency(events []parsedEvent, lensFilter string) protocol.StatsLaten
 	var compileMs []int64
 	byRole := make(map[string]*roleAcc)
 
-	for _, e := range events {
+	for i := range events {
+		e := &events[i]
 		switch e.event.EventType {
 		case EventTypeRoundLifecycle:
 			p := e.event.RoundLifecycle

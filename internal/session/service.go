@@ -263,6 +263,7 @@ func runStandardStartFlow(
 		NextFindingSeq:          nextSeq,
 		NextActionHint:          hint,
 		CumulativeInputTokens:   res.TotalInputTokens,
+		CumulativeOutputTokens:  res.TotalOutputTokens,
 		CreatedAt:               now,
 		UpdatedAt:               endedAt,
 	}

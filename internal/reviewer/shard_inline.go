@@ -1,8 +1,6 @@
 package reviewer
 
 import (
-	"strings"
-
 	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/lens"
 )
@@ -20,7 +18,7 @@ func inlineShardStateForPrompt(ctx *RepoContextSummary, l *lens.ResolvedLens) in
 	if shardEff <= 0 {
 		shardEff = inlineShardWeight(ctx.NetDiff)
 	}
-	if shardEff > inlineCapForModel(l.Model) {
+	if shardEff > PackingProfileForModel(l.Model).HardBytes {
 		return inlineShardState{applicable: true, complete: false}
 	}
 	excludedLockfiles, hasDeleted := inlineShardExclusions(ctx.NetDiff)
@@ -52,29 +50,4 @@ func inlineShardWeight(netDiff string) int {
 		total += eff
 	}
 	return total
-}
-
-func buildInlineShardDiff(netDiff string) string {
-	slicesList := diffpack.SplitUnifiedDiff(netDiff, nil)
-	var b strings.Builder
-	for i := range slicesList {
-		sl := &slicesList[i]
-		if sl.Tier == diffpack.TierT2ALockfile || diffpack.IsLockfilePath(sl.Path) {
-			continue
-		}
-		if sl.Status == "D" {
-			b.WriteString(diffpack.BuildDeletedFileSkeleton(diffpack.DeletedFilePatch{
-				Path:      sl.Path,
-				RawPatch:  sl.RawPatch,
-				StartLine: sl.StartLine,
-				EndLine:   sl.EndLine,
-			}))
-			continue
-		}
-		b.WriteString(sl.RawPatch)
-		if !strings.HasSuffix(sl.RawPatch, "\n") {
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
 }

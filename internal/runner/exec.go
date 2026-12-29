@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/hryang/code-review/internal/procgroup"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 const (
@@ -188,24 +188,9 @@ func execCommand(ctx context.Context, spec *execSpec) (execOutput, error) {
 }
 
 func writeTempFile(pattern, content string) (path string, cleanup func(), err error) {
-	tmp, err := os.CreateTemp("", pattern)
+	path, cleanup, err = statefs.TempFile(pattern, content)
 	if err != nil {
-		return "", nil, fmt.Errorf("create temp file %s: %w", pattern, err)
-	}
-	path = tmp.Name()
-	cleanup = func() {
-		_ = os.Remove(path)
-	}
-	if content != "" {
-		if _, err := tmp.WriteString(content); err != nil {
-			_ = tmp.Close()
-			cleanup()
-			return "", nil, fmt.Errorf("write temp file %s: %w", path, err)
-		}
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("close temp file %s: %w", path, err)
+		return "", nil, err
 	}
 	return path, cleanup, nil
 }

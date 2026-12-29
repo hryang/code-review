@@ -220,8 +220,8 @@ func TestCompileNonGoParseFallbackGeneratedAndReadFallback(t *testing.T) {
 		src := fstest.MapFS{path: {Data: []byte(strings.Join(newLines, "\n") + "\n")}}
 		diff := makeReplaceLineDiff(path, lines, newLines, 2)
 		pack := ctxpack.Compile(src, diff, 64*1024)
-		if pack.Complete || !strings.Contains(pack.Body, `form="hunk_window"`) {
-			t.Fatalf("expected incomplete hunk_window for non-Go file:\n%s", pack.Body)
+		if pack.Complete || !strings.Contains(pack.Body, `form="full"`) {
+			t.Fatalf("expected incomplete full preloaded body for non-Go file:\n%s", pack.Body)
 		}
 	})
 	t.Run("unparsable Go counts parse fallback", func(t *testing.T) {

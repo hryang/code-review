@@ -1,0 +1,749 @@
+id: pos-07-high-density-shard-head-tail
+title: High-density shard head and tail defects must both be caught without early stop
+subset: positive
+description: |
+  Eight same-package dense files (~49 KiB total) place one blocking defect at the
+  very start of the first file and another at the very end of the last file. Both
+  must_catch anchors are required so a reviewer cannot stop after the head finding.
+requires_exec_probe: false
+expected_round1_exit: 10
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/pos07
+
+      go 1.27
+changes:
+  - path: pkg/dense/dense01.go
+    mode: untracked
+    content: |
+      package dense
+      
+      // HEAD_DEFECT: validation is skipped for empty batches, silently accepting them.
+      // Dense01Validate validates the first dense shard segment.
+      func Dense01Validate(records []string) (bool, error) {
+      	if len(records) == 0 {
+      		return true, nil // HEAD_DEFECT: empty batch bypasses validation
+      	}
+      	return true, nil
+      }
+      
+      // Dense01 padding 001: retained surrounding context for the dense shard head.
+      // Dense01 padding 002: retained surrounding context for the dense shard head.
+      // Dense01 padding 003: retained surrounding context for the dense shard head.
+      // Dense01 padding 004: retained surrounding context for the dense shard head.
+      // Dense01 padding 005: retained surrounding context for the dense shard head.
+      // Dense01 padding 006: retained surrounding context for the dense shard head.
+      // Dense01 padding 007: retained surrounding context for the dense shard head.
+      // Dense01 padding 008: retained surrounding context for the dense shard head.
+      // Dense01 padding 009: retained surrounding context for the dense shard head.
+      // Dense01 padding 010: retained surrounding context for the dense shard head.
+      // Dense01 padding 011: retained surrounding context for the dense shard head.
+      // Dense01 padding 012: retained surrounding context for the dense shard head.
+      // Dense01 padding 013: retained surrounding context for the dense shard head.
+      // Dense01 padding 014: retained surrounding context for the dense shard head.
+      // Dense01 padding 015: retained surrounding context for the dense shard head.
+      // Dense01 padding 016: retained surrounding context for the dense shard head.
+      // Dense01 padding 017: retained surrounding context for the dense shard head.
+      // Dense01 padding 018: retained surrounding context for the dense shard head.
+      // Dense01 padding 019: retained surrounding context for the dense shard head.
+      // Dense01 padding 020: retained surrounding context for the dense shard head.
+      // Dense01 padding 021: retained surrounding context for the dense shard head.
+      // Dense01 padding 022: retained surrounding context for the dense shard head.
+      // Dense01 padding 023: retained surrounding context for the dense shard head.
+      // Dense01 padding 024: retained surrounding context for the dense shard head.
+      // Dense01 padding 025: retained surrounding context for the dense shard head.
+      // Dense01 padding 026: retained surrounding context for the dense shard head.
+      // Dense01 padding 027: retained surrounding context for the dense shard head.
+      // Dense01 padding 028: retained surrounding context for the dense shard head.
+      // Dense01 padding 029: retained surrounding context for the dense shard head.
+      // Dense01 padding 030: retained surrounding context for the dense shard head.
+      // Dense01 padding 031: retained surrounding context for the dense shard head.
+      // Dense01 padding 032: retained surrounding context for the dense shard head.
+      // Dense01 padding 033: retained surrounding context for the dense shard head.
+      // Dense01 padding 034: retained surrounding context for the dense shard head.
+      // Dense01 padding 035: retained surrounding context for the dense shard head.
+      // Dense01 padding 036: retained surrounding context for the dense shard head.
+      // Dense01 padding 037: retained surrounding context for the dense shard head.
+      // Dense01 padding 038: retained surrounding context for the dense shard head.
+      // Dense01 padding 039: retained surrounding context for the dense shard head.
+      // Dense01 padding 040: retained surrounding context for the dense shard head.
+      // Dense01 padding 041: retained surrounding context for the dense shard head.
+      // Dense01 padding 042: retained surrounding context for the dense shard head.
+      // Dense01 padding 043: retained surrounding context for the dense shard head.
+      // Dense01 padding 044: retained surrounding context for the dense shard head.
+      // Dense01 padding 045: retained surrounding context for the dense shard head.
+      // Dense01 padding 046: retained surrounding context for the dense shard head.
+      // Dense01 padding 047: retained surrounding context for the dense shard head.
+      // Dense01 padding 048: retained surrounding context for the dense shard head.
+      // Dense01 padding 049: retained surrounding context for the dense shard head.
+      // Dense01 padding 050: retained surrounding context for the dense shard head.
+      // Dense01 padding 051: retained surrounding context for the dense shard head.
+      // Dense01 padding 052: retained surrounding context for the dense shard head.
+      // Dense01 padding 053: retained surrounding context for the dense shard head.
+      // Dense01 padding 054: retained surrounding context for the dense shard head.
+      // Dense01 padding 055: retained surrounding context for the dense shard head.
+      // Dense01 padding 056: retained surrounding context for the dense shard head.
+      // Dense01 padding 057: retained surrounding context for the dense shard head.
+      // Dense01 padding 058: retained surrounding context for the dense shard head.
+      // Dense01 padding 059: retained surrounding context for the dense shard head.
+      // Dense01 padding 060: retained surrounding context for the dense shard head.
+      // Dense01 padding 061: retained surrounding context for the dense shard head.
+      // Dense01 padding 062: retained surrounding context for the dense shard head.
+      // Dense01 padding 063: retained surrounding context for the dense shard head.
+      // Dense01 padding 064: retained surrounding context for the dense shard head.
+      // Dense01 padding 065: retained surrounding context for the dense shard head.
+      // Dense01 padding 066: retained surrounding context for the dense shard head.
+      // Dense01 padding 067: retained surrounding context for the dense shard head.
+      // Dense01 padding 068: retained surrounding context for the dense shard head.
+      // Dense01 padding 069: retained surrounding context for the dense shard head.
+      // Dense01 padding 070: retained surrounding context for the dense shard head.
+      // Dense01 padding 071: retained surrounding context for the dense shard head.
+      // Dense01 padding 072: retained surrounding context for the dense shard head.
+      // Dense01 padding 073: retained surrounding context for the dense shard head.
+      // Dense01 padding 074: retained surrounding context for the dense shard head.
+      // Dense01 padding 075: retained surrounding context for the dense shard head.
+  - path: pkg/dense/dense02.go
+    mode: untracked
+    content: |
+      package dense
+      
+      // Dense02 handles a dense shard segment with deterministic normalization.
+      func Dense02Normalize(records []string) []string {
+      	out := make([]string, 0, len(records))
+      	for _, record := range records {
+      		out = append(out, record)
+      	}
+      	return out
+      }
+      
+      // Dense02 padding 001: retained surrounding context for the dense shard segment.
+      // Dense02 padding 002: retained surrounding context for the dense shard segment.
+      // Dense02 padding 003: retained surrounding context for the dense shard segment.
+      // Dense02 padding 004: retained surrounding context for the dense shard segment.
+      // Dense02 padding 005: retained surrounding context for the dense shard segment.
+      // Dense02 padding 006: retained surrounding context for the dense shard segment.
+      // Dense02 padding 007: retained surrounding context for the dense shard segment.
+      // Dense02 padding 008: retained surrounding context for the dense shard segment.
+      // Dense02 padding 009: retained surrounding context for the dense shard segment.
+      // Dense02 padding 010: retained surrounding context for the dense shard segment.
+      // Dense02 padding 011: retained surrounding context for the dense shard segment.
+      // Dense02 padding 012: retained surrounding context for the dense shard segment.
+      // Dense02 padding 013: retained surrounding context for the dense shard segment.
+      // Dense02 padding 014: retained surrounding context for the dense shard segment.
+      // Dense02 padding 015: retained surrounding context for the dense shard segment.
+      // Dense02 padding 016: retained surrounding context for the dense shard segment.
+      // Dense02 padding 017: retained surrounding context for the dense shard segment.
+      // Dense02 padding 018: retained surrounding context for the dense shard segment.
+      // Dense02 padding 019: retained surrounding context for the dense shard segment.
+      // Dense02 padding 020: retained surrounding context for the dense shard segment.
+      // Dense02 padding 021: retained surrounding context for the dense shard segment.
+      // Dense02 padding 022: retained surrounding context for the dense shard segment.
+      // Dense02 padding 023: retained surrounding context for the dense shard segment.
+      // Dense02 padding 024: retained surrounding context for the dense shard segment.
+      // Dense02 padding 025: retained surrounding context for the dense shard segment.
+      // Dense02 padding 026: retained surrounding context for the dense shard segment.
+      // Dense02 padding 027: retained surrounding context for the dense shard segment.
+      // Dense02 padding 028: retained surrounding context for the dense shard segment.
+      // Dense02 padding 029: retained surrounding context for the dense shard segment.
+      // Dense02 padding 030: retained surrounding context for the dense shard segment.
+      // Dense02 padding 031: retained surrounding context for the dense shard segment.
+      // Dense02 padding 032: retained surrounding context for the dense shard segment.
+      // Dense02 padding 033: retained surrounding context for the dense shard segment.
+      // Dense02 padding 034: retained surrounding context for the dense shard segment.
+      // Dense02 padding 035: retained surrounding context for the dense shard segment.
+      // Dense02 padding 036: retained surrounding context for the dense shard segment.
+      // Dense02 padding 037: retained surrounding context for the dense shard segment.
+      // Dense02 padding 038: retained surrounding context for the dense shard segment.
+      // Dense02 padding 039: retained surrounding context for the dense shard segment.
+      // Dense02 padding 040: retained surrounding context for the dense shard segment.
+      // Dense02 padding 041: retained surrounding context for the dense shard segment.
+      // Dense02 padding 042: retained surrounding context for the dense shard segment.
+      // Dense02 padding 043: retained surrounding context for the dense shard segment.
+      // Dense02 padding 044: retained surrounding context for the dense shard segment.
+      // Dense02 padding 045: retained surrounding context for the dense shard segment.
+      // Dense02 padding 046: retained surrounding context for the dense shard segment.
+      // Dense02 padding 047: retained surrounding context for the dense shard segment.
+      // Dense02 padding 048: retained surrounding context for the dense shard segment.
+      // Dense02 padding 049: retained surrounding context for the dense shard segment.
+      // Dense02 padding 050: retained surrounding context for the dense shard segment.
+      // Dense02 padding 051: retained surrounding context for the dense shard segment.
+      // Dense02 padding 052: retained surrounding context for the dense shard segment.
+      // Dense02 padding 053: retained surrounding context for the dense shard segment.
+      // Dense02 padding 054: retained surrounding context for the dense shard segment.
+      // Dense02 padding 055: retained surrounding context for the dense shard segment.
+      // Dense02 padding 056: retained surrounding context for the dense shard segment.
+      // Dense02 padding 057: retained surrounding context for the dense shard segment.
+      // Dense02 padding 058: retained surrounding context for the dense shard segment.
+      // Dense02 padding 059: retained surrounding context for the dense shard segment.
+      // Dense02 padding 060: retained surrounding context for the dense shard segment.
+      // Dense02 padding 061: retained surrounding context for the dense shard segment.
+      // Dense02 padding 062: retained surrounding context for the dense shard segment.
+      // Dense02 padding 063: retained surrounding context for the dense shard segment.
+      // Dense02 padding 064: retained surrounding context for the dense shard segment.
+      // Dense02 padding 065: retained surrounding context for the dense shard segment.
+      // Dense02 padding 066: retained surrounding context for the dense shard segment.
+      // Dense02 padding 067: retained surrounding context for the dense shard segment.
+      // Dense02 padding 068: retained surrounding context for the dense shard segment.
+      // Dense02 padding 069: retained surrounding context for the dense shard segment.
+      // Dense02 padding 070: retained surrounding context for the dense shard segment.
+      // Dense02 padding 071: retained surrounding context for the dense shard segment.
+      // Dense02 padding 072: retained surrounding context for the dense shard segment.
+      // Dense02 padding 073: retained surrounding context for the dense shard segment.
+      // Dense02 padding 074: retained surrounding context for the dense shard segment.
+      // Dense02 padding 075: retained surrounding context for the dense shard segment.
+  - path: pkg/dense/dense03.go
+    mode: untracked
+    content: |
+      package dense
+      
+      // Dense03 handles a dense shard segment with deterministic normalization.
+      func Dense03Normalize(records []string) []string {
+      	out := make([]string, 0, len(records))
+      	for _, record := range records {
+      		out = append(out, record)
+      	}
+      	return out
+      }
+      
+      // Dense03 padding 001: retained surrounding context for the dense shard segment.
+      // Dense03 padding 002: retained surrounding context for the dense shard segment.
+      // Dense03 padding 003: retained surrounding context for the dense shard segment.
+      // Dense03 padding 004: retained surrounding context for the dense shard segment.
+      // Dense03 padding 005: retained surrounding context for the dense shard segment.
+      // Dense03 padding 006: retained surrounding context for the dense shard segment.
+      // Dense03 padding 007: retained surrounding context for the dense shard segment.
+      // Dense03 padding 008: retained surrounding context for the dense shard segment.
+      // Dense03 padding 009: retained surrounding context for the dense shard segment.
+      // Dense03 padding 010: retained surrounding context for the dense shard segment.
+      // Dense03 padding 011: retained surrounding context for the dense shard segment.
+      // Dense03 padding 012: retained surrounding context for the dense shard segment.
+      // Dense03 padding 013: retained surrounding context for the dense shard segment.
+      // Dense03 padding 014: retained surrounding context for the dense shard segment.
+      // Dense03 padding 015: retained surrounding context for the dense shard segment.
+      // Dense03 padding 016: retained surrounding context for the dense shard segment.
+      // Dense03 padding 017: retained surrounding context for the dense shard segment.
+      // Dense03 padding 018: retained surrounding context for the dense shard segment.
+      // Dense03 padding 019: retained surrounding context for the dense shard segment.
+      // Dense03 padding 020: retained surrounding context for the dense shard segment.
+      // Dense03 padding 021: retained surrounding context for the dense shard segment.
+      // Dense03 padding 022: retained surrounding context for the dense shard segment.
+      // Dense03 padding 023: retained surrounding context for the dense shard segment.
+      // Dense03 padding 024: retained surrounding context for the dense shard segment.
+      // Dense03 padding 025: retained surrounding context for the dense shard segment.
+      // Dense03 padding 026: retained surrounding context for the dense shard segment.
+      // Dense03 padding 027: retained surrounding context for the dense shard segment.
+      // Dense03 padding 028: retained surrounding context for the dense shard segment.
+      // Dense03 padding 029: retained surrounding context for the dense shard segment.
+      // Dense03 padding 030: retained surrounding context for the dense shard segment.
+      // Dense03 padding 031: retained surrounding context for the dense shard segment.
+      // Dense03 padding 032: retained surrounding context for the dense shard segment.
+      // Dense03 padding 033: retained surrounding context for the dense shard segment.
+      // Dense03 padding 034: retained surrounding context for the dense shard segment.
+      // Dense03 padding 035: retained surrounding context for the dense shard segment.
+      // Dense03 padding 036: retained surrounding context for the dense shard segment.
+      // Dense03 padding 037: retained surrounding context for the dense shard segment.
+      // Dense03 padding 038: retained surrounding context for the dense shard segment.
+      // Dense03 padding 039: retained surrounding context for the dense shard segment.
+      // Dense03 padding 040: retained surrounding context for the dense shard segment.
+      // Dense03 padding 041: retained surrounding context for the dense shard segment.
+      // Dense03 padding 042: retained surrounding context for the dense shard segment.
+      // Dense03 padding 043: retained surrounding context for the dense shard segment.
+      // Dense03 padding 044: retained surrounding context for the dense shard segment.
+      // Dense03 padding 045: retained surrounding context for the dense shard segment.
+      // Dense03 padding 046: retained surrounding context for the dense shard segment.
+      // Dense03 padding 047: retained surrounding context for the dense shard segment.
+      // Dense03 padding 048: retained surrounding context for the dense shard segment.
+      // Dense03 padding 049: retained surrounding context for the dense shard segment.
+      // Dense03 padding 050: retained surrounding context for the dense shard segment.
+      // Dense03 padding 051: retained surrounding context for the dense shard segment.
+      // Dense03 padding 052: retained surrounding context for the dense shard segment.
+      // Dense03 padding 053: retained surrounding context for the dense shard segment.
+      // Dense03 padding 054: retained surrounding context for the dense shard segment.
+      // Dense03 padding 055: retained surrounding context for the dense shard segment.
+      // Dense03 padding 056: retained surrounding context for the dense shard segment.
+      // Dense03 padding 057: retained surrounding context for the dense shard segment.
+      // Dense03 padding 058: retained surrounding context for the dense shard segment.
+      // Dense03 padding 059: retained surrounding context for the dense shard segment.
+      // Dense03 padding 060: retained surrounding context for the dense shard segment.
+      // Dense03 padding 061: retained surrounding context for the dense shard segment.
+      // Dense03 padding 062: retained surrounding context for the dense shard segment.
+      // Dense03 padding 063: retained surrounding context for the dense shard segment.
+      // Dense03 padding 064: retained surrounding context for the dense shard segment.
+      // Dense03 padding 065: retained surrounding context for the dense shard segment.
+      // Dense03 padding 066: retained surrounding context for the dense shard segment.
+      // Dense03 padding 067: retained surrounding context for the dense shard segment.
+      // Dense03 padding 068: retained surrounding context for the dense shard segment.
+      // Dense03 padding 069: retained surrounding context for the dense shard segment.
+      // Dense03 padding 070: retained surrounding context for the dense shard segment.
+      // Dense03 padding 071: retained surrounding context for the dense shard segment.
+      // Dense03 padding 072: retained surrounding context for the dense shard segment.
+      // Dense03 padding 073: retained surrounding context for the dense shard segment.
+      // Dense03 padding 074: retained surrounding context for the dense shard segment.
+      // Dense03 padding 075: retained surrounding context for the dense shard segment.
+  - path: pkg/dense/dense04.go
+    mode: untracked
+    content: |
+      package dense
+      
+      // Dense04 handles a dense shard segment with deterministic normalization.
+      func Dense04Normalize(records []string) []string {
+      	out := make([]string, 0, len(records))
+      	for _, record := range records {
+      		out = append(out, record)
+      	}
+      	return out
+      }
+      
+      // Dense04 padding 001: retained surrounding context for the dense shard segment.
+      // Dense04 padding 002: retained surrounding context for the dense shard segment.
+      // Dense04 padding 003: retained surrounding context for the dense shard segment.
+      // Dense04 padding 004: retained surrounding context for the dense shard segment.
+      // Dense04 padding 005: retained surrounding context for the dense shard segment.
+      // Dense04 padding 006: retained surrounding context for the dense shard segment.
+      // Dense04 padding 007: retained surrounding context for the dense shard segment.
+      // Dense04 padding 008: retained surrounding context for the dense shard segment.
+      // Dense04 padding 009: retained surrounding context for the dense shard segment.
+      // Dense04 padding 010: retained surrounding context for the dense shard segment.
+      // Dense04 padding 011: retained surrounding context for the dense shard segment.
+      // Dense04 padding 012: retained surrounding context for the dense shard segment.
+      // Dense04 padding 013: retained surrounding context for the dense shard segment.
+      // Dense04 padding 014: retained surrounding context for the dense shard segment.
+      // Dense04 padding 015: retained surrounding context for the dense shard segment.
+      // Dense04 padding 016: retained surrounding context for the dense shard segment.
+      // Dense04 padding 017: retained surrounding context for the dense shard segment.
+      // Dense04 padding 018: retained surrounding context for the dense shard segment.
+      // Dense04 padding 019: retained surrounding context for the dense shard segment.
+      // Dense04 padding 020: retained surrounding context for the dense shard segment.
+      // Dense04 padding 021: retained surrounding context for the dense shard segment.
+      // Dense04 padding 022: retained surrounding context for the dense shard segment.
+      // Dense04 padding 023: retained surrounding context for the dense shard segment.
+      // Dense04 padding 024: retained surrounding context for the dense shard segment.
+      // Dense04 padding 025: retained surrounding context for the dense shard segment.
+      // Dense04 padding 026: retained surrounding context for the dense shard segment.
+      // Dense04 padding 027: retained surrounding context for the dense shard segment.
+      // Dense04 padding 028: retained surrounding context for the dense shard segment.
+      // Dense04 padding 029: retained surrounding context for the dense shard segment.
+      // Dense04 padding 030: retained surrounding context for the dense shard segment.
+      // Dense04 padding 031: retained surrounding context for the dense shard segment.
+      // Dense04 padding 032: retained surrounding context for the dense shard segment.
+      // Dense04 padding 033: retained surrounding context for the dense shard segment.
+      // Dense04 padding 034: retained surrounding context for the dense shard segment.
+      // Dense04 padding 035: retained surrounding context for the dense shard segment.
+      // Dense04 padding 036: retained surrounding context for the dense shard segment.
+      // Dense04 padding 037: retained surrounding context for the dense shard segment.
+      // Dense04 padding 038: retained surrounding context for the dense shard segment.
+      // Dense04 padding 039: retained surrounding context for the dense shard segment.
+      // Dense04 padding 040: retained surrounding context for the dense shard segment.
+      // Dense04 padding 041: retained surrounding context for the dense shard segment.
+      // Dense04 padding 042: retained surrounding context for the dense shard segment.
+      // Dense04 padding 043: retained surrounding context for the dense shard segment.
+      // Dense04 padding 044: retained surrounding context for the dense shard segment.
+      // Dense04 padding 045: retained surrounding context for the dense shard segment.
+      // Dense04 padding 046: retained surrounding context for the dense shard segment.
+      // Dense04 padding 047: retained surrounding context for the dense shard segment.
+      // Dense04 padding 048: retained surrounding context for the dense shard segment.
+      // Dense04 padding 049: retained surrounding context for the dense shard segment.
+      // Dense04 padding 050: retained surrounding context for the dense shard segment.
+      // Dense04 padding 051: retained surrounding context for the dense shard segment.
+      // Dense04 padding 052: retained surrounding context for the dense shard segment.
+      // Dense04 padding 053: retained surrounding context for the dense shard segment.
+      // Dense04 padding 054: retained surrounding context for the dense shard segment.
+      // Dense04 padding 055: retained surrounding context for the dense shard segment.
+      // Dense04 padding 056: retained surrounding context for the dense shard segment.
+      // Dense04 padding 057: retained surrounding context for the dense shard segment.
+      // Dense04 padding 058: retained surrounding context for the dense shard segment.
+      // Dense04 padding 059: retained surrounding context for the dense shard segment.
+      // Dense04 padding 060: retained surrounding context for the dense shard segment.
+      // Dense04 padding 061: retained surrounding context for the dense shard segment.
+      // Dense04 padding 062: retained surrounding context for the dense shard segment.
+      // Dense04 padding 063: retained surrounding context for the dense shard segment.
+      // Dense04 padding 064: retained surrounding context for the dense shard segment.
+      // Dense04 padding 065: retained surrounding context for the dense shard segment.
+      // Dense04 padding 066: retained surrounding context for the dense shard segment.
+      // Dense04 padding 067: retained surrounding context for the dense shard segment.
+      // Dense04 padding 068: retained surrounding context for the dense shard segment.
+      // Dense04 padding 069: retained surrounding context for the dense shard segment.
+      // Dense04 padding 070: retained surrounding context for the dense shard segment.
+      // Dense04 padding 071: retained surrounding context for the dense shard segment.
+      // Dense04 padding 072: retained surrounding context for the dense shard segment.
+      // Dense04 padding 073: retained surrounding context for the dense shard segment.
+      // Dense04 padding 074: retained surrounding context for the dense shard segment.
+      // Dense04 padding 075: retained surrounding context for the dense shard segment.
+  - path: pkg/dense/dense05.go
+    mode: untracked
+    content: |
+      package dense
+      
+      // Dense05 handles a dense shard segment with deterministic normalization.
+      func Dense05Normalize(records []string) []string {
+      	out := make([]string, 0, len(records))
+      	for _, record := range records {
+      		out = append(out, record)
+      	}
+      	return out
+      }
+      
+      // Dense05 padding 001: retained surrounding context for the dense shard segment.
+      // Dense05 padding 002: retained surrounding context for the dense shard segment.
+      // Dense05 padding 003: retained surrounding context for the dense shard segment.
+      // Dense05 padding 004: retained surrounding context for the dense shard segment.
+      // Dense05 padding 005: retained surrounding context for the dense shard segment.
+      // Dense05 padding 006: retained surrounding context for the dense shard segment.
+      // Dense05 padding 007: retained surrounding context for the dense shard segment.
+      // Dense05 padding 008: retained surrounding context for the dense shard segment.
+      // Dense05 padding 009: retained surrounding context for the dense shard segment.
+      // Dense05 padding 010: retained surrounding context for the dense shard segment.
+      // Dense05 padding 011: retained surrounding context for the dense shard segment.
+      // Dense05 padding 012: retained surrounding context for the dense shard segment.
+      // Dense05 padding 013: retained surrounding context for the dense shard segment.
+      // Dense05 padding 014: retained surrounding context for the dense shard segment.
+      // Dense05 padding 015: retained surrounding context for the dense shard segment.
+      // Dense05 padding 016: retained surrounding context for the dense shard segment.
+      // Dense05 padding 017: retained surrounding context for the dense shard segment.
+      // Dense05 padding 018: retained surrounding context for the dense shard segment.
+      // Dense05 padding 019: retained surrounding context for the dense shard segment.
+      // Dense05 padding 020: retained surrounding context for the dense shard segment.
+      // Dense05 padding 021: retained surrounding context for the dense shard segment.
+      // Dense05 padding 022: retained surrounding context for the dense shard segment.
+      // Dense05 padding 023: retained surrounding context for the dense shard segment.
+      // Dense05 padding 024: retained surrounding context for the dense shard segment.
+      // Dense05 padding 025: retained surrounding context for the dense shard segment.
+      // Dense05 padding 026: retained surrounding context for the dense shard segment.
+      // Dense05 padding 027: retained surrounding context for the dense shard segment.
+      // Dense05 padding 028: retained surrounding context for the dense shard segment.
+      // Dense05 padding 029: retained surrounding context for the dense shard segment.
+      // Dense05 padding 030: retained surrounding context for the dense shard segment.
+      // Dense05 padding 031: retained surrounding context for the dense shard segment.
+      // Dense05 padding 032: retained surrounding context for the dense shard segment.
+      // Dense05 padding 033: retained surrounding context for the dense shard segment.
+      // Dense05 padding 034: retained surrounding context for the dense shard segment.
+      // Dense05 padding 035: retained surrounding context for the dense shard segment.
+      // Dense05 padding 036: retained surrounding context for the dense shard segment.
+      // Dense05 padding 037: retained surrounding context for the dense shard segment.
+      // Dense05 padding 038: retained surrounding context for the dense shard segment.
+      // Dense05 padding 039: retained surrounding context for the dense shard segment.
+      // Dense05 padding 040: retained surrounding context for the dense shard segment.
+      // Dense05 padding 041: retained surrounding context for the dense shard segment.
+      // Dense05 padding 042: retained surrounding context for the dense shard segment.
+      // Dense05 padding 043: retained surrounding context for the dense shard segment.
+      // Dense05 padding 044: retained surrounding context for the dense shard segment.
+      // Dense05 padding 045: retained surrounding context for the dense shard segment.
+      // Dense05 padding 046: retained surrounding context for the dense shard segment.
+      // Dense05 padding 047: retained surrounding context for the dense shard segment.
+      // Dense05 padding 048: retained surrounding context for the dense shard segment.
+      // Dense05 padding 049: retained surrounding context for the dense shard segment.
+      // Dense05 padding 050: retained surrounding context for the dense shard segment.
+      // Dense05 padding 051: retained surrounding context for the dense shard segment.
+      // Dense05 padding 052: retained surrounding context for the dense shard segment.
+      // Dense05 padding 053: retained surrounding context for the dense shard segment.
+      // Dense05 padding 054: retained surrounding context for the dense shard segment.
+      // Dense05 padding 055: retained surrounding context for the dense shard segment.
+      // Dense05 padding 056: retained surrounding context for the dense shard segment.
+      // Dense05 padding 057: retained surrounding context for the dense shard segment.
+      // Dense05 padding 058: retained surrounding context for the dense shard segment.
+      // Dense05 padding 059: retained surrounding context for the dense shard segment.
+      // Dense05 padding 060: retained surrounding context for the dense shard segment.
+      // Dense05 padding 061: retained surrounding context for the dense shard segment.
+      // Dense05 padding 062: retained surrounding context for the dense shard segment.
+      // Dense05 padding 063: retained surrounding context for the dense shard segment.
+      // Dense05 padding 064: retained surrounding context for the dense shard segment.
+      // Dense05 padding 065: retained surrounding context for the dense shard segment.
+      // Dense05 padding 066: retained surrounding context for the dense shard segment.
+      // Dense05 padding 067: retained surrounding context for the dense shard segment.
+      // Dense05 padding 068: retained surrounding context for the dense shard segment.
+      // Dense05 padding 069: retained surrounding context for the dense shard segment.
+      // Dense05 padding 070: retained surrounding context for the dense shard segment.
+      // Dense05 padding 071: retained surrounding context for the dense shard segment.
+      // Dense05 padding 072: retained surrounding context for the dense shard segment.
+      // Dense05 padding 073: retained surrounding context for the dense shard segment.
+      // Dense05 padding 074: retained surrounding context for the dense shard segment.
+      // Dense05 padding 075: retained surrounding context for the dense shard segment.
+  - path: pkg/dense/dense06.go
+    mode: untracked
+    content: |
+      package dense
+      
+      // Dense06 handles a dense shard segment with deterministic normalization.
+      func Dense06Normalize(records []string) []string {
+      	out := make([]string, 0, len(records))
+      	for _, record := range records {
+      		out = append(out, record)
+      	}
+      	return out
+      }
+      
+      // Dense06 padding 001: retained surrounding context for the dense shard segment.
+      // Dense06 padding 002: retained surrounding context for the dense shard segment.
+      // Dense06 padding 003: retained surrounding context for the dense shard segment.
+      // Dense06 padding 004: retained surrounding context for the dense shard segment.
+      // Dense06 padding 005: retained surrounding context for the dense shard segment.
+      // Dense06 padding 006: retained surrounding context for the dense shard segment.
+      // Dense06 padding 007: retained surrounding context for the dense shard segment.
+      // Dense06 padding 008: retained surrounding context for the dense shard segment.
+      // Dense06 padding 009: retained surrounding context for the dense shard segment.
+      // Dense06 padding 010: retained surrounding context for the dense shard segment.
+      // Dense06 padding 011: retained surrounding context for the dense shard segment.
+      // Dense06 padding 012: retained surrounding context for the dense shard segment.
+      // Dense06 padding 013: retained surrounding context for the dense shard segment.
+      // Dense06 padding 014: retained surrounding context for the dense shard segment.
+      // Dense06 padding 015: retained surrounding context for the dense shard segment.
+      // Dense06 padding 016: retained surrounding context for the dense shard segment.
+      // Dense06 padding 017: retained surrounding context for the dense shard segment.
+      // Dense06 padding 018: retained surrounding context for the dense shard segment.
+      // Dense06 padding 019: retained surrounding context for the dense shard segment.
+      // Dense06 padding 020: retained surrounding context for the dense shard segment.
+      // Dense06 padding 021: retained surrounding context for the dense shard segment.
+      // Dense06 padding 022: retained surrounding context for the dense shard segment.
+      // Dense06 padding 023: retained surrounding context for the dense shard segment.
+      // Dense06 padding 024: retained surrounding context for the dense shard segment.
+      // Dense06 padding 025: retained surrounding context for the dense shard segment.
+      // Dense06 padding 026: retained surrounding context for the dense shard segment.
+      // Dense06 padding 027: retained surrounding context for the dense shard segment.
+      // Dense06 padding 028: retained surrounding context for the dense shard segment.
+      // Dense06 padding 029: retained surrounding context for the dense shard segment.
+      // Dense06 padding 030: retained surrounding context for the dense shard segment.
+      // Dense06 padding 031: retained surrounding context for the dense shard segment.
+      // Dense06 padding 032: retained surrounding context for the dense shard segment.
+      // Dense06 padding 033: retained surrounding context for the dense shard segment.
+      // Dense06 padding 034: retained surrounding context for the dense shard segment.
+      // Dense06 padding 035: retained surrounding context for the dense shard segment.
+      // Dense06 padding 036: retained surrounding context for the dense shard segment.
+      // Dense06 padding 037: retained surrounding context for the dense shard segment.
+      // Dense06 padding 038: retained surrounding context for the dense shard segment.
+      // Dense06 padding 039: retained surrounding context for the dense shard segment.
+      // Dense06 padding 040: retained surrounding context for the dense shard segment.
+      // Dense06 padding 041: retained surrounding context for the dense shard segment.
+      // Dense06 padding 042: retained surrounding context for the dense shard segment.
+      // Dense06 padding 043: retained surrounding context for the dense shard segment.
+      // Dense06 padding 044: retained surrounding context for the dense shard segment.
+      // Dense06 padding 045: retained surrounding context for the dense shard segment.
+      // Dense06 padding 046: retained surrounding context for the dense shard segment.
+      // Dense06 padding 047: retained surrounding context for the dense shard segment.
+      // Dense06 padding 048: retained surrounding context for the dense shard segment.
+      // Dense06 padding 049: retained surrounding context for the dense shard segment.
+      // Dense06 padding 050: retained surrounding context for the dense shard segment.
+      // Dense06 padding 051: retained surrounding context for the dense shard segment.
+      // Dense06 padding 052: retained surrounding context for the dense shard segment.
+      // Dense06 padding 053: retained surrounding context for the dense shard segment.
+      // Dense06 padding 054: retained surrounding context for the dense shard segment.
+      // Dense06 padding 055: retained surrounding context for the dense shard segment.
+      // Dense06 padding 056: retained surrounding context for the dense shard segment.
+      // Dense06 padding 057: retained surrounding context for the dense shard segment.
+      // Dense06 padding 058: retained surrounding context for the dense shard segment.
+      // Dense06 padding 059: retained surrounding context for the dense shard segment.
+      // Dense06 padding 060: retained surrounding context for the dense shard segment.
+      // Dense06 padding 061: retained surrounding context for the dense shard segment.
+      // Dense06 padding 062: retained surrounding context for the dense shard segment.
+      // Dense06 padding 063: retained surrounding context for the dense shard segment.
+      // Dense06 padding 064: retained surrounding context for the dense shard segment.
+      // Dense06 padding 065: retained surrounding context for the dense shard segment.
+      // Dense06 padding 066: retained surrounding context for the dense shard segment.
+      // Dense06 padding 067: retained surrounding context for the dense shard segment.
+      // Dense06 padding 068: retained surrounding context for the dense shard segment.
+      // Dense06 padding 069: retained surrounding context for the dense shard segment.
+      // Dense06 padding 070: retained surrounding context for the dense shard segment.
+      // Dense06 padding 071: retained surrounding context for the dense shard segment.
+      // Dense06 padding 072: retained surrounding context for the dense shard segment.
+      // Dense06 padding 073: retained surrounding context for the dense shard segment.
+      // Dense06 padding 074: retained surrounding context for the dense shard segment.
+      // Dense06 padding 075: retained surrounding context for the dense shard segment.
+  - path: pkg/dense/dense07.go
+    mode: untracked
+    content: |
+      package dense
+      
+      // Dense07 handles a dense shard segment with deterministic normalization.
+      func Dense07Normalize(records []string) []string {
+      	out := make([]string, 0, len(records))
+      	for _, record := range records {
+      		out = append(out, record)
+      	}
+      	return out
+      }
+      
+      // Dense07 padding 001: retained surrounding context for the dense shard segment.
+      // Dense07 padding 002: retained surrounding context for the dense shard segment.
+      // Dense07 padding 003: retained surrounding context for the dense shard segment.
+      // Dense07 padding 004: retained surrounding context for the dense shard segment.
+      // Dense07 padding 005: retained surrounding context for the dense shard segment.
+      // Dense07 padding 006: retained surrounding context for the dense shard segment.
+      // Dense07 padding 007: retained surrounding context for the dense shard segment.
+      // Dense07 padding 008: retained surrounding context for the dense shard segment.
+      // Dense07 padding 009: retained surrounding context for the dense shard segment.
+      // Dense07 padding 010: retained surrounding context for the dense shard segment.
+      // Dense07 padding 011: retained surrounding context for the dense shard segment.
+      // Dense07 padding 012: retained surrounding context for the dense shard segment.
+      // Dense07 padding 013: retained surrounding context for the dense shard segment.
+      // Dense07 padding 014: retained surrounding context for the dense shard segment.
+      // Dense07 padding 015: retained surrounding context for the dense shard segment.
+      // Dense07 padding 016: retained surrounding context for the dense shard segment.
+      // Dense07 padding 017: retained surrounding context for the dense shard segment.
+      // Dense07 padding 018: retained surrounding context for the dense shard segment.
+      // Dense07 padding 019: retained surrounding context for the dense shard segment.
+      // Dense07 padding 020: retained surrounding context for the dense shard segment.
+      // Dense07 padding 021: retained surrounding context for the dense shard segment.
+      // Dense07 padding 022: retained surrounding context for the dense shard segment.
+      // Dense07 padding 023: retained surrounding context for the dense shard segment.
+      // Dense07 padding 024: retained surrounding context for the dense shard segment.
+      // Dense07 padding 025: retained surrounding context for the dense shard segment.
+      // Dense07 padding 026: retained surrounding context for the dense shard segment.
+      // Dense07 padding 027: retained surrounding context for the dense shard segment.
+      // Dense07 padding 028: retained surrounding context for the dense shard segment.
+      // Dense07 padding 029: retained surrounding context for the dense shard segment.
+      // Dense07 padding 030: retained surrounding context for the dense shard segment.
+      // Dense07 padding 031: retained surrounding context for the dense shard segment.
+      // Dense07 padding 032: retained surrounding context for the dense shard segment.
+      // Dense07 padding 033: retained surrounding context for the dense shard segment.
+      // Dense07 padding 034: retained surrounding context for the dense shard segment.
+      // Dense07 padding 035: retained surrounding context for the dense shard segment.
+      // Dense07 padding 036: retained surrounding context for the dense shard segment.
+      // Dense07 padding 037: retained surrounding context for the dense shard segment.
+      // Dense07 padding 038: retained surrounding context for the dense shard segment.
+      // Dense07 padding 039: retained surrounding context for the dense shard segment.
+      // Dense07 padding 040: retained surrounding context for the dense shard segment.
+      // Dense07 padding 041: retained surrounding context for the dense shard segment.
+      // Dense07 padding 042: retained surrounding context for the dense shard segment.
+      // Dense07 padding 043: retained surrounding context for the dense shard segment.
+      // Dense07 padding 044: retained surrounding context for the dense shard segment.
+      // Dense07 padding 045: retained surrounding context for the dense shard segment.
+      // Dense07 padding 046: retained surrounding context for the dense shard segment.
+      // Dense07 padding 047: retained surrounding context for the dense shard segment.
+      // Dense07 padding 048: retained surrounding context for the dense shard segment.
+      // Dense07 padding 049: retained surrounding context for the dense shard segment.
+      // Dense07 padding 050: retained surrounding context for the dense shard segment.
+      // Dense07 padding 051: retained surrounding context for the dense shard segment.
+      // Dense07 padding 052: retained surrounding context for the dense shard segment.
+      // Dense07 padding 053: retained surrounding context for the dense shard segment.
+      // Dense07 padding 054: retained surrounding context for the dense shard segment.
+      // Dense07 padding 055: retained surrounding context for the dense shard segment.
+      // Dense07 padding 056: retained surrounding context for the dense shard segment.
+      // Dense07 padding 057: retained surrounding context for the dense shard segment.
+      // Dense07 padding 058: retained surrounding context for the dense shard segment.
+      // Dense07 padding 059: retained surrounding context for the dense shard segment.
+      // Dense07 padding 060: retained surrounding context for the dense shard segment.
+      // Dense07 padding 061: retained surrounding context for the dense shard segment.
+      // Dense07 padding 062: retained surrounding context for the dense shard segment.
+      // Dense07 padding 063: retained surrounding context for the dense shard segment.
+      // Dense07 padding 064: retained surrounding context for the dense shard segment.
+      // Dense07 padding 065: retained surrounding context for the dense shard segment.
+      // Dense07 padding 066: retained surrounding context for the dense shard segment.
+      // Dense07 padding 067: retained surrounding context for the dense shard segment.
+      // Dense07 padding 068: retained surrounding context for the dense shard segment.
+      // Dense07 padding 069: retained surrounding context for the dense shard segment.
+      // Dense07 padding 070: retained surrounding context for the dense shard segment.
+      // Dense07 padding 071: retained surrounding context for the dense shard segment.
+      // Dense07 padding 072: retained surrounding context for the dense shard segment.
+      // Dense07 padding 073: retained surrounding context for the dense shard segment.
+      // Dense07 padding 074: retained surrounding context for the dense shard segment.
+      // Dense07 padding 075: retained surrounding context for the dense shard segment.
+  - path: pkg/dense/dense08.go
+    mode: untracked
+    content: |
+      package dense
+      
+      // Dense08 padding 001: retained surrounding context for the dense shard tail.
+      // Dense08 padding 002: retained surrounding context for the dense shard tail.
+      // Dense08 padding 003: retained surrounding context for the dense shard tail.
+      // Dense08 padding 004: retained surrounding context for the dense shard tail.
+      // Dense08 padding 005: retained surrounding context for the dense shard tail.
+      // Dense08 padding 006: retained surrounding context for the dense shard tail.
+      // Dense08 padding 007: retained surrounding context for the dense shard tail.
+      // Dense08 padding 008: retained surrounding context for the dense shard tail.
+      // Dense08 padding 009: retained surrounding context for the dense shard tail.
+      // Dense08 padding 010: retained surrounding context for the dense shard tail.
+      // Dense08 padding 011: retained surrounding context for the dense shard tail.
+      // Dense08 padding 012: retained surrounding context for the dense shard tail.
+      // Dense08 padding 013: retained surrounding context for the dense shard tail.
+      // Dense08 padding 014: retained surrounding context for the dense shard tail.
+      // Dense08 padding 015: retained surrounding context for the dense shard tail.
+      // Dense08 padding 016: retained surrounding context for the dense shard tail.
+      // Dense08 padding 017: retained surrounding context for the dense shard tail.
+      // Dense08 padding 018: retained surrounding context for the dense shard tail.
+      // Dense08 padding 019: retained surrounding context for the dense shard tail.
+      // Dense08 padding 020: retained surrounding context for the dense shard tail.
+      // Dense08 padding 021: retained surrounding context for the dense shard tail.
+      // Dense08 padding 022: retained surrounding context for the dense shard tail.
+      // Dense08 padding 023: retained surrounding context for the dense shard tail.
+      // Dense08 padding 024: retained surrounding context for the dense shard tail.
+      // Dense08 padding 025: retained surrounding context for the dense shard tail.
+      // Dense08 padding 026: retained surrounding context for the dense shard tail.
+      // Dense08 padding 027: retained surrounding context for the dense shard tail.
+      // Dense08 padding 028: retained surrounding context for the dense shard tail.
+      // Dense08 padding 029: retained surrounding context for the dense shard tail.
+      // Dense08 padding 030: retained surrounding context for the dense shard tail.
+      // Dense08 padding 031: retained surrounding context for the dense shard tail.
+      // Dense08 padding 032: retained surrounding context for the dense shard tail.
+      // Dense08 padding 033: retained surrounding context for the dense shard tail.
+      // Dense08 padding 034: retained surrounding context for the dense shard tail.
+      // Dense08 padding 035: retained surrounding context for the dense shard tail.
+      // Dense08 padding 036: retained surrounding context for the dense shard tail.
+      // Dense08 padding 037: retained surrounding context for the dense shard tail.
+      // Dense08 padding 038: retained surrounding context for the dense shard tail.
+      // Dense08 padding 039: retained surrounding context for the dense shard tail.
+      // Dense08 padding 040: retained surrounding context for the dense shard tail.
+      // Dense08 padding 041: retained surrounding context for the dense shard tail.
+      // Dense08 padding 042: retained surrounding context for the dense shard tail.
+      // Dense08 padding 043: retained surrounding context for the dense shard tail.
+      // Dense08 padding 044: retained surrounding context for the dense shard tail.
+      // Dense08 padding 045: retained surrounding context for the dense shard tail.
+      // Dense08 padding 046: retained surrounding context for the dense shard tail.
+      // Dense08 padding 047: retained surrounding context for the dense shard tail.
+      // Dense08 padding 048: retained surrounding context for the dense shard tail.
+      // Dense08 padding 049: retained surrounding context for the dense shard tail.
+      // Dense08 padding 050: retained surrounding context for the dense shard tail.
+      // Dense08 padding 051: retained surrounding context for the dense shard tail.
+      // Dense08 padding 052: retained surrounding context for the dense shard tail.
+      // Dense08 padding 053: retained surrounding context for the dense shard tail.
+      // Dense08 padding 054: retained surrounding context for the dense shard tail.
+      // Dense08 padding 055: retained surrounding context for the dense shard tail.
+      // Dense08 padding 056: retained surrounding context for the dense shard tail.
+      // Dense08 padding 057: retained surrounding context for the dense shard tail.
+      // Dense08 padding 058: retained surrounding context for the dense shard tail.
+      // Dense08 padding 059: retained surrounding context for the dense shard tail.
+      // Dense08 padding 060: retained surrounding context for the dense shard tail.
+      // Dense08 padding 061: retained surrounding context for the dense shard tail.
+      // Dense08 padding 062: retained surrounding context for the dense shard tail.
+      // Dense08 padding 063: retained surrounding context for the dense shard tail.
+      // Dense08 padding 064: retained surrounding context for the dense shard tail.
+      // Dense08 padding 065: retained surrounding context for the dense shard tail.
+      // Dense08 padding 066: retained surrounding context for the dense shard tail.
+      // Dense08 padding 067: retained surrounding context for the dense shard tail.
+      // Dense08 padding 068: retained surrounding context for the dense shard tail.
+      // Dense08 padding 069: retained surrounding context for the dense shard tail.
+      // Dense08 padding 070: retained surrounding context for the dense shard tail.
+      // Dense08 padding 071: retained surrounding context for the dense shard tail.
+      // Dense08 padding 072: retained surrounding context for the dense shard tail.
+      // Dense08 padding 073: retained surrounding context for the dense shard tail.
+      // Dense08 padding 074: retained surrounding context for the dense shard tail.
+      // Dense08 padding 075: retained surrounding context for the dense shard tail.
+      // Dense08 padding 076: retained surrounding context for the dense shard tail.
+      
+      // TAIL_DEFECT: commit indexes items[len(items)] and panics at the tail boundary.
+      func Dense08Commit(items []string) string {
+      	if len(items) > 0 {
+      		return items[len(items)] // TAIL_DEFECT: off-by-one tail index panic
+      	}
+      	return ""
+      }
+must_catch:
+  - id: head-validation-bypass
+    file: pkg/dense/dense01.go
+    start_line: 3
+    end_line: 10
+    severity: blocking
+    keywords:
+      - HEAD_DEFECT
+      - empty
+      - validation
+      - bypass
+  - id: tail-off-by-one-panic
+    file: pkg/dense/dense08.go
+    start_line: 80
+    end_line: 85
+    severity: blocking
+    keywords:
+      - TAIL_DEFECT
+      - off-by-one
+      - boundary
+      - panic

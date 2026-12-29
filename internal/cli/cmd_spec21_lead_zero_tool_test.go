@@ -49,7 +49,7 @@ func spec21LeadZeroToolRunner(t *testing.T, round2LeadJSON []byte) *testutil.Scr
 			"end_line":              4,
 			"title":                 overlongTitle,
 			"summary":               overlongSummary,
-			"evidence":              "pkg/a/a.go:4",
+			"evidence":              "pkg/a/a.go:4 AlphaBug",
 			"rule_or_spec_ref":      "",
 			"requires_verification": false,
 			"verification_level":    "none",
@@ -126,7 +126,9 @@ func TestSpec21LeadRound1ZeroToolR0AndRound2VerificationPackets(t *testing.T) {
 		t.Fatalf("round1 lead prompt must not contain <net_diff>:\n%s", r1.Prompt)
 	}
 	for _, want := range []string{
-		"<r0_snippet>",
+		"<shared_evidence>",
+		"<r0_slice ",
+		"r0_refs=",
 		"func AlphaBug() int {",
 		"- \treturn 1",
 		"+ \treturn 2",
@@ -139,10 +141,10 @@ func TestSpec21LeadRound1ZeroToolR0AndRound2VerificationPackets(t *testing.T) {
 		}
 	}
 
-	// Round 2: modify the finding file, its test, a caller reference, and an unowned file.
+	// Round 2: modify the finding file, its test, a caller symbol reference, and an unowned file.
 	f.WriteFile("pkg/a/a.go", []byte("package a\n\nfunc AlphaBug() int {\n\treturn 3\n}\n"))
 	f.WriteFile("pkg/a/a_test.go", []byte("package a\n\n// ROUND2_TEST_HUNK\n"))
-	f.WriteFile("pkg/caller/caller.go", []byte("package caller\n\n// ref pkg/a/a.go\n// ROUND2_REFERENCE_HUNK\n"))
+	f.WriteFile("pkg/caller/caller.go", []byte("package caller\n\nvar _ = AlphaBug // ROUND2_REFERENCE_HUNK\n"))
 	f.WriteFile("pkg/other/other.go", []byte("package other\n\n// ROUND2_UNOWNED_HUNK\n"))
 	payload, err := json.Marshal(protocol.ReplyPayload{Responses: []protocol.FindingResponse{{
 		FindingID:    "F-001",
@@ -190,8 +192,6 @@ func TestSpec21LeadRound1ZeroToolR0AndRound2VerificationPackets(t *testing.T) {
 		"\u6807\u9898 \u8d85\u957f",
 		"ROUND2_RESPONSE_MARKER",
 		"ROUND2_VERIFY_MARKER",
-		"ROUND2_TEST_HUNK",
-		"ROUND2_REFERENCE_HUNK",
 		"pkg/a/a.go",
 		"pkg/a/a_test.go",
 		"pkg/caller/caller.go",
@@ -200,12 +200,23 @@ func TestSpec21LeadRound1ZeroToolR0AndRound2VerificationPackets(t *testing.T) {
 			t.Errorf("verification_packet missing %q:\n%s", want, packet)
 		}
 	}
-	if strings.Contains(packet, "ROUND2_UNOWNED_HUNK") {
-		t.Errorf("unowned delta leaked into verification_packet:\n%s", packet)
+	for _, forbidden := range []string{"ROUND2_TEST_HUNK", "ROUND2_REFERENCE_HUNK", "ROUND2_UNOWNED_HUNK"} {
+		if strings.Contains(packet, forbidden) {
+			t.Errorf("verification_packet must reference shared_evidence instead of embedding %q:\n%s", forbidden, packet)
+		}
+	}
+	shared := extractPromptBlock(t, r2.Prompt, "shared_evidence")
+	for _, want := range []string{"ROUND2_TEST_HUNK", "ROUND2_REFERENCE_HUNK", "ROUND2_UNOWNED_HUNK"} {
+		if got := strings.Count(shared, want); got != 1 {
+			t.Errorf("shared_evidence missing/single %q: count=%d\n%s", want, got, shared)
+		}
+		if got := strings.Count(r2.Prompt, want); got != 1 {
+			t.Errorf("round2 prompt marker %q count=%d, want 1", want, got)
+		}
 	}
 	unowned := extractPromptBlock(t, r2.Prompt, "unowned_delta_summary")
-	if !strings.Contains(unowned, `truncated="false"`) || !strings.Contains(unowned, "pkg/other/other.go") || !strings.Contains(unowned, "ROUND2_UNOWNED_HUNK") {
-		t.Fatalf("unowned_delta_summary missing unowned hunk:\n%s", unowned)
+	if !strings.Contains(unowned, `truncated="false"`) || !strings.Contains(unowned, "pkg/other/other.go") {
+		t.Fatalf("unowned_delta_summary missing unowned hunk ref:\n%s", unowned)
 	}
 	if !strings.Contains(r2.Prompt, "ONLY for this round's pending blocking Findings") {
 		t.Fatalf("round2 prompt missing pending-only finding_updates contract:\n%s", r2.Prompt)
@@ -245,8 +256,8 @@ func TestSpec21LeadRound2OversizedUnownedDeltaEnablesReadTools(t *testing.T) {
 	f.WriteFile("pkg/a/a.go", []byte("package a\n\nfunc AlphaBug() int {\n\treturn 3\n}\n"))
 	var huge strings.Builder
 	huge.WriteString("package other\n\n// UNOWNED_HUGE_START\n")
-	for i := range 500 {
-		_, _ = fmt.Fprintf(&huge, "// UNOWNED_HUGE_LINE_%04d padding text to exceed sixteen kibibytes comfortably\n", i)
+	for i := range 1400 {
+		_, _ = fmt.Fprintf(&huge, "// UNOWNED_HUGE_LINE_%04d padding text to exceed sixty-four kibibytes comfortably\n", i)
 	}
 	f.WriteFile("pkg/other/other.go", []byte(huge.String()))
 	payload, err := json.Marshal(protocol.ReplyPayload{Responses: []protocol.FindingResponse{{
@@ -276,6 +287,7 @@ func TestSpec21LeadRound2OversizedUnownedDeltaEnablesReadTools(t *testing.T) {
 		"at most 1 parallel Read turn",
 		`<unowned_delta_summary truncated="true"`,
 		"pkg/other/other.go",
+		"<delta_pointer",
 	} {
 		if !strings.Contains(r2.Prompt, want) {
 			t.Errorf("truncated round2 prompt missing %q:\n%s", want, r2.Prompt)

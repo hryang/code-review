@@ -2,6 +2,8 @@
 
 **Status:** ready-for-agent
 
+> **Refined by [Spec 22](../22-reasoning-tiering-compiled-packing-and-evidence-normalization/spec.md)：** 正式启动 `Stage D` 收窄，`architecture` 提示词聚焦 `>= 2` 包依赖拓扑、`T0` 设计规范与 `T1` 实现契约失配及跨轮持久化状态生命周期演进，单包/单跳实现缺陷交由 `correctness`（依托全仓 `R1`）；波次检查点 `prompt_schema_version` 递增至 `3`。
+
 ## Problem Statement
 
 当前 `cr` 内置的 6 路 **Review Lens** 覆盖了需求实现一致性（`spec`）、规范与局部 Fowler 异味（`standards`）、局部生产 Bug（`correctness`）、局部精简 YAGNI（`simplification`）、窄作用域运行证伪（`verification`）与数据流安全（`security`），但仍存在两类系统性盲区：
@@ -29,7 +31,7 @@
 
 - **目录无关四信号确定性激活器（`ShouldActivateArchitecture`）**：
   - 优先尊重显式配置：`enabled == false` 直接跳过；`always == true` 无条件激活；否则执行纯确定性 `< 5ms` 信号扫描（零子进程、零大模型）：
-    1. **`design_doc_change`**：当**本轮 Diff 新增或修改的文件**命中 `ResolvedSpecPath` / `SpecPaths`（仅历史存在但本轮未改动的设计文档不触发）；或任意非排除说明文档（排除 `README.md`、`CHANGELOG.md`、`LICENSE*`、`CONTRIBUTING.md` 等，复用 [spec.go](../../../internal/reviewer/spec.go) 排除名单）包含设计结构标记（如 `Problem Statement`、`Considered Options`、`Out of Scope`、`Implementation Decisions`、`Decision`、`Invariant`、`Schema`、`ADR-`、```` ```mermaid ````、`status: accepted`、`status: proposed`），**即便仅修改 1 行核心不变量也立即激活**；或任意非 `CHANGELOG.md` / `LICENSE*` 文档净增删 `>= 25` 行。
+    1. **`design_doc_change`**：当**本轮 Diff 新增或修改的文件**命中 `ResolvedSpecPath` / `SpecPaths`（仅历史存在但本轮未改动的设计文档不触发）；或任意非排除说明文档（排除 `README.md`、`CHANGELOG.md`、`LICENSE*`、`CONTRIBUTING.md` 等，复用 [internal/reviewer](../../../internal/reviewer) 包的 `spec` 排除名单）包含设计结构标记（如 `Problem Statement`、`Considered Options`、`Out of Scope`、`Implementation Decisions`、`Decision`、`Invariant`、`Schema`、`ADR-`、```` ```mermaid ````、`status: accepted`、`status: proposed`），**即便仅修改 1 行核心不变量也立即激活**；或任意非 `CHANGELOG.md` / `LICENSE*` 文档净增删 `>= 25` 行。
     2. **`topology_or_manifest_change`**：新增/删除/重命名了包或模块目录；修改了依赖、构建或容器清单（`go.mod`、`package.json`、`Cargo.toml`、`pyproject.toml`、`Dockerfile` 等）；或变更跨越 **`>= 3` 个不同源码包/目录**。
     3. **`contract_or_boundary_change`**：变更 Diff 的新增/修改行触及公开接口或协议定义（如 `interface `、`message `、`service `、`CREATE TABLE`/`ALTER TABLE`、OpenAPI/Proto 定义、结构体序列化标签 `json:`/`yaml:`/`db:`、CLI flag 注册）或核心边界原语（如 `sync.`、`Lock`、`Setpgid`、`os.OpenRoot`、`os.Rename`）。
     4. **`substantial_code_rewrite`**：非测试、非文档生产代码合计增删 `>= 80` 行（封堵单文件重写核心状态机的漏激活漏洞）。
@@ -40,11 +42,11 @@
 - **`internal/lens/vendored/architecture/` 内置资产契约（对齐既有伴生原则目录模式）**：
   - `SKILL.md`：轻量无头只读评审执行契约（零交互提问、零私有脚本、不重复粘贴方法论全文），负责声明 `<cr_context>` 输入用法、引导模型读取通过 `--add-dir` 挂载的伴生原则 `principle-four-plane-falsification/SKILL.md`，并规定 `[P1..P4]` 反例证伪链输出格式。
   - `principle-four-plane-falsification/SKILL.md`（经 `--add-dir` 只读挂载并随 `go:embed` 打包进单二进制）：顶部保留标准 YAML Frontmatter（`name: principle-four-plane-falsification`、`disable-model-invocation: true`），**Markdown 正文与 [docs/agents/architecture-falsification.md](../../agents/architecture-falsification.md) 保持 100% 字节一致**，作为该原则在外部业务仓库运行时的随身权威副本。
-  - **同源防漂移门禁（Single-Source Parity Test）**：在 `internal/lens` 新增单测（对齐 `internal/skill/skill_test.go` 校验 `skills/cr/SKILL.md` 与 `internal/skill/stub.go` 的既有先例），剥离伴生 `SKILL.md` 的 YAML Frontmatter 后断言其正文与 `docs/agents/architecture-falsification.md` 逐字节相等。
+  - **同源防漂移门禁（Single-Source Parity Test）**：在 `internal/lens` 新增单测（对齐 `internal/skill` 包的既有单测校验 `skills/cr/SKILL.md` 与 stub 的先例），剥离伴生 `SKILL.md` 的 YAML Frontmatter 后断言其正文与 `docs/agents/architecture-falsification.md` 逐字节相等。
   - 随 `manifest.json` 登记为本仓原创（`MIT`）内置基线快照，受 `cr doctor` 零警告校验。
 
 - **伴生资产交付缺陷修复与二进制内联注入（Companion Asset Delivery Bug Fix）**：
-  - 修复既有缺陷：`MaterializeAssets` 虽将 `assetDirs` 传给了 `Runner` `--add-dir`（`ReadOnlyDirs`），但 `BuildLensPrompt`（[context.go](../../../internal/reviewer/context.go)）与 `buildVerificationPrompt`（[executor.go](../../../internal/verify/executor.go)）均未在 `<cr_context>` 中为默认 `vendored` 透镜暴露 `asset_dirs`，导致 `codex` 等 Runner 无法得知物化后的 `checklist.md`、`references/` 所在路径。
+  - 修复既有缺陷：`MaterializeAssets` 虽将 `assetDirs` 传给了 `Runner` `--add-dir`（`ReadOnlyDirs`），但 `BuildLensPrompt`（[internal/reviewer](../../../internal/reviewer)）与 `buildVerificationPrompt`（[internal/verify](../../../internal/verify)）均未在 `<cr_context>` 中为默认 `vendored` 透镜暴露 `asset_dirs`，导致 `codex` 等 Runner 无法得知物化后的 `checklist.md`、`references/` 所在路径。
   - 统一内联注入机制：在 `ResolvedLens` 中新增 `CompanionSkills []CompanionSkill`，自动从嵌入式 `vendoredFS`（或外部 `CompanionDirs`）加载轻量必读伴生原则 `SKILL.md`（`architecture/principle-four-plane-falsification/SKILL.md`、`verification/principle-prove-it-works/SKILL.md`、`simplification/ponytail/SKILL.md`），并在 `BuildLensPrompt` 与 `buildVerificationPrompt` 中渲染于 `</cr_lens_instructions>` 之后、`<cr_execution_override>` 之前的 `<cr_companion_principles>` 块内，实现 0 额外 `read_file` 轮次与 100% 必达交付。
 
 - **专属 `<cr_context>` 载荷**：

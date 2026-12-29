@@ -15,6 +15,7 @@ func TestReasoningEffortScheduledForRound1LensesLeadAndVerification(t *testing.T
 	f.WriteFile("internal/auth/token.go", []byte("package auth\n\nfunc Valid(t string) bool { return t != \"\" }\n"))
 	f.WriteFile("rfcs/auth.md", []byte("# Auth Spec\nValidate tokens.\n"))
 	f.CommitAll("add auth token")
+	f.WriteFile("internal/auth/token.go", []byte("package auth\n\nfunc Valid(t string, strict bool) bool { return t != \"\" }\n"))
 
 	cfg := config.Default()
 	arch := cfg.Lenses[config.LensIDArchitecture]
@@ -36,7 +37,7 @@ func TestReasoningEffortScheduledForRound1LensesLeadAndVerification(t *testing.T
 		VerificationRunner: verifyExec,
 		CacheRoot:          filepath.Join(t.TempDir(), "cache"),
 	})
-	netDiff := "diff --git a/internal/auth/token.go b/internal/auth/token.go\n--- a/internal/auth/token.go\n+++ b/internal/auth/token.go\n@@ -1,3 +1,5 @@\n package auth\n \n+// Valid reports whether t is non-empty.\n func Valid(t string) bool { return t != \"\" }\n"
+	netDiff := "diff --git a/internal/auth/token.go b/internal/auth/token.go\n--- a/internal/auth/token.go\n+++ b/internal/auth/token.go\n@@ -1,3 +1,3 @@\n package auth\n \n-func Valid(t string) bool { return t != \"\" }\n+func Valid(t string, strict bool) bool { return t != \"\" }\n"
 	if _, err := orch.StartRound1(t.Context(), protocol.Round1Request{
 		RepoRoot:     f.RepoDir,
 		SessionID:    "sess_effort_r1",
@@ -50,9 +51,9 @@ func TestReasoningEffortScheduledForRound1LensesLeadAndVerification(t *testing.T
 	}
 
 	want := map[string]protocol.ReasoningEffort{
-		"spec":           protocol.ReasoningEffortHigh,
-		"standards":      protocol.ReasoningEffortHigh,
-		"simplification": protocol.ReasoningEffortHigh,
+		"spec":           protocol.ReasoningEffortMedium,
+		"standards":      protocol.ReasoningEffortMedium,
+		"simplification": protocol.ReasoningEffortNone,
 		"correctness":    protocol.ReasoningEffortHigh,
 		"security":       protocol.ReasoningEffortHigh,
 		"architecture":   protocol.ReasoningEffortHigh,
@@ -69,6 +70,10 @@ func TestReasoningEffortScheduledForRound1LensesLeadAndVerification(t *testing.T
 				t.Errorf("role %q request %d Effort = %q, want %q", role, i, reqs[i].Effort, wantEffort)
 			}
 		}
+	}
+	simpReqs := sr.RequestsForRole("simplification")
+	if len(simpReqs) == 0 || !simpReqs[0].DisableTools {
+		t.Fatalf("vendored simplification must lock DisableTools=true, got %+v", simpReqs)
 	}
 	if verifyExec.called == 0 {
 		t.Fatal("verification executor was not invoked")

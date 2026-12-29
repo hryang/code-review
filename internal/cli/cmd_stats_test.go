@@ -624,3 +624,121 @@ func TestStatsInvalidFlagsAndConcurrentWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestStatsSessionProfileMode(t *testing.T) {
+	fx := testutil.NewRepoFixture(t)
+	rr := fx.OpenRepoRoot()
+	defer func() { _ = rr.Close() }()
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	rec := telemetry.NewRecorder(rr, config.TelemetryConfig{Enabled: true, MaxFileBytes: 1 << 20}, false, nil, func() time.Time { return base })
+	i64 := func(v int64) *int64 { return &v }
+	f64 := func(v float64) *float64 { return &v }
+	boolPtr := func(v bool) *bool { return &v }
+	const sid = "sess_prof_01"
+	rec.RecordRunnerInvocation(sid, 1, &telemetry.RunnerInvocationPayload{
+		Role:                "correctness",
+		Runner:              "claude",
+		Model:               "deepseek-v4.1-flash-1214",
+		Status:              telemetry.RunnerStatusOK,
+		DurationMs:          200,
+		OutputBytes:         80,
+		InputTokens:         i64(1000),
+		UncachedInputTokens: i64(300),
+		CacheWriteTokens:    i64(100),
+		CachedTokens:        i64(600),
+		OutputTokens:        i64(160),
+		CostUSD:             f64(0.5),
+		CostAccuracy:        protocol.CostAccuracyExact,
+		CtxpackComplete:     boolPtr(true),
+	})
+	rec.RecordRunnerInvocation(sid, 2, &telemetry.RunnerInvocationPayload{
+		Role:                "standards",
+		Runner:              "claude",
+		Model:               "deepseek-v4.1-flash-1214",
+		Status:              telemetry.RunnerStatusOK,
+		DurationMs:          80,
+		OutputBytes:         20,
+		InputTokens:         i64(100),
+		UncachedInputTokens: i64(100),
+		OutputTokens:        i64(20),
+		CostUSD:             f64(0.1),
+		CostAccuracy:        protocol.CostAccuracyExact,
+		CtxpackComplete:     boolPtr(false),
+	})
+	rec.RecordOutcome(&telemetry.Outcome{
+		SessionID:     sid,
+		FinalStatus:   protocol.SessionStatusApproved,
+		TotalRounds:   2,
+		EndedAt:       base.Add(time.Minute).Format(time.RFC3339Nano),
+		Findings:      []telemetry.FindingOutcome{},
+		PrecedentHits: map[string]int{},
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{"stats", "--session", sid, "--top", "1", "--json"}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: fx.RepoDir, HomeDir: fx.HomeDir, CRHome: fx.CRHome,
+	})
+	if code != protocol.ExitApproved {
+		t.Fatalf("stats --session json exit = %d stderr=%s", code, stderr.String())
+	}
+	var env protocol.StatsEnvelope
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("decode stats json: %v\n%s", err, stdout.String())
+	}
+	if env.Window.Session != sid || env.Window.Top != 1 {
+		t.Fatalf("window = %+v, want session/top", env.Window)
+	}
+	if env.Session == nil || env.Session.SessionID != sid || env.Session.ExecutedCalls != 2 {
+		t.Fatalf("session diagnostics = %+v", env.Session)
+	}
+	b := env.Session.Billing
+	if b.UncachedInput.Tokens != 400 || b.CacheWrite.Tokens != 100 || b.CachedInput.Tokens != 600 || b.Output.Tokens != 180 {
+		t.Fatalf("billing buckets = %+v", b)
+	}
+	if b.VisibleOutputBytes != 100 || b.EstimatedVisibleTokens != 25 || b.EstimatedThinkingTokens != 155 || b.EstimatedThinkingRatio == 0 {
+		t.Fatalf("output/thinking metrics = %+v", b)
+	}
+	if len(env.Session.CtxpackGroups) != 2 || len(env.Session.TopCalls) != 1 || env.Session.TopCalls[0].Role != "correctness" {
+		t.Fatalf("groups=%+v top=%+v", env.Session.CtxpackGroups, env.Session.TopCalls)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = Execute(t.Context(), []string{"stats", "--session", sid, "--top", "2"}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: fx.RepoDir, HomeDir: fx.HomeDir, CRHome: fx.CRHome,
+	})
+	if code != protocol.ExitApproved {
+		t.Fatalf("stats --session text exit = %d stderr=%s", code, stderr.String())
+	}
+	text := stdout.String()
+	for _, needle := range []string{
+		"Session Profile",
+		"Billing:",
+		"uncached_input=",
+		"cache_write=",
+		"cached_input=",
+		"Output vs visible:",
+		"est_thinking_ratio=",
+		"Ctxpack complete groups:",
+		"Top 2 expensive calls:",
+		"correctness",
+		"standards",
+	} {
+		if !strings.Contains(text, needle) {
+			t.Errorf("session text missing %q:\n%s", needle, text)
+		}
+	}
+
+	for _, args := range [][]string{
+		{"stats", "--session", sid, "--last", "1"},
+		{"stats", "--session", sid, "--top", "-1"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := Execute(t.Context(), args, nil, &stdout, &stderr, Dependencies{
+			WorkDir: fx.RepoDir, HomeDir: fx.HomeDir, CRHome: fx.CRHome,
+		}); code != protocol.ExitRuntimeError {
+			t.Errorf("args %v exit = %d, want runtime error", args, code)
+		}
+	}
+}

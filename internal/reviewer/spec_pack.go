@@ -105,6 +105,20 @@ func writeSpecDocsAndDiff(b *strings.Builder, ctx *RepoContextSummary) {
 		b.WriteString("</spec_delta_diff>\n")
 		b.WriteString("rule: Round 2 Spec delta re-review: focus on newly added or modified Spec clauses in <spec_delta_diff> and verify conformance against the latest <cr_spec_docs> and latest <cr_diff>; every finding MUST cite an exact spec_path:start-end clause (for example docs/spec.md:12-18) in rule_or_spec_ref and evidence.\n")
 	}
+	if len(ctx.SpecDiffUnexpanded) > 0 {
+		b.WriteString("<cr_unexpanded_spec_diff>\n")
+		for _, pointer := range ctx.SpecDiffUnexpanded {
+			_, _ = fmt.Fprintf(b, "- %s\n", pointer)
+		}
+		b.WriteString("</cr_unexpanded_spec_diff>\n")
+	}
+	if len(ctx.SpecDeltaUnexpanded) > 0 {
+		b.WriteString("<cr_unexpanded_spec_delta_diff>\n")
+		for _, pointer := range ctx.SpecDeltaUnexpanded {
+			_, _ = fmt.Fprintf(b, "- %s\n", pointer)
+		}
+		b.WriteString("</cr_unexpanded_spec_delta_diff>\n")
+	}
 }
 
 func specPromptComplete(ctx *RepoContextSummary) bool {

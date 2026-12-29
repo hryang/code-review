@@ -26,7 +26,7 @@
 - **可选协议接口（`internal/protocol`）**：
   - `RunRequest` 新增 `Ephemeral bool` 与 `CleanOrphanRetry bool`。
   - 新增可选接口 `ConversationCleaner`（`CleanConversations(ctx context.Context, ids []string) error`）与 `SessionConversationCleaner`（`CleanSessionConversations(ctx context.Context, ids []string)`），非 `agy` Runner（如 `codex`）及测试 stub 无需强制实现。
-- **输入校验、并发串行与故障隔离（`internal/runner/agy.go`）**：
+- **输入校验、并发串行与故障隔离（`internal/runner` 的 `agy` 适配）**：
   - 会话 ID 严格通过白名单正则 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` 校验与去重，彻底杜绝空串、空白及前导 `-` 触发 CLI Flag 注入（如 `--older-than=0s`）。
   - 包级互斥锁 `agyCleanMu` 串行化并发 **Review Lens** 结束时的 `agy conversations clean` 调用，避免竞争 `agy` 本地存储锁。
   - 清理子进程使用 `context.WithoutCancel(ctx)` + `10s` 独立超时预算，确保外层任务超时/取消时仍能完成回收；清理失败一律静默降级（best-effort），绝不阻断评审、`cr resolve` 或 `cr learn`。
@@ -34,8 +34,8 @@
   - `session.keep_runner_sessions` 默认 `false`，支持通过 `config.yaml` 覆盖为 `true`。
   - `session.json` 新增 `runner_conversations`（`omitempty`），不修改 `SessionEnvelope` 线协议。
 - **跨命令一致接线**：
-  - `internal/reviewer`: `executeSkillLens` / `executeVerificationLens`（经 `internal/verify/executor.go` 透传 `Ephemeral`）、`runLeadRound1` / `ReplyRound`（`CleanOrphanRetry` 及仅新建会话反序列化失败回收）、实现 `CleanSessionConversations`。
-  - `internal/learn` / `internal/cli/cmd_learn.go`: `Options.KeepRunnerSessions` 透传自 `cfg.Session.KeepRunnerSessions`，distiller 设置 `Ephemeral` 与 `CleanOrphanRetry`。
+  - `internal/reviewer`: `executeSkillLens` / `executeVerificationLens`（经 `internal/verify` 的 executor 透传 `Ephemeral`）、`runLeadRound1` / `ReplyRound`（`CleanOrphanRetry` 及仅新建会话反序列化失败回收）、实现 `CleanSessionConversations`。
+  - `internal/learn` / `internal/cli` 的 `learn` 命令入口: `Options.KeepRunnerSessions` 透传自 `cfg.Session.KeepRunnerSessions`，distiller 设置 `Ephemeral` 与 `CleanOrphanRetry`。
   - `internal/session`: `State` 提供 `RecordResumeToken`、`RetireResumeToken`、`DrainRunnerConversations`；接线至 `service.go`、`batch_engine.go`、`reply.go` 与 `resolve.go`（`cmd_resolve.go` 注入 `CleanConversationsFn`）。
 
 ## Testing Decisions

@@ -1,34 +1,179 @@
 package reviewer
 
 import (
+	"slices"
+	"strings"
+
+	"github.com/hryang/code-review/internal/ctxpack"
+	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/protocol"
 )
 
+const microCorrectnessShardMaxEffBytes = 4 * 1024
+
 // lensReasoningEffort schedules the internal reasoning level for a Review Lens
-// invocation based on its responsibility. It is never user-configurable.
-// All seven built-in lenses default to High conservatively; custom lenses keep Medium.
-func lensReasoningEffort(l *lens.ResolvedLens) protocol.ReasoningEffort {
+// invocation based on its epistemic responsibility. It is never user-configurable.
+func lensReasoningEffort(l *lens.ResolvedLens, ctx *RepoContextSummary, simplificationEnabled bool) protocol.ReasoningEffort {
 	if l == nil {
 		return ""
 	}
+	if l.ResolvedSource == protocol.LensResolvedNativeCmd {
+		return ""
+	}
 	switch l.ID {
-	case lensIDArchitecture, lensIDSpec, lensIDStandards, lensIDSimplification,
-		lensIDCorrectness, lensIDSecurity, lensIDVerification:
+	case lensIDSimplification:
+		return protocol.ReasoningEffortNone
+	case lensIDSpec:
+		return protocol.ReasoningEffortMedium
+	case lensIDStandards:
+		return standardsReasoningEffort(ctx, simplificationEnabled)
+	case lensIDArchitecture, lensIDSecurity, lensIDVerification:
+		return protocol.ReasoningEffortHigh
+	case lensIDCorrectness:
+		if isMicroCorrectnessShard(ctx) {
+			return protocol.ReasoningEffortMedium
+		}
 		return protocol.ReasoningEffortHigh
 	default:
 		return protocol.ReasoningEffortMedium
 	}
 }
 
+// standardsReasoningEffort implements the standards dispatch matrix:
+// zero-canonical-doc fallback (simplification disabled) and non-T0 ordinary
+// doc/config shards use None; T0 design and code shards use Medium.
+func standardsReasoningEffort(ctx *RepoContextSummary, simplificationEnabled bool) protocol.ReasoningEffort {
+	if ctx == nil {
+		return protocol.ReasoningEffortMedium
+	}
+	hasCanonicalDocs := len(ctx.CanonicalDocs.All()) > 0
+	if !hasCanonicalDocs && !simplificationEnabled {
+		return protocol.ReasoningEffortNone
+	}
+	if standardsShardNeedsMedium(ctx) {
+		return protocol.ReasoningEffortMedium
+	}
+	return protocol.ReasoningEffortNone
+}
+
+func standardsShardNeedsMedium(ctx *RepoContextSummary) bool {
+	if ctx == nil {
+		return true
+	}
+	if ctx.ShardTierKnown {
+		return ctx.ShardTier == 0 || ctx.ShardTier == 1
+	}
+	files := shardFilesForEffort(ctx)
+	if len(files) == 0 {
+		return true
+	}
+	for _, raw := range files {
+		norm := normalizeRepoPath(raw)
+		if norm == "" {
+			continue
+		}
+		if diffpack.IsPathAuthoritativeDesignDoc(norm) {
+			return true
+		}
+		if diffpack.IsDocPath(norm) || diffpack.IsManifestPath(norm) || diffpack.IsLockfilePath(norm) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// isMicroCorrectnessShard reports whether ctx is a tiny (< 4 KiB effective),
+// single-file, zero-contract-change, Complete=true shard eligible to downgrade
+// correctness from High to Medium.
+func isMicroCorrectnessShard(ctx *RepoContextSummary) bool {
+	if ctx == nil || ctx.ShardPack == nil || !ctx.ShardPack.Complete {
+		return false
+	}
+	files := shardFilesForEffort(ctx)
+	if len(files) != 1 {
+		return false
+	}
+	eff := ctx.ShardEffBytes
+	if eff <= 0 {
+		eff = diffpack.EffectivePromptBytes(ctx.NetDiff)
+	}
+	if eff <= 0 || eff >= microCorrectnessShardMaxEffBytes {
+		return false
+	}
+	path := normalizeRepoPath(files[0])
+	if path == "" {
+		return false
+	}
+	if slices.ContainsFunc(ctx.Architecture.ContractFiles, func(cf string) bool {
+		return normalizeRepoPath(cf) == path
+	}) {
+		return false
+	}
+	for i := range ctx.WaveChangedSymbols {
+		sym := &ctx.WaveChangedSymbols[i]
+		if normalizeRepoPath(sym.Path) != path {
+			continue
+		}
+		if sym.Risk <= ctxpack.SymbolRiskContract {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(sym.Change)) {
+		case ctxpack.SymbolChangeDeleted, ctxpack.SymbolChangeSignature, ctxpack.SymbolChangeErrorContract,
+			ctxpack.SymbolChangeField, ctxpack.SymbolChangeAdded:
+			return false
+		}
+	}
+	return true
+}
+
+func shardFilesForEffort(ctx *RepoContextSummary) []string {
+	if ctx == nil {
+		return nil
+	}
+	if len(ctx.ShardFiles) > 0 {
+		return ctx.ShardFiles
+	}
+	files := make([]string, 0, len(ctx.DiffManifest.Files))
+	for i := range ctx.DiffManifest.Files {
+		if ctx.DiffManifest.Files[i].Path != "" {
+			files = append(files, ctx.DiffManifest.Files[i].Path)
+		}
+	}
+	return files
+}
+
+// round1LeadReasoningEffort schedules Round 1 Lead Reviewer reasoning: routine
+// arbitration uses Medium, while cross-lens polarity conflict uses High.
+func round1LeadReasoningEffort(route leadRoute) protocol.ReasoningEffort {
+	if route.Reason == leadTierReasonCrossLensConflict {
+		return protocol.ReasoningEffortHigh
+	}
+	return protocol.ReasoningEffortMedium
+}
+
 // replyRoundReasoningEffort schedules Round 2..N Lead Reviewer reasoning:
-// rebuttal adjudication and final checks require high effort; routine rounds medium.
+// rebuttal adjudication, final checks, and cross-lens conflict require high
+// effort; routine rounds medium.
 func replyRoundReasoningEffort(req *protocol.ReplyRoundRequest) protocol.ReasoningEffort {
 	if req == nil {
 		return protocol.ReasoningEffortMedium
 	}
-	if req.IsFinalCheck || hasRebutResponse(req.Responses) {
+	if req.IsFinalCheck || hasRebutResponse(req.Responses) || replyHasCrossLensConflict(req) {
 		return protocol.ReasoningEffortHigh
 	}
 	return protocol.ReasoningEffortMedium
+}
+
+func replyHasCrossLensConflict(req *protocol.ReplyRoundRequest) bool {
+	if req == nil {
+		return false
+	}
+	for i := range req.Findings {
+		if len(req.Findings[i].Lenses) >= 2 {
+			return true
+		}
+	}
+	return false
 }

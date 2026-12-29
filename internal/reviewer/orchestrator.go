@@ -32,18 +32,19 @@ import (
 )
 
 const (
-	sessionsDirName      = "sessions"
-	leadRoleName         = "lead_reviewer"
-	lensIDSpec           = "spec"
-	lensIDStandards      = "standards"
-	lensIDCorrectness    = "correctness"
-	lensIDSimplification = "simplification"
-	lensIDSecurity       = "security"
-	lensIDVerification   = "verification"
-	skipReasonPathFilter = "path_filter"
-	skipReasonNoCode     = "no_code_changes"
-	skipReasonNoArch     = "no_architectural_signals"
-	skipReasonDisabled   = "disabled"
+	sessionsDirName                 = "sessions"
+	leadRoleName                    = "lead_reviewer"
+	lensIDSpec                      = "spec"
+	lensIDStandards                 = "standards"
+	lensIDCorrectness               = "correctness"
+	lensIDSimplification            = "simplification"
+	lensIDSecurity                  = "security"
+	lensIDVerification              = "verification"
+	skipReasonPathFilter            = protocol.SkipReasonPathFilter
+	skipReasonNoCode                = protocol.SkipReasonNoCodeChanges
+	skipReasonNoArch                = protocol.SkipReasonNoArchitecturalSignals
+	skipReasonNoDocumentedStandards = protocol.SkipReasonNoDocumentedStandards
+	skipReasonDisabled              = protocol.SkipReasonDisabled
 )
 
 // VerificationRequest describes inputs passed to the pluggable VerificationExecutor.
@@ -99,17 +100,21 @@ type ReplyVerificationRequest struct {
 	TestDiff     string
 	ChangedFiles []string
 	FindingFiles []string
+	TargetScopes []string
 	Config       config.VerificationConfig
 }
 
 // ReplyTestLayerResult records the outcome of one deterministic test layer.
 type ReplyTestLayerResult struct {
-	Layer          string
-	Command        string
-	ExitCode       int
-	EnvUnavailable bool
-	Duration       time.Duration
-	Output         string
+	Layer               string
+	Command             string
+	ExitCode            int
+	EnvUnavailable      bool
+	Duration            time.Duration
+	Output              string
+	PassedScopes        []string
+	FailedScopes        []string
+	UnattributedFailure bool
 }
 
 // ReplyVerificationStatus classifies the outcome of a deterministic Round 2..N reply test run.
@@ -128,13 +133,16 @@ const (
 
 // ReplyVerificationOutcome aggregates deterministic Round 2..N sandbox test execution results.
 type ReplyVerificationOutcome struct {
-	Status         ReplyVerificationStatus
-	HardFailure    bool
-	EnvUnavailable bool
-	Reason         string
-	Duration       time.Duration
-	Layers         []ReplyTestLayerResult
-	Report         string
+	Status              ReplyVerificationStatus
+	HardFailure         bool
+	EnvUnavailable      bool
+	Reason              string
+	Duration            time.Duration
+	Layers              []ReplyTestLayerResult
+	Report              string
+	PassedScopes        []string
+	FailedScopes        []string
+	UnattributedFailure bool
 }
 
 // OrchestratorOptions configures an Orchestrator instance.
@@ -239,6 +247,7 @@ type round1Prep struct {
 	tasks                 []waveTask
 	skippedSummaries      []protocol.LensRunSummary
 	lensTiers             map[string]string
+	simplificationEnabled bool
 }
 
 // StartRound1 resolves lenses and repository context, executes Wave Sweep tasks
@@ -264,7 +273,8 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 		return protocol.Round1Result{}, cbErr
 	}
 
-	reports, runSummaries, runWarnings, waveTokens, budgetExceeded := o.executeLenses(ctx, &req, prep)
+	wave := o.executeLenses(ctx, &req, prep)
+	reports, runSummaries, runWarnings := wave.reports, wave.summaries, wave.warnings
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return protocol.Round1Result{}, fmt.Errorf("round 1 canceled: %w", ctxErr)
 	}
@@ -272,13 +282,14 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	warnings := slices.Concat(prep.warnings, runWarnings)
 	lensRuns := slices.Concat(prep.skippedSummaries, runSummaries)
 
-	if budgetExceeded {
+	if wave.budgetExceeded {
 		return protocol.Round1Result{
 			LensRuns:            lensRuns,
 			Warnings:            warnings,
 			ResolvedSpecPath:    prep.specDisc.ResolvedSpecPath,
 			ResolvedSpecPaths:   slices.Clone(prep.specDisc.Paths),
-			TotalInputTokens:    waveTokens,
+			TotalInputTokens:    wave.inputTokens,
+			TotalOutputTokens:   wave.outputTokens,
 			BudgetExceeded:      true,
 			BudgetExceededCause: protocol.EscalationReasonTokenBudgetExceeded,
 			ContextCompileMs:    prep.contextCompileMs,
@@ -289,11 +300,12 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 		return protocol.Round1Result{}, formatAllLensesFailedError(len(prep.tasks), runWarnings)
 	}
 
-	leadOut, leadTokens, err := o.runLeadRound1(ctx, &req, prep, reports, lensRuns)
+	leadOut, leadTokens, leadOutputTokens, err := o.runLeadRound1(ctx, &req, prep, reports, lensRuns)
 	if err != nil {
 		return protocol.Round1Result{}, err
 	}
-	totalTokens := waveTokens + leadTokens
+	totalTokens := wave.inputTokens + leadTokens
+	totalOutputTokens := wave.outputTokens + leadOutputTokens
 	leadExceeded := req.MaxInputTokens > 0 && req.PriorInputTokens+totalTokens > req.MaxInputTokens
 
 	return protocol.Round1Result{
@@ -304,6 +316,7 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 		ResolvedSpecPaths: slices.Clone(prep.specDisc.Paths),
 		ResumeToken:       "",
 		TotalInputTokens:  totalTokens,
+		TotalOutputTokens: totalOutputTokens,
 		ContextCompileMs:  prep.contextCompileMs,
 		BudgetExceeded:    leadExceeded,
 	}, nil
@@ -338,6 +351,20 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 	layout := stateRoot.Layout()
 	readOnlyDirs := existingSessionDirs(&layout, req.SessionID)
 
+	if req.VerificationOnly {
+		replyVerify := o.maybeRunReplyVerification(ctx, rec, &req, &cfg)
+		return protocol.ReplyRoundResult{
+			Warnings:                       replyVerificationWarnings(&replyVerify),
+			EmpiricalVerificationPerformed: replyVerificationExecuted(&replyVerify),
+			EmpiricalVerificationPassed:    replyVerificationGreen(&replyVerify),
+			EmpiricalFailure:               replyVerificationFailed(&replyVerify),
+			EmpiricalFailureTargets:        empiricalFailureTargets(&replyVerify),
+			PassedScopes:                   slices.Clone(replyVerify.PassedScopes),
+			FailedScopes:                   slices.Clone(replyVerify.FailedScopes),
+			UnattributedFailure:            replyVerify.UnattributedFailure,
+		}, nil
+	}
+
 	var (
 		replyVerify ReplyVerificationOutcome
 		specOutcome replySpecOutcome
@@ -360,8 +387,63 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 	if replyVerify.Report != "" {
 		req.EmpiricalTestReport = replyVerify.Report
 	}
-	warnings := make([]protocol.Warning, 0, 2)
-	if replyVerify.EnvUnavailable {
+	warnings := replyVerificationWarnings(&replyVerify)
+	if specOutcome.report != "" {
+		req.SpecRerunReport = specOutcome.report
+	}
+	warnings = append(warnings, specOutcome.warnings...)
+
+	plans := PlanLeadRound2Batches(&req, &docs, matchedPrecedents)
+	if len(plans) == 0 {
+		plans = []LeadRound2PromptPlan{{Prompt: "", BatchID: leadRound2DefaultBatchID}}
+	}
+	leadTimeout := cfg.LeadReviewer.Timeout.Std()
+	if leadTimeout <= 0 {
+		leadTimeout = config.DefaultLeadTimeout
+	}
+	capture := newReplayCapture(stateRoot, req.SessionID, &cfg, o)
+	outcomes, totalInputTokens, totalOutputTokens := o.runLeadRound2BatchPlans(
+		ctx, &cfg, &req, &docs, &replyVerify, repoRoot, readOnlyDirs, leadTimeout, capture, plans,
+	)
+	totalInputTokens += specOutcome.inputTokens
+	totalOutputTokens += specOutcome.outputTokens
+	firstSuccess, firstErr := collectLeadRound2Errors(req.Round, outcomes)
+	merged, dropped := mergeLeadRound2BatchOutputs(&req, outcomes)
+	if firstErr == nil {
+		normalizeRound2Output(&merged, matchedPrecedents)
+		remaining := max(0, AdvisorySessionCap-CountAdvisoryFindings(req.Findings))
+		merged.DeltaNewFindings, dropped = TrimLeadDeltaFindingsAdvisories(merged.DeltaNewFindings, remaining)
+	}
+	o.recordLeadRound2Telemetry(rec, &cfg, &req, outcomes, dropped, firstSuccess)
+	if firstErr != nil {
+		return protocol.ReplyRoundResult{}, firstErr
+	}
+	enforceReplyVerificationGates(rec, &req, &replyVerify, &merged)
+
+	lensRuns := make([]protocol.LensRunSummary, 0, len(specOutcome.summaries))
+	lensRuns = append(lensRuns, specOutcome.summaries...)
+	return protocol.ReplyRoundResult{
+		Output:                         merged,
+		LensRuns:                       lensRuns,
+		Warnings:                       warnings,
+		SpecRerunReport:                specOutcome.report,
+		ResumeToken:                    "",
+		TotalInputTokens:               totalInputTokens,
+		TotalOutputTokens:              totalOutputTokens,
+		BudgetExceeded:                 req.MaxInputTokens > 0 && req.PriorInputTokens+totalInputTokens > req.MaxInputTokens,
+		EmpiricalVerificationPerformed: replyVerificationExecuted(&replyVerify),
+		EmpiricalVerificationPassed:    replyVerificationGreen(&replyVerify),
+		EmpiricalFailure:               replyVerificationFailed(&replyVerify),
+		EmpiricalFailureTargets:        empiricalFailureTargets(&replyVerify),
+		PassedScopes:                   slices.Clone(replyVerify.PassedScopes),
+		FailedScopes:                   slices.Clone(replyVerify.FailedScopes),
+		UnattributedFailure:            replyVerify.UnattributedFailure,
+	}, nil
+}
+
+func replyVerificationWarnings(replyVerify *ReplyVerificationOutcome) []protocol.Warning {
+	warnings := make([]protocol.Warning, 0, 1)
+	if replyVerify != nil && replyVerify.EnvUnavailable {
 		msg := strings.TrimSpace(replyVerify.Reason)
 		if msg == "" {
 			msg = "reply verification sandbox environment unavailable"
@@ -372,83 +454,344 @@ func (o *Orchestrator) ReplyRound(ctx context.Context, req protocol.ReplyRoundRe
 			Lens:    lensIDVerification,
 		})
 	}
-	if specOutcome.report != "" {
-		req.SpecRerunReport = specOutcome.report
-	}
-	warnings = append(warnings, specOutcome.warnings...)
+	return warnings
+}
 
-	promptPlan := PlanLeadRound2Prompt(&req, &docs, matchedPrecedents)
-	prompt := promptPlan.Prompt
+func replyVerificationExecuted(out *ReplyVerificationOutcome) bool {
+	return out != nil && out.Status != "" && out.Status != ReplyVerifySkipped
+}
 
-	tierRoute := selectReplyLeadRoute(&cfg, &req, &docs, &replyVerify)
-	leadRunner, err := o.runnerFactory(tierRoute.Runner)
-	if err != nil {
-		return protocol.ReplyRoundResult{}, fmt.Errorf("init lead reviewer runner %q: %w", tierRoute.Runner, err)
-	}
-	leadTimeout := cfg.LeadReviewer.Timeout.Std()
-	if leadTimeout <= 0 {
-		leadTimeout = config.DefaultLeadTimeout
-	}
+func replyVerificationGreen(out *ReplyVerificationOutcome) bool {
+	return replyVerificationExecuted(out) && out.Status == ReplyVerifyPassed && !out.HardFailure && !out.UnattributedFailure
+}
 
-	capture := newReplayCapture(stateRoot, req.SessionID, &cfg, o)
-	label := ""
-	if req.IsFinalCheck {
-		label = "final"
+func replyVerificationFailed(out *ReplyVerificationOutcome) bool {
+	return replyVerificationExecuted(out) && !replyVerificationGreen(out)
+}
+
+func empiricalFailureTargets(out *ReplyVerificationOutcome) []string {
+	if out == nil {
+		return nil
 	}
-	capture.WriteLeadInput(req.Round, label, prompt)
-	schemaRes, err := runner.RunWithSchemaRetry(ctx, leadRunner, protocol.RunRequest{
+	if len(out.FailedScopes) > 0 {
+		targets := make([]string, len(out.FailedScopes))
+		copy(targets, out.FailedScopes)
+		return targets
+	}
+	if out.UnattributedFailure || out.Status == ReplyVerifyEnvUnavailable {
+		return []string{"unattributed"}
+	}
+	return nil
+}
+
+func (o *Orchestrator) runLeadRound2BatchPlans(
+	ctx context.Context,
+	cfg *config.Config,
+	req *protocol.ReplyRoundRequest,
+	docs *memory.CanonicalDocs,
+	replyVerify *ReplyVerificationOutcome,
+	repoRoot string,
+	readOnlyDirs []string,
+	leadTimeout time.Duration,
+	capture *replay.Capture,
+	plans []LeadRound2PromptPlan,
+) (outcomes []leadRound2ChunkOutcome, inputTokens, outputTokens int64) {
+	outcomes = make([]leadRound2ChunkOutcome, 0, len(plans))
+	for i := range plans {
+		plan := &plans[i]
+		outcome, planInput, planOutput := o.invokeLeadRound2Plan(
+			ctx, cfg, req, docs, replyVerify, repoRoot, readOnlyDirs, leadTimeout, capture, plan, len(plans), i,
+		)
+		outcomes = append(outcomes, outcome)
+		inputTokens += planInput
+		outputTokens += planOutput
+	}
+	return outcomes, inputTokens, outputTokens
+}
+
+func (o *Orchestrator) invokeLeadRound2Plan(
+	ctx context.Context,
+	cfg *config.Config,
+	req *protocol.ReplyRoundRequest,
+	docs *memory.CanonicalDocs,
+	replyVerify *ReplyVerificationOutcome,
+	repoRoot string,
+	readOnlyDirs []string,
+	leadTimeout time.Duration,
+	capture *replay.Capture,
+	plan *LeadRound2PromptPlan,
+	total, index int,
+) (outcome leadRound2ChunkOutcome, inputTokens, outputTokens int64) {
+	batchReq := replyBatchRoutingRequest(req, plan)
+	tierRoute := selectReplyLeadRoute(cfg, batchReq, docs, replyVerify)
+	outcome = leadRound2ChunkOutcome{
+		plan:       *plan,
+		runnerName: tierRoute.Runner,
+		model:      tierRoute.Model,
+		reason:     tierRoute.Reason,
+		prompt:     plan.Prompt,
+	}
+	leadRunner, runnerErr := o.runnerFactory(tierRoute.Runner)
+	if runnerErr != nil {
+		outcome.runErr = fmt.Errorf("init lead reviewer runner %q: %w", tierRoute.Runner, runnerErr)
+		return outcome, 0, 0
+	}
+	label := leadRound2BatchCaptureLabel(req, total, index)
+	capture.WriteLeadInput(req.Round, label, plan.Prompt)
+	schemaRes, runErr := runner.RunWithSchemaRetry(ctx, leadRunner, protocol.RunRequest{
 		Role:             leadRoleName,
 		WorkDir:          repoRoot,
 		SandboxMode:      protocol.SandboxRepoReadOnly,
 		ReadOnlyDirs:     readOnlyDirs,
-		Prompt:           prompt,
+		Prompt:           plan.Prompt,
 		JSONSchema:       LeadRound2JSONSchema,
 		ResumeToken:      "",
 		Model:            tierRoute.Model,
-		Effort:           replyRoundReasoningEffort(&req),
-		MaxTurns:         0,
-		DisableTools:     !promptPlan.EnableTools,
+		Effort:           replyRoundReasoningEffort(batchReq),
+		MaxTurns:         plan.MaxTurns,
+		DisableTools:     !plan.EnableTools,
 		Timeout:          leadTimeout,
 		Ephemeral:        true,
 		CleanOrphanRetry: !cfg.Session.KeepRunnerSessions,
 	})
 	capture.WriteLeadOutput(req.Round, label, schemaRes.JSON)
-
-	extra := &leadTelemetryExtra{TierReason: tierRoute.Reason}
-	var out protocol.LeadRound2Output
-	var unmarshalErr error
-	if err == nil {
-		unmarshalErr = json.Unmarshal(schemaRes.JSON, &out)
-		if unmarshalErr == nil {
-			filterPendingFindingUpdates(&out, req.Findings)
-			normalizeRound2Output(&out, matchedPrecedents)
-			remaining := max(0, AdvisorySessionCap-CountAdvisoryFindings(req.Findings))
-			var dropped int
-			out.DeltaNewFindings, dropped = TrimLeadDeltaFindingsAdvisories(out.DeltaNewFindings, remaining)
-			extra.AdvisoryDropped = intPtrValue(dropped)
+	outcome.schemaRes = schemaRes
+	outcome.runErr = runErr
+	if runErr == nil {
+		if unmarshalErr := json.Unmarshal(schemaRes.JSON, &outcome.output); unmarshalErr != nil {
+			outcome.unmarshalErr = unmarshalErr
+		} else {
+			filterPendingFindingUpdatesForIDs(&outcome.output, plan.FindingIDs)
 		}
 	}
-	o.recordLeadTelemetry(rec, &cfg, req.SessionID, req.Round, tierRoute.Runner, tierRoute.Model, prompt, &schemaRes, err, extra)
-	if err != nil {
-		return protocol.ReplyRoundResult{}, fmt.Errorf("lead reviewer round %d failed: %w", req.Round, err)
-	}
-	if unmarshalErr != nil {
-		return protocol.ReplyRoundResult{}, fmt.Errorf("unmarshal lead reviewer round %d output: %w", req.Round, unmarshalErr)
-	}
-	enforceReplyVerificationGates(rec, &req, &replyVerify, &out)
+	return outcome, schemaRes.Tokens.InputTokens, schemaRes.Tokens.OutputTokens
+}
 
-	lensRuns := make([]protocol.LensRunSummary, 0, len(specOutcome.summaries))
-	lensRuns = append(lensRuns, specOutcome.summaries...)
-	totalInputTokens := schemaRes.Tokens.InputTokens + specOutcome.inputTokens
-	return protocol.ReplyRoundResult{
-		Output:           out,
-		LensRuns:         lensRuns,
-		Warnings:         warnings,
-		SpecRerunReport:  specOutcome.report,
-		ResumeToken:      "",
-		TotalInputTokens: totalInputTokens,
-		BudgetExceeded:   req.MaxInputTokens > 0 && req.PriorInputTokens+totalInputTokens > req.MaxInputTokens,
-	}, nil
+func collectLeadRound2Errors(round int, outcomes []leadRound2ChunkOutcome) (firstSuccess int, firstErr error) {
+	firstSuccess = -1
+	for i := range outcomes {
+		outcome := &outcomes[i]
+		if outcome.runErr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("lead reviewer round %d failed: %w", round, outcome.runErr)
+			continue
+		}
+		if outcome.unmarshalErr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("unmarshal lead reviewer round %d output: %w", round, outcome.unmarshalErr)
+			continue
+		}
+		if outcome.runErr == nil && outcome.unmarshalErr == nil && firstSuccess < 0 {
+			firstSuccess = i
+		}
+	}
+	return firstSuccess, firstErr
+}
+
+func (o *Orchestrator) recordLeadRound2Telemetry(
+	rec *telemetry.Recorder,
+	cfg *config.Config,
+	req *protocol.ReplyRoundRequest,
+	outcomes []leadRound2ChunkOutcome,
+	dropped, firstSuccess int,
+) {
+	for i := range outcomes {
+		outcome := &outcomes[i]
+		extra := &leadTelemetryExtra{TierReason: outcome.reason}
+		if outcome.runErr == nil && outcome.unmarshalErr == nil {
+			extra.AdvisoryDropped = intPtrValue(0)
+			if i == firstSuccess {
+				extra.AdvisoryDropped = intPtrValue(dropped)
+			}
+		}
+		o.recordLeadTelemetry(rec, cfg, req.SessionID, req.Round, outcome.runnerName, outcome.model, outcome.prompt, &outcome.schemaRes, outcome.runErr, extra)
+	}
+}
+
+type leadRound2ChunkOutcome struct {
+	plan         LeadRound2PromptPlan
+	output       protocol.LeadRound2Output
+	runErr       error
+	unmarshalErr error
+	schemaRes    runner.SchemaRunResult
+	prompt       string
+	runnerName   string
+	model        string
+	reason       string
+}
+
+func leadRound2BatchCaptureLabel(req *protocol.ReplyRoundRequest, total, index int) string {
+	if total <= 1 {
+		if req != nil && req.IsFinalCheck {
+			return "final"
+		}
+		return ""
+	}
+	return fmt.Sprintf("batch-%d", index+1)
+}
+
+func replyBatchRoutingRequest(req *protocol.ReplyRoundRequest, plan *LeadRound2PromptPlan) *protocol.ReplyRoundRequest {
+	if req == nil {
+		return &protocol.ReplyRoundRequest{}
+	}
+	copied := *req
+	if plan == nil {
+		return &copied
+	}
+	ids := make(map[string]bool, len(plan.FindingIDs))
+	for _, id := range plan.FindingIDs {
+		ids[id] = true
+	}
+	findings := make([]protocol.Finding, 0, len(plan.FindingIDs))
+	if plan.IsDeltaSweep && len(plan.FindingIDs) == 0 {
+		findings = []protocol.Finding{}
+	} else {
+		for i := range req.Findings {
+			f := &req.Findings[i]
+			if ids[f.ID] {
+				findings = append(findings, *f)
+			}
+		}
+	}
+	copied.Findings = findings
+	responses := make([]protocol.FindingResponse, 0, len(req.Responses))
+	for i := range req.Responses {
+		if ids[req.Responses[i].FindingID] {
+			responses = append(responses, req.Responses[i])
+		}
+	}
+	copied.Responses = responses
+	copied.DeltaDiff = plan.routeDeltaDiff
+	if !plan.includeSpecRerun {
+		copied.SpecRerunPaths = nil
+		copied.SpecRerunReport = ""
+	}
+	return &copied
+}
+
+func filterPendingFindingUpdatesForIDs(out *protocol.LeadRound2Output, allowedIDs []string) {
+	if out == nil || len(out.FindingUpdates) == 0 {
+		return
+	}
+	allowed := make(map[string]bool, len(allowedIDs))
+	for _, id := range allowedIDs {
+		allowed[id] = true
+	}
+	kept := make([]protocol.LeadFindingUpdate, 0, len(out.FindingUpdates))
+	for i := range out.FindingUpdates {
+		if allowed[out.FindingUpdates[i].FindingID] {
+			kept = append(kept, out.FindingUpdates[i])
+		}
+	}
+	out.FindingUpdates = kept
+}
+
+func mergeLeadRound2BatchOutputs(
+	req *protocol.ReplyRoundRequest,
+	outcomes []leadRound2ChunkOutcome,
+) (merged protocol.LeadRound2Output, dropped int) {
+	return protocol.LeadRound2Output{
+		FindingUpdates:        mergeLeadRound2FindingUpdates(req, outcomes),
+		DeltaNewFindings:      mergeLeadRound2DeltaFindings(outcomes),
+		SuppressedByPrecedent: mergeLeadRound2Suppressions(outcomes),
+	}, 0
+}
+
+func mergeLeadRound2FindingUpdates(
+	req *protocol.ReplyRoundRequest,
+	outcomes []leadRound2ChunkOutcome,
+) []protocol.LeadFindingUpdate {
+	updateByID := make(map[string]protocol.LeadFindingUpdate)
+	for i := range outcomes {
+		outcome := &outcomes[i]
+		if outcome.runErr != nil || outcome.unmarshalErr != nil {
+			continue
+		}
+		for j := range outcome.output.FindingUpdates {
+			update := outcome.output.FindingUpdates[j]
+			if _, exists := updateByID[update.FindingID]; !exists {
+				updateByID[update.FindingID] = update
+			}
+		}
+	}
+	merged := make([]protocol.LeadFindingUpdate, 0, len(updateByID))
+	if req != nil {
+		for i := range req.Findings {
+			if update, ok := updateByID[req.Findings[i].ID]; ok {
+				merged = append(merged, update)
+				delete(updateByID, req.Findings[i].ID)
+			}
+		}
+	}
+	remainingIDs := make([]string, 0, len(updateByID))
+	for id := range updateByID {
+		remainingIDs = append(remainingIDs, id)
+	}
+	slices.Sort(remainingIDs)
+	for _, id := range remainingIDs {
+		merged = append(merged, updateByID[id])
+	}
+	return merged
+}
+
+func mergeLeadRound2DeltaFindings(outcomes []leadRound2ChunkOutcome) []protocol.LeadDeltaFinding {
+	merged := make([]protocol.LeadDeltaFinding, 0)
+	seen := make(map[string]bool)
+	for i := range outcomes {
+		outcome := &outcomes[i]
+		if outcome.runErr != nil || outcome.unmarshalErr != nil {
+			continue
+		}
+		for j := range outcome.output.DeltaNewFindings {
+			finding := outcome.output.DeltaNewFindings[j]
+			normalizeLeadDeltaFindingFields(&finding)
+			key := leadDeltaFindingDedupeKey(&finding)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			merged = append(merged, finding)
+		}
+	}
+	return merged
+}
+
+func mergeLeadRound2Suppressions(outcomes []leadRound2ChunkOutcome) []protocol.SuppressedFinding {
+	merged := make([]protocol.SuppressedFinding, 0)
+	seen := make(map[string]bool)
+	for i := range outcomes {
+		outcome := &outcomes[i]
+		if outcome.runErr != nil || outcome.unmarshalErr != nil {
+			continue
+		}
+		for j := range outcome.output.SuppressedByPrecedent {
+			sup := outcome.output.SuppressedByPrecedent[j]
+			key := fmt.Sprintf("%s|%s|%s|%d|%d|%s", sup.PrecedentID, sup.Lens, sup.File, sup.StartLine, sup.EndLine, sup.Reason)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			merged = append(merged, sup)
+		}
+	}
+	return merged
+}
+
+func normalizeLeadDeltaFindingFields(f *protocol.LeadDeltaFinding) {
+	if f == nil {
+		return
+	}
+	if f.Lenses == nil {
+		f.Lenses = []string{}
+	}
+	f.Title = normalizeLeadFindingTitle(f.Title)
+	f.Summary = normalizeLeadFindingSummary(f.Summary)
+	f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
+}
+
+func leadDeltaFindingDedupeKey(f *protocol.LeadDeltaFinding) string {
+	if f == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s|%d|%d|%s", normalizeRepoPath(f.File), f.StartLine, f.EndLine, normalizeLeadFindingTitle(f.Title))
 }
 
 var deletedTestDeclRE = regexp.MustCompile(`^\s*(?:func\s+Test\w*\s*\(|(?:async\s+)?def\s+test_\w*\s*\(|#\[(?:tokio::|async_std::)?test\b|(?:it|test)\s*\()`)
@@ -578,6 +921,7 @@ func (o *Orchestrator) maybeRunReplyVerification(
 		TestDiff:     testDiff,
 		ChangedFiles: changedFiles,
 		FindingFiles: findingFiles,
+		TargetScopes: slices.Clone(req.EmpiricalFailureTargets),
 		Config:       cfg.Verification,
 	})
 	status := telemetry.RunnerStatusOK
@@ -610,7 +954,7 @@ func collectReplyVerifyFiles(req *protocol.ReplyRoundRequest) (findingFiles []st
 	for i := range req.Findings {
 		findingByID[req.Findings[i].ID] = &req.Findings[i]
 	}
-	needsRun = req.IsFinalCheck
+	needsRun = req.IsFinalCheck || req.ForceEmpiricalVerification || req.VerificationOnly
 	for i := range req.Responses {
 		resp := &req.Responses[i]
 		if resp.Action != protocol.ReplyActionFix {
@@ -671,9 +1015,10 @@ func enforceReplyVerificationGates(
 			})
 			continue
 		}
-		if lvl != protocol.VerificationLevelNone && verifyOut != nil && verifyOut.HardFailure {
+		if lvl != protocol.VerificationLevelNone && replyVerificationStructured(verifyOut) &&
+			(verifyOut.UnattributedFailure || !verificationScopesPassed(verifyOut, f)) {
 			upd.NextStatus = protocol.FindingStatusPartial
-			upd.ReviewerNote = appendNote(upd.ReviewerNote, "empirical sandbox test run failed; fix the failing test/compile error before marking fixed.")
+			upd.ReviewerNote = appendNote(upd.ReviewerNote, "empirical sandbox test run failed; target verification scopes are not explicitly green (unattributed or failed test/build scope).")
 			rec.RecordGuardrail(req.SessionID, req.Round, telemetry.GuardrailPayload{
 				Guardrail: telemetry.GuardrailEmpiricalTestFailed,
 				FindingID: f.ID,
@@ -681,6 +1026,59 @@ func enforceReplyVerificationGates(
 			})
 		}
 	}
+}
+
+func replyVerificationStructured(out *ReplyVerificationOutcome) bool {
+	return out != nil && out.Status != "" && out.Status != ReplyVerifySkipped
+}
+
+// VerificationScopeForFile maps a repository file path to its verification
+// scope: the package directory for Go files (and the containing directory for
+// other languages), normalized without a leading "./".
+func VerificationScopeForFile(file string) string {
+	norm := normalizeRepoPath(file)
+	if norm == "" {
+		return ""
+	}
+	dir := path.Dir(norm)
+	if dir == "" || dir == "." || dir == "/" {
+		return "."
+	}
+	return dir
+}
+
+// VerificationScopesForFinding returns the target file scope and paired test
+// scope for a Finding. Go tests are co-located in the same package directory.
+func VerificationScopesForFinding(f *protocol.Finding) (target, paired string) {
+	if f == nil {
+		return "", ""
+	}
+	target = VerificationScopeForFile(f.File)
+	return target, target
+}
+
+func verificationScopesPassed(out *ReplyVerificationOutcome, f *protocol.Finding) bool {
+	if out == nil {
+		return false
+	}
+	target, paired := VerificationScopesForFinding(f)
+	if target == "" {
+		return false
+	}
+	passed := make(map[string]bool, len(out.PassedScopes))
+	for _, scope := range out.PassedScopes {
+		passed[strings.TrimSpace(scope)] = true
+	}
+	failed := make(map[string]bool, len(out.FailedScopes))
+	for _, scope := range out.FailedScopes {
+		failed[strings.TrimSpace(scope)] = true
+	}
+	for _, scope := range []string{target, paired} {
+		if !passed[scope] || failed[scope] {
+			return false
+		}
+	}
+	return true
 }
 
 func appendNote(base, extra string) string {
@@ -797,42 +1195,47 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 	repoCtx.SpecDocsComplete = specDocsComplete
 	repoCtx.SpecDocsBytes = specDocsBytes
 	repoCtx.SpecDocsOmitted = len(omittedSpecDocs)
-	specDiffBody := buildInlineShardDiff(req.NetDiff)
-	if diffpack.EffectivePromptBytes(specDiffBody) <= inlineCapForModel(specModel) {
-		repoCtx.SpecInlineDiff = specDiffBody
-		repoCtx.SpecDiffComplete = true
-	}
+	specDiff := BuildProgressiveSpecDiff(req.NetDiff, inlineCapForModel(specModel))
+	repoCtx.SpecInlineDiff = specDiff.Body
+	repoCtx.SpecDiffComplete = specDiff.Complete
+	repoCtx.SpecDiffUnexpanded = specDiff.Pointers
 
-	shards := PlanShards(repoRoot, req.NetDiff, req.ChangedFiles, cfg.Session)
-	shards = packReviewShards(treeFS, shards, lenses)
+	var shardSrc fs.FS
+	if treeFS != nil {
+		shardSrc = treeFS
+	} else {
+		shardSrc = os.DirFS(repoRoot)
+	}
+	shards := PlanShardsForLenses(shardSrc, repoRoot, req.NetDiff, req.ChangedFiles, cfg.Session, lenses)
 	contextCompileMs := elapsedMs(o.now().Sub(compileStart))
 	shardPatchPaths := writeShardPatches(stateRoot, &layout, req.SessionID, shards, patchPath)
 	ckpt := openWaveCheckpoint(stateRoot, req.TreeSHA, req.BaseTreeSHA, allPrecedents, &cfg, req.NoCache)
 	capture := newReplayCapture(stateRoot, req.SessionID, &cfg, o)
 
 	prep := &round1Prep{
-		repoRoot:          repoRoot,
-		round:             effRound,
-		layout:            layout,
-		stateRoot:         stateRoot,
-		cfg:               cfg,
-		rec:               rec,
-		sessionDir:        sessionDir,
-		canonicalDocs:     docs,
-		allPrecedents:     allPrecedents,
-		matchedPrecedents: matched,
-		specDisc:          specDisc,
-		manifest:          manifest,
-		repoCtx:           repoCtx,
-		shards:            shards,
-		shardPatchPaths:   shardPatchPaths,
-		treeFS:            treeFS,
-		oldTreeFS:         oldTreeFS,
-		contextCompileMs:  contextCompileMs,
-		ckpt:              ckpt,
-		replay:            capture,
-		warnings:          warnings,
-		lensTiers:         resolvedLensTierMap(lenses),
+		repoRoot:              repoRoot,
+		round:                 effRound,
+		layout:                layout,
+		stateRoot:             stateRoot,
+		cfg:                   cfg,
+		rec:                   rec,
+		sessionDir:            sessionDir,
+		canonicalDocs:         docs,
+		allPrecedents:         allPrecedents,
+		matchedPrecedents:     matched,
+		specDisc:              specDisc,
+		manifest:              manifest,
+		repoCtx:               repoCtx,
+		shards:                shards,
+		shardPatchPaths:       shardPatchPaths,
+		treeFS:                treeFS,
+		oldTreeFS:             oldTreeFS,
+		contextCompileMs:      contextCompileMs,
+		ckpt:                  ckpt,
+		replay:                capture,
+		warnings:              warnings,
+		lensTiers:             resolvedLensTierMap(lenses),
+		simplificationEnabled: simplificationLensEnabled(lenses),
 	}
 	prep.tasks, prep.skippedSummaries = o.buildWaveTasks(prep, req, lenses, specDisc.Found, archAnalysis.Active)
 	closeOnErr = false
@@ -889,34 +1292,17 @@ func (o *Orchestrator) buildWaveTasks(
 ) (tasks []waveTask, skipped []protocol.LensRunSummary) {
 	skipped = make([]protocol.LensRunSummary, 0)
 	nonTier3 := hasNonTier3Shards(prep.shards)
-	recordSkip := func(l *lens.ResolvedLens, reason string) {
-		skipped = append(skipped, protocol.LensRunSummary{
-			Lens:           l.ID,
-			Status:         "skipped",
-			ResolvedSource: l.ResolvedSource,
-			SkipReason:     reason,
-		})
-		prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
-			Role:            l.ID,
-			LensSource:      toTelemetryLensSource(l.ResolvedSource),
-			SandboxMode:     l.SandboxMode,
-			Runner:          l.Runner,
-			Model:           l.Model,
-			Status:          telemetry.RunnerStatusSkipped,
-			SkipOrErrorCode: reason,
-		})
-	}
 
 	for i := range lenses {
-		l := lenses[i]
+		l := &lenses[i]
 		if !l.Enabled {
-			recordSkip(&l, skipReasonDisabled)
+			skipped = appendSkippedLens(prep, req, skipped, l, skipReasonDisabled)
 			continue
 		}
 		if isGlobalWaveLens(l.ID) {
-			reason := o.globalLensSkipReason(&l, req, specFound, archActive)
+			reason := o.globalLensSkipReason(l, req, specFound, archActive)
 			if reason != "" {
-				recordSkip(&l, reason)
+				skipped = appendSkippedLens(prep, req, skipped, l, reason)
 				continue
 			}
 			if l.ID == lensIDArchitecture {
@@ -924,33 +1310,111 @@ func (o *Orchestrator) buildWaveTasks(
 				prep.archPlannedShardCount = len(archCtxs)
 				for k := range archCtxs {
 					ctxCopy := archCtxs[k]
-					tasks = append(tasks, waveTask{lens: l, repoCtx: &ctxCopy})
+					tasks = append(tasks, waveTask{lens: *l, repoCtx: &ctxCopy})
 				}
 				continue
 			}
-			tasks = append(tasks, waveTask{lens: l, repoCtx: &prep.repoCtx})
+			tasks = append(tasks, waveTask{lens: *l, repoCtx: &prep.repoCtx})
 			continue
 		}
 		if len(prep.shards) == 0 {
-			if !lens.ShouldActivate(&l, req.ChangedFiles) {
-				recordSkip(&l, skipReasonPathFilter)
+			reason := nonGlobalNoShardSkipReason(prep, l, req)
+			if reason != "" {
+				skipped = appendSkippedLens(prep, req, skipped, l, reason)
 				continue
 			}
-			tasks = append(tasks, waveTask{lens: l, repoCtx: &prep.repoCtx})
+			tasks = append(tasks, waveTask{lens: *l, repoCtx: &prep.repoCtx})
 			continue
 		}
 		for j := range prep.shards {
 			s := &prep.shards[j]
-			reason := shardLensSkipReason(&l, s, nonTier3)
+			reason := nonGlobalShardSkipReason(prep, l, s, nonTier3)
 			if reason != "" {
-				recordSkip(&l, reason)
+				skipped = appendSkippedLens(prep, req, skipped, l, reason)
 				continue
 			}
 			scoped := buildShardRepoContext(prep, s, len(prep.shards))
-			tasks = append(tasks, waveTask{lens: l, shard: s, repoCtx: &scoped})
+			tasks = append(tasks, waveTask{lens: *l, shard: s, repoCtx: &scoped})
 		}
 	}
 	return tasks, skipped
+}
+
+func appendSkippedLens(
+	prep *round1Prep,
+	req *protocol.Round1Request,
+	skipped []protocol.LensRunSummary,
+	l *lens.ResolvedLens,
+	reason string,
+) []protocol.LensRunSummary {
+	skipped = append(skipped, protocol.LensRunSummary{
+		Lens:           l.ID,
+		Status:         "skipped",
+		ResolvedSource: l.ResolvedSource,
+		SkipReason:     reason,
+	})
+	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, &telemetry.RunnerInvocationPayload{
+		Role:            l.ID,
+		LensSource:      toTelemetryLensSource(l.ResolvedSource),
+		SandboxMode:     l.SandboxMode,
+		Runner:          l.Runner,
+		Model:           l.Model,
+		Status:          telemetry.RunnerStatusSkipped,
+		SkipOrErrorCode: reason,
+	})
+	return skipped
+}
+
+func nonGlobalNoShardSkipReason(prep *round1Prep, l *lens.ResolvedLens, req *protocol.Round1Request) string {
+	if !lens.ShouldActivate(l, req.ChangedFiles) {
+		return skipReasonPathFilter
+	}
+	return standardsShardSkipReason(l, prep, req.ChangedFiles)
+}
+
+func nonGlobalShardSkipReason(prep *round1Prep, l *lens.ResolvedLens, s *ReviewShard, nonTier3 bool) string {
+	if reason := shardLensSkipReason(l, s, nonTier3); reason != "" {
+		return reason
+	}
+	return standardsShardSkipReason(l, prep, s.Files)
+}
+
+func simplificationLensEnabled(lenses []lens.ResolvedLens) bool {
+	for i := range lenses {
+		if lenses[i].ID == lensIDSimplification && lenses[i].Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+// standardsShardSkipReason implements the exact zero-documented-standards skip
+// matrix: skip only when repo-level CanonicalDocs is empty, the current shard
+// matches no rule Precedent, and simplification is enabled.
+func standardsShardSkipReason(l *lens.ResolvedLens, prep *round1Prep, shardFiles []string) string {
+	if l == nil || l.ID != lensIDStandards || prep == nil {
+		return ""
+	}
+	if len(prep.canonicalDocs.All()) > 0 {
+		return ""
+	}
+	if !prep.simplificationEnabled {
+		return ""
+	}
+	if shardMatchesRulePrecedent(prep.allPrecedents, shardFiles) {
+		return ""
+	}
+	return skipReasonNoDocumentedStandards
+}
+
+func shardMatchesRulePrecedent(precedents []memory.Precedent, shardFiles []string) bool {
+	matched := memory.MatchPrecedents(precedents, shardFiles)
+	for i := range matched {
+		if matched[i].Kind == protocol.PrecedentKindRule {
+			return true
+		}
+	}
+	return false
 }
 
 func isGlobalWaveLens(id string) bool {
@@ -996,6 +1460,8 @@ func buildShardRepoContext(prep *round1Prep, s *ReviewShard, totalShards int) Re
 	copied.TotalShards = totalShards
 	copied.ShardFiles = slices.Clone(s.Files)
 	copied.ShardEffBytes = s.EffBytes
+	copied.ShardTier = s.Tier
+	copied.ShardTierKnown = true
 	copied.ShardPack = s.Pack
 	return copied
 }
@@ -1014,21 +1480,31 @@ func (o *Orchestrator) verificationSkipReason(req *protocol.Round1Request) strin
 }
 
 type lensExecResult struct {
-	report      *LensReport
-	summary     protocol.LensRunSummary
-	warning     *protocol.Warning
-	inputTokens int64
-	aborted     bool
+	report       *LensReport
+	summary      protocol.LensRunSummary
+	warning      *protocol.Warning
+	inputTokens  int64
+	outputTokens int64
+	aborted      bool
+}
+
+type lensWaveResult struct {
+	reports        []LensReport
+	summaries      []protocol.LensRunSummary
+	warnings       []protocol.Warning
+	inputTokens    int64
+	outputTokens   int64
+	budgetExceeded bool
 }
 
 func (o *Orchestrator) executeLenses(
 	ctx context.Context,
 	req *protocol.Round1Request,
 	prep *round1Prep,
-) (reports []LensReport, summaries []protocol.LensRunSummary, warnings []protocol.Warning, totalInputTokens int64, budgetExceeded bool) {
+) lensWaveResult {
 	count := len(prep.tasks)
 	if count == 0 {
-		return nil, nil, nil, 0, false
+		return lensWaveResult{}
 	}
 
 	waveCtx, cancelWave := context.WithCancel(ctx)
@@ -1039,6 +1515,7 @@ func (o *Orchestrator) executeLenses(
 	sem := make(chan struct{}, concurrency)
 
 	var usedTokens atomic.Int64
+	var usedOutputTokens atomic.Int64
 	var exceeded atomic.Bool
 	var wg sync.WaitGroup
 	for i := range count {
@@ -1054,7 +1531,8 @@ func (o *Orchestrator) executeLenses(
 			task := &prep.tasks[idx]
 			res := o.executeOneLens(waveCtx, req, prep, task)
 			results[idx] = res
-			if res.inputTokens > 0 {
+			if res.inputTokens > 0 || res.outputTokens > 0 {
+				usedOutputTokens.Add(res.outputTokens)
 				nowUsed := usedTokens.Add(res.inputTokens)
 				if req.MaxInputTokens > 0 && req.PriorInputTokens+nowUsed > req.MaxInputTokens {
 					exceeded.Store(true)
@@ -1065,20 +1543,24 @@ func (o *Orchestrator) executeLenses(
 	}
 	wg.Wait()
 
+	var wave lensWaveResult
 	for i := range results {
 		res := &results[i]
 		if res.aborted {
 			continue
 		}
-		summaries = append(summaries, res.summary)
+		wave.summaries = append(wave.summaries, res.summary)
 		if res.report != nil {
-			reports = append(reports, *res.report)
+			wave.reports = append(wave.reports, *res.report)
 		}
 		if res.warning != nil {
-			warnings = append(warnings, *res.warning)
+			wave.warnings = append(wave.warnings, *res.warning)
 		}
 	}
-	return reports, summaries, warnings, usedTokens.Load(), exceeded.Load()
+	wave.inputTokens = usedTokens.Load()
+	wave.outputTokens = usedOutputTokens.Load()
+	wave.budgetExceeded = exceeded.Load()
+	return wave
 }
 
 func (o *Orchestrator) executeOneLens(
@@ -1125,14 +1607,14 @@ func (o *Orchestrator) executeVerificationLens(
 ) lensExecResult {
 	assetDirs, err := lens.MaterializeAssets(o.cacheRoot, l)
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, l.Runner, 0, 0, 0, nil, err)
+		return o.recordLensFailure(prep, req.SessionID, l, l.Runner, 0, 0, 0, nil, protocol.TokenUsage{}, err)
 	}
 	readOnlyDirs := appendExistingDir(assetDirs, prep.sessionDir)
 
 	runnerName := defaultIfEmpty(l.Runner, defaultIfEmpty(prep.cfg.LeadReviewer.Runner, config.DefaultRunner))
 	r, err := o.runnerFactory(runnerName)
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, runnerName, 0, 0, 0, nil, err)
+		return o.recordLensFailure(prep, req.SessionID, l, runnerName, 0, 0, 0, nil, protocol.TokenUsage{}, err)
 	}
 
 	rulePrecedents := make([]memory.Precedent, 0)
@@ -1163,7 +1645,7 @@ func (o *Orchestrator) executeVerificationLens(
 		Config:         prep.cfg.Verification,
 		LeadModel:      prep.cfg.LeadReviewer.Model,
 		Ephemeral:      !prep.cfg.Session.KeepRunnerSessions,
-		Effort:         lensReasoningEffort(l),
+		Effort:         lensReasoningEffort(l, &prep.repoCtx, prep.simplificationEnabled),
 	})
 	dur := outcome.Duration
 	if dur <= 0 {
@@ -1173,7 +1655,7 @@ func (o *Orchestrator) executeVerificationLens(
 	effRunner := defaultIfEmpty(outcome.RunnerName, runnerName)
 	effModel := defaultIfEmpty(outcome.Model, l.Model)
 	if runErr != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, effRunner, dur, 0, 0, nil, runErr)
+		return o.recordLensFailure(prep, req.SessionID, l, effRunner, dur, 0, 0, nil, outcome.Tokens, runErr)
 	}
 
 	if outcome.EnvUnavailable {
@@ -1206,11 +1688,13 @@ func (o *Orchestrator) executeVerificationLens(
 				Lens:    l.ID,
 				Message: msg,
 			},
+			inputTokens:  outcome.Tokens.InputTokens,
+			outputTokens: outcome.Tokens.OutputTokens,
 		}
 	}
 
 	if strings.TrimSpace(outcome.Report) == "" {
-		return o.recordLensFailure(prep, req.SessionID, l, effRunner, dur, 0, 0, nil, errors.New("empty verification report"))
+		return o.recordLensFailure(prep, req.SessionID, l, effRunner, dur, 0, 0, nil, outcome.Tokens, errors.New("empty verification report"))
 	}
 
 	payload := &telemetry.RunnerInvocationPayload{
@@ -1237,7 +1721,8 @@ func (o *Orchestrator) executeVerificationLens(
 			ResolvedSource: l.ResolvedSource,
 			DurationMs:     elapsedMs(dur),
 		},
-		inputTokens: outcome.Tokens.InputTokens,
+		inputTokens:  outcome.Tokens.InputTokens,
+		outputTokens: outcome.Tokens.OutputTokens,
 	}
 }
 
@@ -1273,10 +1758,10 @@ func (o *Orchestrator) executeNativeCmdLens(
 		dur = o.now().Sub(start)
 	}
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, cmdName, dur, int64(len(prompt)), 0, nil, err)
+		return o.recordLensFailure(prep, req.SessionID, l, cmdName, dur, int64(len(prompt)), 0, nil, res.Tokens, err)
 	}
 	if strings.TrimSpace(res.Output) == "" {
-		return o.recordLensFailure(prep, req.SessionID, l, cmdName, dur, int64(len(prompt)), 0, nil, errors.New("empty native command output"))
+		return o.recordLensFailure(prep, req.SessionID, l, cmdName, dur, int64(len(prompt)), 0, nil, res.Tokens, errors.New("empty native command output"))
 	}
 
 	payload := &telemetry.RunnerInvocationPayload{
@@ -1306,8 +1791,9 @@ func (o *Orchestrator) executeNativeCmdLens(
 			ResolvedSource: l.ResolvedSource,
 			DurationMs:     elapsedMs(dur),
 		},
-		warning:     buildAmplificationWarning(l.ID, prompt, res.Tokens.InputTokens),
-		inputTokens: res.Tokens.InputTokens,
+		warning:      buildAmplificationWarning(l.ID, prompt, res.Tokens.InputTokens),
+		inputTokens:  res.Tokens.InputTokens,
+		outputTokens: res.Tokens.OutputTokens,
 	}
 }
 
@@ -1321,7 +1807,7 @@ func (o *Orchestrator) executeSkillLens(
 ) lensExecResult {
 	assetDirs, err := lens.MaterializeAssets(o.cacheRoot, l)
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, l.Runner, 0, 0, 0, nil, err)
+		return o.recordLensFailure(prep, req.SessionID, l, l.Runner, 0, 0, 0, nil, protocol.TokenUsage{}, err)
 	}
 	readOnlyDirs := appendExistingDir(assetDirs, prep.sessionDir)
 
@@ -1334,74 +1820,65 @@ func (o *Orchestrator) executeSkillLens(
 	runnerName := defaultIfEmpty(l.Runner, defaultIfEmpty(prep.cfg.LeadReviewer.Runner, config.DefaultRunner))
 	r, err := o.runnerFactory(runnerName)
 	if err != nil {
-		return o.recordLensFailure(prep, req.SessionID, l, runnerName, 0, int64(len(prompt)), lensMaxTurns(l, repoCtx), repoCtx, err)
+		return o.recordLensFailure(prep, req.SessionID, l, runnerName, 0, int64(len(prompt)), lensMaxTurns(l, repoCtx), repoCtx, protocol.TokenUsage{}, err)
 	}
 
 	maxTurns := lensMaxTurns(l, repoCtx)
-	start := o.now()
-	res, err := r.Run(ctx, protocol.RunRequest{
-		Role:         l.ID,
-		WorkDir:      prep.repoRoot,
-		SandboxMode:  protocol.SandboxRepoReadOnly,
-		ReadOnlyDirs: readOnlyDirs,
-		Prompt:       prompt,
-		JSONSchema:   "", // Review Lenses always emit free Markdown.
-		Model:        l.Model,
-		Effort:       lensReasoningEffort(l),
-		MaxTurns:     maxTurns,
-		Timeout:      timeout,
-		Ephemeral:    !prep.cfg.Session.KeepRunnerSessions,
+	res := o.runBoundedSkillLens(ctx, &boundedSkillLensConfig{
+		cfg:                 &prep.cfg,
+		rec:                 prep.rec,
+		sessionID:           req.SessionID,
+		round:               prep.round,
+		lens:                l,
+		repoCtx:             repoCtx,
+		architectureSignals: effectiveArchSignals(prep, l),
+		runner:              r,
+		runnerName:          runnerName,
+		model:               l.Model,
+		workDir:             prep.repoRoot,
+		sandboxMode:         protocol.SandboxRepoReadOnly,
+		readOnlyDirs:        readOnlyDirs,
+		prompt:              prompt,
+		maxTurns:            maxTurns,
+		timeout:             timeout,
+		effort:              lensReasoningEffort(l, repoCtx, prep.simplificationEnabled),
+		disableTools:        l.ID == lensIDSimplification && l.ResolvedSource == protocol.LensResolvedVendored,
+		ephemeral:           !prep.cfg.Session.KeepRunnerSessions,
+		allowTimeoutRetry:   l.ID == lensIDArchitecture,
+		allowMaxTurnsRetry:  true,
+		timeoutRetryBlock:   archTimeoutZeroToolRetryBlock,
+		emptyOutputError:    "empty lens report",
 	})
-	dur := res.Duration
-	if dur <= 0 {
-		dur = o.now().Sub(start)
-	}
-	if err != nil {
-		if o.canRetryArchZeroTool(ctx, req, repoCtx, l, timeout, err) {
-			return o.executeArchZeroToolRetry(ctx, req, prep, r, l, repoCtx, readOnlyDirs, prompt, runnerName, dur, timeout, maxTurns, res.Tokens, err)
+	if res.failed {
+		return lensExecResult{
+			summary:      res.summary,
+			warning:      res.warning,
+			inputTokens:  res.inputTokens,
+			outputTokens: res.outputTokens,
 		}
-		if o.canRetryMaxTurns(ctx, l, err) {
-			return o.executeMaxTurnsZeroToolRetry(ctx, req, prep, r, l, readOnlyDirs, prompt, runnerName, dur, timeout, maxTurns, res.Tokens, repoCtx, err)
-		}
-		return o.recordLensFailure(prep, req.SessionID, l, runnerName, dur, int64(len(prompt)), maxTurns, repoCtx, err)
 	}
-	if strings.TrimSpace(res.Output) == "" {
-		return o.recordLensFailure(prep, req.SessionID, l, runnerName, dur, int64(len(prompt)), maxTurns, repoCtx, errors.New("empty lens report"))
+	warning := res.warning
+	if warning == nil {
+		warning = buildAmplificationWarning(l.ID, prompt, res.inputTokens)
 	}
-
-	payload := &telemetry.RunnerInvocationPayload{
-		Role:                l.ID,
-		LensSource:          toTelemetryLensSource(l.ResolvedSource),
-		SandboxMode:         protocol.SandboxRepoReadOnly,
-		Runner:              runnerName,
-		Model:               l.Model,
-		Status:              telemetry.RunnerStatusOK,
-		ArchitectureSignals: effectiveArchSignals(prep, l),
-		DurationMs:          elapsedMs(dur),
-		PromptBytes:         int64(len(prompt)),
-		OutputBytes:         int64(len(res.Output)),
-		MaxTurns:            intPtrIfPositive(maxTurns),
-	}
-	applyPackTelemetry(payload, l, repoCtx)
-	applyPromptTelemetry(payload, prompt)
-	fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, runnerName, l.Model, res.Tokens))
-	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
 	return lensExecResult{
 		report: &LensReport{
-			LensID: l.ID,
-			Source: l.ResolvedSource,
-			Report: res.Output,
+			LensID:          l.ID,
+			Source:          l.ResolvedSource,
+			Report:          res.reportText,
+			UnverifiedRetry: res.unverifiedRetry,
 		},
-		summary: protocol.LensRunSummary{
-			Lens:           l.ID,
-			Status:         "ok",
-			ResolvedSource: l.ResolvedSource,
-			DurationMs:     elapsedMs(dur),
-		},
-		warning:     buildAmplificationWarning(l.ID, prompt, res.Tokens.InputTokens),
-		inputTokens: res.Tokens.InputTokens,
+		summary:      res.summary,
+		warning:      warning,
+		inputTokens:  res.inputTokens,
+		outputTokens: res.outputTokens,
 	}
 }
+
+const archTimeoutZeroToolRetryBlock = "\n<cr_zero_tool_retry_override>\n" +
+	"- ZERO-TOOL TIMEOUT RECOVERY (MANDATORY): Previous multi-turn exploration timed out. Call ZERO tools (do NOT call read_file, search, or any command). " +
+	"Synthesize your complete [P1..P4] single-root-cause Markdown architectural review in a single turn strictly from the inlined <cr_arch_shard_payload>/<cr_inline_production_diff>, <cr_arch_global_skeleton>, <cr_authority_docs>, package_imports, and the remaining context above.\n" +
+	"</cr_zero_tool_retry_override>\n"
 
 func effectiveArchSignals(prep *round1Prep, l *lens.ResolvedLens) []string {
 	if prep == nil || l == nil || l.ID != lensIDArchitecture {
@@ -1433,6 +1910,7 @@ func (*Orchestrator) recordLensFailure(
 	promptBytes int64,
 	maxTurns int,
 	repoCtx *RepoContextSummary,
+	tokens protocol.TokenUsage,
 	err error,
 ) lensExecResult {
 	statusStr, telStatus, warnCode := classifyLensRunError(err)
@@ -1451,6 +1929,7 @@ func (*Orchestrator) recordLensFailure(
 		MaxTurns:            intPtrIfPositive(maxTurns),
 	}
 	applyPackTelemetry(payload, l, repoCtx)
+	fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, runnerName, l.Model, tokens))
 	prep.rec.RecordRunnerInvocation(sessionID, prep.round, payload)
 
 	return lensExecResult{
@@ -1465,6 +1944,8 @@ func (*Orchestrator) recordLensFailure(
 			Lens:    l.ID,
 			Message: fmt.Sprintf("lens %q %s: %v", l.ID, statusStr, err),
 		},
+		inputTokens:  tokens.InputTokens,
+		outputTokens: tokens.OutputTokens,
 	}
 }
 
@@ -1474,7 +1955,7 @@ func (o *Orchestrator) runLeadRound1(
 	prep *round1Prep,
 	reports []LensReport,
 	lensRuns []protocol.LensRunSummary,
-) (protocol.LeadRound1Output, int64, error) {
+) (out protocol.LeadRound1Output, inputTokens, outputTokens int64, err error) {
 	leadTimeout := prep.cfg.LeadReviewer.Timeout.Std()
 	if leadTimeout <= 0 {
 		leadTimeout = config.DefaultLeadTimeout
@@ -1493,12 +1974,14 @@ func (o *Orchestrator) runLeadRound1(
 
 	outputs := make([]protocol.LeadRound1Output, len(outcomes))
 	var totalTokens int64
+	var totalOutputTokens int64
 	var firstErr error
 	firstSuccess := -1
 	for i := range outcomes {
 		outcome := &outcomes[i]
 		outputs[i] = outcome.output
 		totalTokens += outcome.tokens
+		totalOutputTokens += outcome.outputTokens
 		switch {
 		case outcome.runErr != nil && firstErr == nil:
 			firstErr = fmt.Errorf("lead reviewer round %d failed: %w", prep.round, outcome.runErr)
@@ -1512,6 +1995,7 @@ func (o *Orchestrator) runLeadRound1(
 	merged := mergeLeadRound1Outputs(outputs)
 	var dropped int
 	merged.NewFindings, dropped = TrimLeadNewFindingsAdvisories(merged.NewFindings, AdvisorySessionCap)
+	dropped += prepass.Funnel.AdvisoryDropped
 	mergedCount := 0
 	for i := range outcomes {
 		if outcomes[i].runErr == nil && outcomes[i].unmarshalErr == nil {
@@ -1520,9 +2004,9 @@ func (o *Orchestrator) runLeadRound1(
 	}
 	o.recordLeadRound1Telemetry(req, prep, outcomes, &prepass, mergedCount, dropped, firstSuccess)
 	if firstErr != nil {
-		return protocol.LeadRound1Output{}, totalTokens, firstErr
+		return protocol.LeadRound1Output{}, totalTokens, totalOutputTokens, firstErr
 	}
-	return merged, totalTokens, nil
+	return merged, totalTokens, totalOutputTokens, nil
 }
 
 func (o *Orchestrator) invokeLeadRound1Batches(
@@ -1676,6 +2160,7 @@ func leadBatchClusterGroups(prepass *LeadPrepassResult) [][]CandidateCluster {
 type leadRound1ChunkOutcome struct {
 	output       protocol.LeadRound1Output
 	tokens       int64
+	outputTokens int64
 	runErr       error
 	unmarshalErr error
 	schemaRes    runner.SchemaRunResult
@@ -1724,7 +2209,7 @@ func (*Orchestrator) invokeLeadRound1Chunk(
 		Prompt:           prompt,
 		JSONSchema:       LeadRound1JSONSchema,
 		Model:            route.Model,
-		Effort:           protocol.ReasoningEffortMedium,
+		Effort:           round1LeadReasoningEffort(route),
 		MaxTurns:         0,
 		DisableTools:     true,
 		Timeout:          leadTimeout,
@@ -1734,13 +2219,14 @@ func (*Orchestrator) invokeLeadRound1Chunk(
 	prep.replay.WriteLeadOutput(prep.round, label, schemaRes.JSON)
 
 	outcome := leadRound1ChunkOutcome{
-		tokens:     schemaRes.Tokens.InputTokens,
-		runErr:     err,
-		schemaRes:  schemaRes,
-		prompt:     prompt,
-		runnerName: route.Runner,
-		model:      route.Model,
-		reason:     route.Reason,
+		tokens:       schemaRes.Tokens.InputTokens,
+		outputTokens: schemaRes.Tokens.OutputTokens,
+		runErr:       err,
+		schemaRes:    schemaRes,
+		prompt:       prompt,
+		runnerName:   route.Runner,
+		model:        route.Model,
+		reason:       route.Reason,
 	}
 	if err != nil {
 		return outcome

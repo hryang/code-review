@@ -3,27 +3,37 @@ package reviewer
 import (
 	"fmt"
 	"path"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/protocol"
 )
 
-type leadVerificationPacket struct {
-	finding   protocol.Finding
-	response  *protocol.FindingResponse
-	slices    []diffpack.FileSlice
-	empirical string
-}
+const (
+	empiricalCloseTag    = "</cr_empirical_test_run>"
+	empiricalTruncNotice = "\n... [empirical output truncated; inspect workspace files in at most 1 parallel Read turn]\n"
+)
 
-type leadRound2VerificationPlan struct {
-	packets             []leadVerificationPacket
-	unownedSlices       []diffpack.FileSlice
-	unownedTotalEff     int
-	unownedTruncated    bool
-	truncated           bool
-	empiricalReport     string
-	fullEmpiricalReport string
+// leadDeltaHunk is one parsed unified-diff hunk with a readable source line
+// span and deterministic changed-symbol index.
+type leadDeltaHunk struct {
+	Path         string
+	OldPath      string
+	Status       string
+	FileHeader   string
+	Raw          string
+	OldStart     int
+	OldCount     int
+	NewStart     int
+	NewCount     int
+	StartLine    int
+	EndLine      int
+	AddedLines   int
+	DeletedLines int
+	EffBytes     int
+	Order        int
 }
 
 func pendingBlockingFindings(findings []protocol.Finding) []protocol.Finding {
@@ -41,112 +51,115 @@ func pendingBlockingFindings(findings []protocol.Finding) []protocol.Finding {
 	return active
 }
 
-func buildLeadRound2VerificationPlan(req *protocol.ReplyRoundRequest) leadRound2VerificationPlan {
-	plan := leadRound2VerificationPlan{}
-	if req == nil {
-		return plan
+func parseLeadDeltaHunks(deltaDiff string) []leadDeltaHunk {
+	slices := diffpack.SplitUnifiedDiff(deltaDiff, nil)
+	if len(slices) == 0 {
+		return nil
 	}
-	plan.empiricalReport = strings.TrimSpace(req.EmpiricalTestReport)
-	slices := diffpack.SplitUnifiedDiff(req.DeltaDiff, nil)
-	if slices == nil {
-		slices = []diffpack.FileSlice{}
-	}
-	assigned := make([]bool, len(slices))
-	responses := make(map[string]*protocol.FindingResponse, len(req.Responses))
-	for i := range req.Responses {
-		resp := &req.Responses[i]
-		responses[resp.FindingID] = resp
-	}
-	active := pendingBlockingFindings(req.Findings)
-	for i := range active {
-		finding := &active[i]
-		packet, matched := buildVerificationPacket(finding, responses[finding.ID], slices, &plan)
-		for _, idx := range matched {
-			assigned[idx] = true
-		}
-		plan.packets = append(plan.packets, packet)
-	}
+	out := make([]leadDeltaHunk, 0)
 	for i := range slices {
-		if assigned[i] {
-			continue
-		}
-		plan.unownedSlices = append(plan.unownedSlices, slices[i])
-		plan.unownedTotalEff += diffpack.EffectivePromptBytes(slices[i].RawPatch)
+		out = append(out, splitFileSliceIntoHunks(&slices[i], len(out))...)
 	}
-	plan.unownedTruncated = plan.unownedTotalEff > leadUnownedDeltaBudget
-	plan.truncated = plan.truncated || plan.unownedTruncated
-	if plan.empiricalReport != "" && !plan.empiricalFullyRepresented() {
-		full, truncated := boundEmpiricalReport(plan.empiricalReport)
-		plan.fullEmpiricalReport = full
-		if truncated {
-			plan.truncated = true
-		}
-	}
-	return plan
+	return out
 }
 
-// empiricalFullyRepresented reports whether every empirical report layer is
-// already inlined verbatim in at least one verification packet.
-func (p *leadRound2VerificationPlan) empiricalFullyRepresented() bool {
-	if p == nil || len(p.packets) == 0 || strings.TrimSpace(p.empiricalReport) == "" {
-		return false
+func splitFileSliceIntoHunks(slice *diffpack.FileSlice, order int) []leadDeltaHunk {
+	if slice == nil {
+		return nil
 	}
-	_, body := splitEmpiricalBlock(p.empiricalReport)
-	layers := splitEmpiricalLayers(body)
-	if len(layers) == 0 {
-		target := strings.TrimSpace(body)
-		if target == "" {
-			return false
+	filePath := diffpack.NormalizeRepoPath(slice.Path)
+	oldPath := diffpack.NormalizeRepoPath(slice.OldPath)
+	lines := strings.SplitAfter(slice.RawPatch, "\n")
+	starts := make([]int, 0)
+	for i := range lines {
+		if strings.HasPrefix(lines[i], "@@ ") {
+			starts = append(starts, i)
 		}
-		for i := range p.packets {
-			if strings.Contains(p.packets[i].empirical, target) {
-				return true
-			}
-		}
-		return false
 	}
-	for _, layer := range layers {
-		target := strings.TrimSpace(layer)
-		if target == "" {
+	if len(starts) == 0 {
+		raw := strings.TrimRight(slice.RawPatch, "\n")
+		if strings.TrimSpace(raw) == "" {
+			return nil
+		}
+		hunk := leadDeltaHunk{
+			Path:      filePath,
+			OldPath:   oldPath,
+			Status:    slice.Status,
+			Raw:       raw + "\n",
+			StartLine: 1,
+			EndLine:   1,
+			EffBytes:  diffpack.EffectivePromptBytes(raw + "\n"),
+			Order:     order,
+		}
+		hunk.AddedLines, hunk.DeletedLines = countHunkDiffLines(hunk.Raw)
+		return []leadDeltaHunk{hunk}
+	}
+	fileHeader := strings.Join(lines[:starts[0]], "")
+	out := make([]leadDeltaHunk, 0, len(starts))
+	for n, start := range starts {
+		end := len(lines)
+		if n+1 < len(starts) {
+			end = starts[n+1]
+		}
+		raw := strings.Join(lines[start:end], "")
+		raw = strings.TrimLeft(raw, "\n")
+		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		covered := false
-		for i := range p.packets {
-			if strings.Contains(p.packets[i].empirical, target) {
-				covered = true
-				break
-			}
+		header := strings.TrimSuffix(lines[start], "\n")
+		match := hunkHeaderRE.FindStringSubmatch(header)
+		if match == nil {
+			continue
 		}
-		if !covered {
-			return false
+		oldStart, oldCount := parseHunkSpan(match[1], match[2])
+		newStart, newCount := parseHunkSpan(match[3], match[4])
+		spanStart, spanEnd := hunkSourceSpan(oldStart, oldCount, newStart, newCount)
+		hunk := leadDeltaHunk{
+			Path:       filePath,
+			OldPath:    oldPath,
+			Status:     slice.Status,
+			FileHeader: fileHeader,
+			Raw:        raw,
+			OldStart:   oldStart,
+			OldCount:   oldCount,
+			NewStart:   newStart,
+			NewCount:   newCount,
+			StartLine:  spanStart,
+			EndLine:    spanEnd,
+			EffBytes:   diffpack.EffectivePromptBytes(raw),
+			Order:      order + n,
 		}
+		hunk.AddedLines, hunk.DeletedLines = countHunkDiffLines(raw)
+		out = append(out, hunk)
 	}
-	return true
+	return out
 }
 
-func buildVerificationPacket(
-	finding *protocol.Finding,
-	resp *protocol.FindingResponse,
-	slices []diffpack.FileSlice,
-	plan *leadRound2VerificationPlan,
-) (result leadVerificationPacket, matchedIdx []int) {
-	matchedIdx = matchingSliceIndices(slices, finding)
-	matchedSlices := make([]diffpack.FileSlice, 0, len(matchedIdx))
-	matchedPaths := make([]string, 0, len(matchedIdx))
-	for _, idx := range matchedIdx {
-		matchedSlices = append(matchedSlices, slices[idx])
-		matchedPaths = append(matchedPaths, slices[idx].Path)
+func hunkSourceSpan(oldStart, oldCount, newStart, newCount int) (start, end int) {
+	if newCount > 0 {
+		start = max(1, newStart)
+		end = max(start, newStart+newCount-1)
+		return start, end
 	}
-	empirical, empiricalTruncated := renderEmpiricalForFinding(plan.empiricalReport, finding, matchedPaths)
-	if empiricalTruncated {
-		plan.truncated = true
+	start = max(1, oldStart)
+	count := max(oldCount, 1)
+	end = max(start, oldStart+count-1)
+	return start, end
+}
+
+func countHunkDiffLines(raw string) (added, deleted int) {
+	for line := range strings.SplitSeq(raw, "\n") {
+		if strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "--- ") {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "+"):
+			added++
+		case strings.HasPrefix(line, "-"):
+			deleted++
+		}
 	}
-	return leadVerificationPacket{
-		finding:   *finding,
-		response:  resp,
-		slices:    matchedSlices,
-		empirical: empirical,
-	}, matchedIdx
+	return added, deleted
 }
 
 func matchingSliceIndices(slices []diffpack.FileSlice, finding *protocol.Finding) []int {
@@ -154,9 +167,10 @@ func matchingSliceIndices(slices []diffpack.FileSlice, finding *protocol.Finding
 	if target == "" {
 		return nil
 	}
+	symbols := findingSymbolIdentifiers(finding)
 	matched := make([]int, 0)
 	for i := range slices {
-		if sliceMatchesFinding(&slices[i], finding, target) {
+		if sliceMatchesFindingWithSymbols(&slices[i], finding, target, symbols) {
 			matched = append(matched, i)
 		}
 	}
@@ -164,74 +178,358 @@ func matchingSliceIndices(slices []diffpack.FileSlice, finding *protocol.Finding
 }
 
 func sliceMatchesFinding(s *diffpack.FileSlice, finding *protocol.Finding, target string) bool {
+	return sliceMatchesFindingWithSymbols(s, finding, target, findingSymbolIdentifiers(finding))
+}
+
+func sliceMatchesFindingWithSymbols(
+	s *diffpack.FileSlice,
+	_ *protocol.Finding,
+	target string,
+	symbols []string,
+) bool {
 	slicePath := diffpack.NormalizeRepoPath(s.Path)
 	oldPath := diffpack.NormalizeRepoPath(s.OldPath)
 	if slicePath == target || oldPath == target {
 		return true
 	}
-	if diffpack.IsTestCodePath(slicePath) && testRelatedToFile(slicePath, target) {
+	if pairedTestForTarget(slicePath, target) {
 		return true
 	}
-	return sliceReferencesFinding(s, finding, target)
-}
-
-func testRelatedToFile(testPath, targetPath string) bool {
-	if path.Dir(testPath) == path.Dir(targetPath) {
-		return true
-	}
-	stem := diffpack.CohesiveStem(testPath)
-	return stem != "" && stem == diffpack.CohesiveStem(targetPath)
-}
-
-func sliceReferencesFinding(s *diffpack.FileSlice, finding *protocol.Finding, target string) bool {
-	raw := s.RawPatch
-	if strings.Contains(raw, target) {
-		return true
-	}
-	if dir := path.Dir(target); dir != "." && len(dir) >= 3 && strings.Contains(raw, dir) {
-		return true
-	}
-	if base := path.Base(target); base != "" && len(base) >= 4 && strings.Contains(raw, base) {
-		return true
-	}
-	for _, candidate := range titleIdentifiers(finding.Title) {
-		if containsIdentifier(raw, candidate) {
+	hunks := splitFileSliceIntoHunks(s, 0)
+	for i := range hunks {
+		if hunkModifiesSymbols(&hunks[i], symbols) {
 			return true
 		}
 	}
 	return false
 }
 
-const (
-	empiricalCloseTag    = "</cr_empirical_test_run>"
-	empiricalTruncNotice = "\n... [empirical output truncated; inspect workspace files in at most 1 parallel Read turn]\n"
+// testRelatedToFile implements the exact CohesiveStem paired-test layer:
+// foo.go pairs only with foo_test.go in the same directory, never with
+// unrelated tests in that directory or same-stem tests elsewhere.
+func testRelatedToFile(testPath, targetPath string) bool {
+	return pairedTestForTarget(testPath, targetPath)
+}
+
+func pairedTestForTarget(testPath, targetPath string) bool {
+	testNorm := diffpack.NormalizeRepoPath(testPath)
+	targetNorm := diffpack.NormalizeRepoPath(targetPath)
+	if testNorm == "" || targetNorm == "" || testNorm == targetNorm {
+		return false
+	}
+	if !diffpack.IsTestCodePath(testNorm) || diffpack.IsTestCodePath(targetNorm) {
+		return false
+	}
+	if path.Dir(testNorm) != path.Dir(targetNorm) {
+		return false
+	}
+	testStem := diffpack.CohesiveStem(testNorm)
+	targetStem := diffpack.CohesiveStem(targetNorm)
+	return testStem != "" && testStem == targetStem
+}
+
+// sliceReferencesFinding is retained as the exact layer-3 symbol-link helper;
+// path-directory substrings and whole-directory test broadcasts are forbidden.
+func sliceReferencesFinding(s *diffpack.FileSlice, finding *protocol.Finding, _ string) bool {
+	symbols := findingSymbolIdentifiers(finding)
+	hunks := splitFileSliceIntoHunks(s, 0)
+	for i := range hunks {
+		if hunkModifiesSymbols(&hunks[i], symbols) {
+			return true
+		}
+	}
+	return false
+}
+
+func hunkMatchesFinding(hunk *leadDeltaHunk, finding *protocol.Finding, target string, symbols []string) bool {
+	if hunk == nil || finding == nil {
+		return false
+	}
+	if hunk.Path == target || hunk.OldPath == target {
+		return true
+	}
+	if pairedTestForTarget(hunk.Path, target) {
+		return true
+	}
+	return hunkModifiesSymbols(hunk, symbols)
+}
+
+func hunkModifiesSymbols(hunk *leadDeltaHunk, symbols []string) bool {
+	if hunk == nil || len(symbols) == 0 {
+		return false
+	}
+	changed := extractHunkChangedSymbols(hunk.Path, hunk.Raw)
+	if len(changed) == 0 {
+		return false
+	}
+	for _, symbol := range symbols {
+		if changed[symbol] {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	goIdentifierRE    = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	nonGoIdentifierRE = regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`)
+	goDeclSymbolRE    = regexp.MustCompile(`(?m)^\s*(?:func\s+(?:\([^)]*\)\s*)?|type\s+|var\s+|const\s+)([A-Za-z_][A-Za-z0-9_]*)`)
+	nonGoDeclSymbolRE = regexp.MustCompile(`(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:func|def|function|class|struct|interface|enum|type|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	goFuncHeaderRE    = regexp.MustCompile(`func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)`)
 )
 
-// titleIdentifiers extracts symbol-like tokens from a Finding title so delta
-// hunks in caller/reference files touching the named symbol are attached.
-func titleIdentifiers(title string) []string {
-	fields := strings.FieldsFunc(collapseWhitespace(title), func(r rune) bool {
-		return !isLeadWordRune(r)
+// extractHunkChangedSymbols deterministically extracts changed symbol
+// identifiers from a hunk for Go and non-Go source languages. Only added or
+// removed code lines contribute; comments and string literals are stripped.
+func extractHunkChangedSymbols(filePath, raw string) map[string]bool {
+	if strings.HasSuffix(strings.ToLower(filePath), ".go") {
+		return extractGoHunkChangedSymbols(raw)
+	}
+	return extractNonGoHunkChangedSymbols(raw)
+}
+
+func extractGoHunkChangedSymbols(raw string) map[string]bool {
+	out := extractHunkHeaderContextSymbols(raw, true)
+	var code strings.Builder
+	for line := range strings.SplitSeq(raw, "\n") {
+		codeLine, ok := changedDiffCodeLine(line)
+		if !ok {
+			continue
+		}
+		code.WriteString(codeLine)
+		code.WriteByte('\n')
+		for _, token := range goIdentifierRE.FindAllString(codeLine, -1) {
+			if !goKeyword(token) {
+				out[token] = true
+			}
+		}
+	}
+	for _, match := range goDeclSymbolRE.FindAllStringSubmatch(code.String(), -1) {
+		if len(match) > 1 && match[1] != "" {
+			out[match[1]] = true
+		}
+	}
+	return out
+}
+
+func extractNonGoHunkChangedSymbols(raw string) map[string]bool {
+	out := extractHunkHeaderContextSymbols(raw, false)
+	var code strings.Builder
+	for line := range strings.SplitSeq(raw, "\n") {
+		codeLine, ok := changedDiffCodeLine(line)
+		if !ok {
+			continue
+		}
+		code.WriteString(codeLine)
+		code.WriteByte('\n')
+		for _, token := range nonGoIdentifierRE.FindAllString(codeLine, -1) {
+			out[token] = true
+		}
+	}
+	for _, match := range nonGoDeclSymbolRE.FindAllStringSubmatch(code.String(), -1) {
+		if len(match) > 1 && match[1] != "" {
+			out[match[1]] = true
+		}
+	}
+	return out
+}
+
+var hunkContextHeaderRE = regexp.MustCompile(`^@@ [^@]+ @@\s*(.*)$`)
+
+func extractHunkHeaderContextSymbols(raw string, isGo bool) map[string]bool {
+	out := make(map[string]bool)
+	firstLine, _, _ := strings.Cut(raw, "\n")
+	match := hunkContextHeaderRE.FindStringSubmatch(firstLine)
+	if len(match) < 2 || strings.TrimSpace(match[1]) == "" {
+		return out
+	}
+	context := match[1]
+	if isGo {
+		for _, fn := range goFuncHeaderRE.FindAllStringSubmatch(context, -1) {
+			if len(fn) > 1 && fn[1] != "" {
+				out[fn[1]] = true
+			}
+		}
+		return out
+	}
+	for _, decl := range nonGoDeclSymbolRE.FindAllStringSubmatch(context, -1) {
+		if len(decl) > 1 && decl[1] != "" {
+			out[decl[1]] = true
+		}
+	}
+	return out
+}
+
+func goKeyword(token string) bool {
+	switch token {
+	case "break", "default", "func", "interface", "select", "case", "defer", "go", "map", "struct",
+		"chan", "else", "goto", "package", "switch", "const", "fallthrough", "if", "range", "type",
+		"continue", "for", "import", "return", "var":
+		return true
+	default:
+		return false
+	}
+}
+
+func changedDiffCodeLine(line string) (string, bool) {
+	if strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "@@ ") {
+		return "", false
+	}
+	if line == "" || (line[0] != '+' && line[0] != '-') {
+		return "", false
+	}
+	return stripCodeCommentsAndStrings(line[1:], false), true
+}
+
+// stripCodeCommentsAndStrings removes single-line comments and string literal
+// contents deterministically. fileIsGo toggles Go raw-string/backtick handling.
+func stripCodeCommentsAndStrings(line string, _ bool) string {
+	var b strings.Builder
+	var quote byte
+	escaped := false
+	for i := range len(line) {
+		c := line[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' && quote != '`' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			quote = c
+		case '#':
+			return b.String()
+		case '/':
+			if i+1 < len(line) && line[i+1] == '/' {
+				return b.String()
+			}
+			if i+1 < len(line) && line[i+1] == '*' {
+				return b.String()
+			}
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// findingSymbolIdentifiers extracts deterministic exact symbol-like identifiers
+// from a Finding's title and evidence (anchor context) for layer-3 hunk matching.
+func findingSymbolIdentifiers(f *protocol.Finding) []string {
+	if f == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0)
+	add := func(token string) {
+		token = strings.TrimSpace(token)
+		if token == "" || seen[token] {
+			return
+		}
+		seen[token] = true
+		out = append(out, token)
+	}
+	for _, text := range []string{f.Title, f.Evidence} {
+		for _, token := range extractIdentifierTokens(text) {
+			if isLeadSymbolToken(token) {
+				add(token)
+			}
+		}
+		for _, span := range backtickCodeSpans(text) {
+			for _, token := range extractIdentifierTokens(span) {
+				add(token)
+			}
+		}
+	}
+	return out
+}
+
+func extractIdentifierTokens(text string) []string {
+	fields := strings.FieldsFunc(text, func(r rune) bool {
+		return !isLeadWordRune(r) && r != '$'
 	})
 	out := make([]string, 0, len(fields))
 	for _, field := range fields {
-		if len(field) >= 4 && isLeadSymbolToken(field) {
+		if field != "" {
 			out = append(out, field)
 		}
 	}
 	return out
 }
 
-func isLeadSymbolToken(token string) bool {
-	if strings.Contains(token, "_") {
-		return true
+func backtickCodeSpans(text string) []string {
+	parts := strings.Split(text, "`")
+	if len(parts) < 3 {
+		return nil
 	}
-	for i := range len(token) {
-		if token[i] >= 'A' && token[i] <= 'Z' {
-			return true
+	out := make([]string, 0, len(parts)/2)
+	for i := 1; i < len(parts); i += 2 {
+		if strings.TrimSpace(parts[i]) != "" {
+			out = append(out, parts[i])
 		}
 	}
-	return false
+	return out
+}
+
+// titleIdentifiers extracts symbol-like tokens from a Finding title so delta
+// hunks in caller/reference files touching the named symbol are attached.
+func titleIdentifiers(title string) []string {
+	out := make([]string, 0)
+	for _, token := range extractIdentifierTokens(title) {
+		if isLeadSymbolToken(token) {
+			out = append(out, token)
+		}
+	}
+	return out
+}
+
+var nonSymbolStopwords = map[string]bool{
+	"The": true, "This": true, "That": true, "With": true, "From": true, "Into": true,
+	"Only": true, "Also": true, "Must": true, "Should": true, "Could": true, "Would": true,
+	"Have": true, "Been": true, "Were": true, "Will": true, "Does": true, "Each": true,
+	"Every": true, "Some": true, "None": true, "True": true, "False": true, "Null": true,
+	"When": true, "What": true, "Where": true, "Which": true, "While": true, "After": true,
+	"Before": true, "Instead": true, "Missing": true, "Wrong": true, "Stale": true,
+	"Return": true, "Returns": true, "Value": true, "Values": true, "Error": true,
+	"Errors": true, "Fixed": true, "Fix": true, "Add": true, "Added": true, "Use": true,
+	"Used": true, "Make": true, "Makes": true, "Remove": true, "Update": true, "Check": true,
+	"Handle": true, "Ensure": true, "Avoid": true, "Never": true, "Always": true,
+}
+
+func isLeadSymbolToken(token string) bool {
+	if len(token) < 3 || nonSymbolStopwords[token] {
+		return false
+	}
+	if strings.ContainsAny(token, "_$") {
+		return true
+	}
+	hasUpper := false
+	hasLower := false
+	for i := range len(token) {
+		switch {
+		case token[i] >= 'A' && token[i] <= 'Z':
+			hasUpper = true
+		case token[i] >= 'a' && token[i] <= 'z':
+			hasLower = true
+		}
+	}
+	if !hasUpper {
+		return false
+	}
+	if !hasLower {
+		return len(token) >= 3
+	}
+	return true
 }
 
 func isLeadWordRune(r rune) bool {
@@ -256,47 +554,7 @@ func containsIdentifier(text, ident string) bool {
 }
 
 func isLeadIdentChar(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-// renderEmpiricalForFinding selects the empirical test-run layers relevant to
-// one finding (matching its file, package, symbol, or related test/reference
-// paths). When layers cannot be correlated, the bounded whole report is kept so
-// evidence is never silently dropped.
-func renderEmpiricalForFinding(report string, finding *protocol.Finding, relatedPaths []string) (string, bool) {
-	report = strings.TrimSpace(report)
-	if report == "" || finding == nil {
-		return "", false
-	}
-	openTag, body := splitEmpiricalBlock(report)
-	selected := selectEmpiricalRelevant(body, finding, relatedPaths)
-	rendered := openTag + "\n" + strings.TrimSpace(selected) + "\n" + empiricalCloseTag
-	if len(rendered) <= leadEmpiricalMaxBytes && diffpack.EffectivePromptBytes(rendered) <= leadEmpiricalMaxBytes {
-		return rendered, false
-	}
-	limitEff := max(leadEmpiricalMaxBytes-len(openTag)-len(empiricalCloseTag)-diffpack.EffectivePromptBytes(empiricalTruncNotice)-2, 0)
-	limitRaw := max(leadEmpiricalMaxBytes-len(openTag)-len(empiricalCloseTag)-len(empiricalTruncNotice)-2, 0)
-	cut, _ := diffpack.CutDualCapLineAndUTF8Safe(body, limitEff, limitRaw)
-	rendered = openTag + "\n" + strings.TrimSpace(cut) + empiricalTruncNotice + empiricalCloseTag
-	return rendered, true
-}
-
-// boundEmpiricalReport keeps the complete empirical report when it fits the
-// empirical budget, otherwise returns a bounded truncated rendering once.
-func boundEmpiricalReport(report string) (string, bool) {
-	report = strings.TrimSpace(report)
-	if report == "" {
-		return "", false
-	}
-	if len(report) <= leadEmpiricalMaxBytes && diffpack.EffectivePromptBytes(report) <= leadEmpiricalMaxBytes {
-		return report, false
-	}
-	openTag, body := splitEmpiricalBlock(report)
-	limitEff := max(leadEmpiricalMaxBytes-len(openTag)-len(empiricalCloseTag)-diffpack.EffectivePromptBytes(empiricalTruncNotice)-2, 0)
-	limitRaw := max(leadEmpiricalMaxBytes-len(openTag)-len(empiricalCloseTag)-len(empiricalTruncNotice)-2, 0)
-	cut, _ := diffpack.CutDualCapLineAndUTF8Safe(body, limitEff, limitRaw)
-	rendered := openTag + "\n" + strings.TrimSpace(cut) + empiricalTruncNotice + empiricalCloseTag
-	return rendered, true
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
 }
 
 func splitEmpiricalBlock(report string) (openTag, body string) {
@@ -316,27 +574,6 @@ func splitEmpiricalBlock(report string) (openTag, body string) {
 		return openTag, body[:closeIdx]
 	}
 	return openTag, body
-}
-
-func selectEmpiricalRelevant(body string, finding *protocol.Finding, relatedPaths []string) string {
-	layers := splitEmpiricalLayers(body)
-	if len(layers) == 0 {
-		return body
-	}
-	tokens := empiricalMatchTokens(finding, relatedPaths)
-	if len(tokens) == 0 {
-		return body
-	}
-	selected := make([]string, 0, len(layers))
-	for i := range layers {
-		if textMatchesAnyToken(layers[i], tokens) {
-			selected = append(selected, layers[i])
-		}
-	}
-	if len(selected) == 0 {
-		return body
-	}
-	return strings.Join(selected, "\n")
 }
 
 func splitEmpiricalLayers(body string) []string {
@@ -382,7 +619,7 @@ func empiricalMatchTokens(finding *protocol.Finding, relatedPaths []string) []st
 		add(path.Dir(target))
 		add(diffpack.CohesiveStem(target))
 	}
-	for _, ident := range titleIdentifiers(finding.Title) {
+	for _, ident := range findingSymbolIdentifiers(finding) {
 		add(ident)
 	}
 	for _, related := range relatedPaths {
@@ -394,6 +631,7 @@ func empiricalMatchTokens(finding *protocol.Finding, relatedPaths []string) []st
 		add(path.Base(norm))
 		add(diffpack.CohesiveStem(norm))
 	}
+	sort.Strings(tokens)
 	return tokens
 }
 
@@ -406,29 +644,25 @@ func textMatchesAnyToken(text string, tokens []string) bool {
 	return false
 }
 
-func writeVerificationPackets(b *strings.Builder, plan *leadRound2VerificationPlan, touchedTests map[string]bool) {
-	if plan == nil || len(plan.packets) == 0 {
-		return
+func selectEmpiricalRelevant(body string, finding *protocol.Finding, relatedPaths []string) string {
+	layers := splitEmpiricalLayers(body)
+	if len(layers) == 0 {
+		return body
 	}
-	for i := range plan.packets {
-		writeVerificationPacket(b, &plan.packets[i], touchedTests)
+	tokens := empiricalMatchTokens(finding, relatedPaths)
+	if len(tokens) == 0 {
+		return body
 	}
-}
-
-func writeVerificationPacket(b *strings.Builder, packet *leadVerificationPacket, touchedTests map[string]bool) {
-	f := &packet.finding
-	_, _ = fmt.Fprintf(b, "\n<verification_packet finding_id=%q status=%q severity=%q location=%q>\n",
-		f.ID, string(f.Status), string(f.Severity), formatAnchorLocation(f))
-	writePacketHistorySummary(b, f)
-	writePacketAuthorResponse(b, packet.response)
-	writePacketDeltaHunks(b, packet, touchedTests)
-	if packet.empirical != "" {
-		b.WriteString(packet.empirical)
-		if !strings.HasSuffix(packet.empirical, "\n") {
-			b.WriteByte('\n')
+	selected := make([]string, 0, len(layers))
+	for i := range layers {
+		if textMatchesAnyToken(layers[i], tokens) {
+			selected = append(selected, layers[i])
 		}
 	}
-	b.WriteString("</verification_packet>\n")
+	if len(selected) == 0 {
+		return body
+	}
+	return strings.Join(selected, "\n")
 }
 
 func writePacketHistorySummary(b *strings.Builder, f *protocol.Finding) {
@@ -473,64 +707,4 @@ func writePacketAuthorResponse(b *strings.Builder, resp *protocol.FindingRespons
 		_, _ = fmt.Fprintf(b, "evidence_refs: %s\n", strings.Join(resp.EvidenceRefs, ", "))
 	}
 	b.WriteString("</author_response>\n")
-}
-
-func writePacketDeltaHunks(b *strings.Builder, packet *leadVerificationPacket, touchedTests map[string]bool) {
-	touched := false
-	if touchedTests != nil {
-		touched = touchedTests[packet.finding.ID]
-	}
-	_, _ = fmt.Fprintf(b, "<delta_hunks count=\"%d\" tests_touched=\"%t\">\n", len(packet.slices), touched)
-	if len(packet.slices) == 0 {
-		b.WriteString("(no delta hunks touched the Finding's original file or its related tests/references this round)\n")
-	}
-	for i := range packet.slices {
-		slice := &packet.slices[i]
-		_, _ = fmt.Fprintf(b, "<delta_hunk path=%q>\n", slice.Path)
-		b.WriteString(strings.TrimRight(slice.RawPatch, "\n"))
-		b.WriteString("\n</delta_hunk>\n")
-	}
-	b.WriteString("</delta_hunks>\n")
-}
-
-func writeUnownedDeltaSummary(b *strings.Builder, plan *leadRound2VerificationPlan) {
-	if plan == nil || len(plan.unownedSlices) == 0 {
-		return
-	}
-	truncated := plan.unownedTruncated
-	_, _ = fmt.Fprintf(b, "\n<unowned_delta_summary truncated=\"%t\" effective_bytes=\"%d\">\n",
-		truncated, plan.unownedTotalEff)
-	b.WriteString("<manifest>\n")
-	for i := range plan.unownedSlices {
-		slice := &plan.unownedSlices[i]
-		_, _ = fmt.Fprintf(b, "- [%s] %s (+%d/-%d)\n", slice.Status, slice.Path, slice.AddedLines, slice.DeletedLines)
-	}
-	b.WriteString("</manifest>\n")
-	combined := combineSlicePatches(plan.unownedSlices)
-	if truncated {
-		combined, _ = diffpack.CutDualCapLineAndUTF8Safe(combined, leadUnownedDeltaBudget, leadUnownedDeltaBudget)
-	}
-	if strings.TrimSpace(combined) != "" {
-		b.WriteString("<patch>\n")
-		b.WriteString(strings.TrimRight(combined, "\n"))
-		b.WriteString("\n</patch>\n")
-	}
-	if truncated {
-		b.WriteString("... [unowned delta exceeded 16 KiB and was truncated; inspect listed files in at most 1 parallel Read turn]\n")
-	}
-	b.WriteString("</unowned_delta_summary>\n")
-}
-
-func combineSlicePatches(slices []diffpack.FileSlice) string {
-	var b strings.Builder
-	for i := range slices {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(strings.TrimRight(slices[i].RawPatch, "\n"))
-		if i < len(slices)-1 {
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
 }

@@ -143,7 +143,7 @@ func executeNonInteractiveResolve(
 	}
 
 	findingID := opts.findingID
-	if findingID == "" && !isSessionLevelTokenBudgetEscalation(state) {
+	if findingID == "" && !isSessionLevelTokenBudgetEscalation(state) && !isSessionLevelEmpiricalEscalation(state) {
 		findingID, err = selectSingleEscalatedID(state)
 		if err != nil {
 			return session.ResolveResult{}, err
@@ -373,6 +373,24 @@ func loadSessionForResolve(ctx context.Context, repoRoot, sessionID string, stde
 
 func isSessionLevelTokenBudgetEscalation(state *session.State) bool {
 	if state == nil || state.EscalationReason == nil || *state.EscalationReason != protocol.EscalationReasonTokenBudgetExceeded {
+		return false
+	}
+	for i := range state.Findings {
+		if state.Findings[i].Status == protocol.FindingStatusEscalated {
+			return false
+		}
+	}
+	return true
+}
+
+func isSessionLevelEmpiricalEscalation(state *session.State) bool {
+	if state == nil {
+		return false
+	}
+	if state.EscalationReason != nil && *state.EscalationReason == protocol.EscalationReasonEmpiricalVerificationStalled {
+		return true
+	}
+	if !state.PendingEmpiricalFailure {
 		return false
 	}
 	for i := range state.Findings {

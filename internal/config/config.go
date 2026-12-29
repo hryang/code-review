@@ -158,18 +158,19 @@ type ModelTierConfig struct {
 
 // SessionConfig configures Review Session guardrails and snapshot thresholds.
 type SessionConfig struct {
-	MaxRounds             int      `yaml:"max_rounds"`
-	HeavyRewriteRatio     float64  `yaml:"heavy_rewrite_ratio"`
-	MaxUntrackedFileBytes int64    `yaml:"max_untracked_file_bytes"`
-	RebuttalRejectLimit   int      `yaml:"rebuttal_reject_limit"`
-	StalledFixLimit       int      `yaml:"stalled_fix_limit"`
-	ShardMaxDiffBytes     int      `yaml:"shard_max_diff_bytes"`
-	ShardMaxFiles         int      `yaml:"shard_max_files"`
-	MaxInputTokens        int64    `yaml:"max_input_tokens"`
-	KeepRunnerSessions    bool     `yaml:"keep_runner_sessions"`
-	MaxKeptSessions       int      `yaml:"max_kept_sessions"`
-	MaxSessionsBytes      int64    `yaml:"max_sessions_bytes"`
-	OrphanWorktreeGrace   Duration `yaml:"orphan_worktree_grace"`
+	MaxRounds                 int      `yaml:"max_rounds"`
+	HeavyRewriteRatio         float64  `yaml:"heavy_rewrite_ratio"`
+	MaxUntrackedFileBytes     int64    `yaml:"max_untracked_file_bytes"`
+	RebuttalRejectLimit       int      `yaml:"rebuttal_reject_limit"`
+	StalledFixLimit           int      `yaml:"stalled_fix_limit"`
+	ShardMaxDiffBytes         int      `yaml:"shard_max_diff_bytes"`
+	ShardMaxDiffBytesExplicit bool     `json:"-" yaml:"-"`
+	ShardMaxFiles             int      `yaml:"shard_max_files"`
+	MaxInputTokens            int64    `yaml:"max_input_tokens"`
+	KeepRunnerSessions        bool     `yaml:"keep_runner_sessions"`
+	MaxKeptSessions           int      `yaml:"max_kept_sessions"`
+	MaxSessionsBytes          int64    `yaml:"max_sessions_bytes"`
+	OrphanWorktreeGrace       Duration `yaml:"orphan_worktree_grace"`
 }
 
 // LeadReviewerConfig configures the Lead Reviewer Runner, model, and timeout.
@@ -780,6 +781,7 @@ func mergeSession(dst *SessionConfig, src *sessionConfigPatch) {
 	}
 	if src.ShardMaxDiffBytes != nil {
 		dst.ShardMaxDiffBytes = *src.ShardMaxDiffBytes
+		dst.ShardMaxDiffBytesExplicit = true
 	}
 	if src.ShardMaxFiles != nil {
 		dst.ShardMaxFiles = *src.ShardMaxFiles

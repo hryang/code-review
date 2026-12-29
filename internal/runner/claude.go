@@ -16,6 +16,7 @@ import (
 
 	"github.com/hryang/code-review/internal/pricing"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 const (
@@ -343,7 +344,7 @@ func prepareClaudeSandboxEnv(req *protocol.RunRequest, sandboxMode protocol.Sand
 		"XDG_CACHE_HOME": filepath.Join(base, "xdg-cache"),
 	}
 	for name, dir := range dirs {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := statefs.MkdirAllPath(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create claude sandbox %s dir %s: %w", name, dir, err)
 		}
 	}

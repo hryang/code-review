@@ -234,6 +234,7 @@ Requires **Go 1.27**, `golangci-lint v2.16.0`, and `nilaway`. Run the **Lint-Fir
 make lint    # golangci-lint config verify + gofumpt/gci diff + golangci-lint + nilaway
 make test    # CGO_ENABLED=0 go test ./... && go test -race ./...
 make check   # runs lint then test
+make hooks   # enable the versioned pre-push hook in .githooks/
 ```
 
 See [CODING_STANDARDS.md](./CODING_STANDARDS.md) and [GLOSSARY.md](./GLOSSARY.md) for engineering rules and domain terminology.

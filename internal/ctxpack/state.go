@@ -1,5 +1,13 @@
 package ctxpack
 
+type fileDependencyCategory int
+
+const (
+	categoryASTSource fileDependencyCategory = iota
+	categorySelfContained
+	categoryNonASTSource
+)
+
 type sourceFileState struct {
 	diff        diffFile
 	goInfo      *goFileInfo
@@ -8,6 +16,7 @@ type sourceFileState struct {
 	parseFailed bool
 	generated   bool
 	isGo        bool
+	category    fileDependencyCategory
 }
 
 type scopeCandidate struct {
