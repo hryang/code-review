@@ -336,7 +336,11 @@ func renderLeadCandidateClustersBlock(
 	batchIndex, batchTotal, clusterBudget int,
 ) string {
 	var b strings.Builder
-	b.WriteString(renderSharedEvidenceBlock(shared))
+	if len(shared) > 0 {
+		b.WriteString(renderSharedEvidenceBlock(shared))
+	} else {
+		b.WriteString("<shared_evidence>\n</shared_evidence>\n")
+	}
 	_, _ = fmt.Fprintf(&b, "<candidate_clusters batch=%q total=%q>\n",
 		strconv.Itoa(batchIndex), strconv.Itoa(batchTotal))
 	for i := range clusters {

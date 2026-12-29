@@ -15,6 +15,7 @@ import (
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/runner"
 	"github.com/hryang/code-review/internal/snapshot"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 // TestLiveReplayRound1LeadFromCapture is the single-point live replay entry for
@@ -92,7 +93,11 @@ func TestLiveReplayRound1LeadFromCapture(t *testing.T) {
 		t.Fatal("prepass produced zero candidate clusters")
 	}
 
-	cfg, err := config.Load(config.LoadOptions{})
+	crHome, err := statefs.ResolveCRHome("", "")
+	if err != nil {
+		t.Fatalf("resolve CR_HOME: %v", err)
+	}
+	cfg, err := config.Load(config.LoadOptions{CRHome: crHome})
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
