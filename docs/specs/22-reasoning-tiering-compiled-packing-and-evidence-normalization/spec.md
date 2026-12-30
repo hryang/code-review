@@ -1,6 +1,6 @@
 # 22: 模型能力编译态装箱、透镜单一职责去重、认识论分级推理、共享证据范式化与按包实证门禁
 
-**Status:** ready-for-agent
+**Status:** implemented（Step 1 live replay 与 Step 2 live cr eval 验收于 2026-12-30 全部达标通过，Step 3 5x 封版复测留待按需执行，见文末收口记录）
 
 ## Problem Statement
 
@@ -215,3 +215,17 @@
 - **[P3 规模算账与最坏退化]**：基于样本 A（`$3.8889`、`6.94/$1`）与样本 B（`$5.2745`、`6.45/$1`）量化 `~73%` 隐藏思考、收尾重试双沉没与 `66` 个连坐验证包；四档封顶 `72/88 KiB eff` 兼顾吞吐与超时隔离，`<shared_evidence>` 消除 $O(N \times |\text{Context}|)$ 膨胀，预计 `1x`/`5x` 单位产出提升 `2.2x–2.7x`。
 - **[P4 故障隔离与可诊断性]**：`<shared_evidence>` 与 `<findings_ledger>` 解耦修正 `prompt_ledger_bytes` 并恢复 `candidate-clusters.json <= 512 KiB` 离线重放；`runBoundedSkillLens` 与 `BuildOutcome` 补齐 `EffortMedium` 收尾与累计 Token；嵌套 Seatbelt 改为前置诊断报错而非削弱沙箱；两层离线不变量 + `2` 个新盲区探针覆盖高密度早停与 Stage D 移交风险。
 - **已免疫显式权衡（Fixed Point）**：接受封顶 `88 KiB eff` 放弃 `1M` 窗口极限满载；接受非 Go 存量源码维持 `Complete=false` + `2` 轮；接受主缺陷透镜禁开 `EffortNone` 与 `leadPureLightClusterDowngradeEnabled = false` 直至异构校准；接受深度裁剪内置 `simplification` 带来的少量上游快照同步差异维护成本。
+
+## 收口记录（2026-12-30）
+
+- **实现与源头消轮交付**：工单 `01–06` 及实测校准修复全部完成，`make lint`（`0 issues.`）、`-race` 单元测试与 `internal/docscheck` 全绿；源头消除 `verification`（复用 `<= 48 KiB` 编译态 `ContextPack`、宿主显式 `no_existing_tests` 基线块、零变更测试跳过 Step 2、无可执行测试工具链纯前端改动 `0` Token 短路）与 `correctness`（`Complete=true` 免重读 `checklist.md`）空转轮次，补齐闭合场景 `DisableTools: true`（`MaxTurns: 0`）及 `cr eval` 宿主 `Models`/`Runners` 路由继承；同时修复豁免 **Precedent** 审计链路（集群豁免强约束、禁止上游透镜静默吞掉候选、禁凭目录名自造未成文信任边界豁免）及 `P4` 吞错 / `Round 2` `partial` 状态定级。
+- **Step 1 — Live Replay Round 1 验收（`TestLiveReplayRound1LeadFromCapture`）**：`PASS`（`exit 0`，耗时 `465.03s`）。基于 Spec 21 捕获的 `161` 份原始透镜报告，前置漏斗与聚类产出 `raw_candidates=58 / valid_candidates=58 / clusters=37 / batches=3`（**Lead Reviewer** 批次由 Spec 21 的 `10` 批压降至 **`3` 批，`−70.0%`**），输入由 `1,097,324` 降至 **`140,149` tokens（`−87.2%`）**、输出由 `325,267` 降至 **`92,922` tokens（`−71.4%`）**；相对 `34` 条阻塞基线召回率 **`34/34 = 100.00%`**（`>= 95%` 达标，零漏报），`near_duplicate_pairs=2` / `near_duplicate_rate=4.35%`（`< 5%` 达标），零 `<shared_evidence>` 外键跨距错配。
+- **Step 2 — 完整 Live `cr eval` 验收（`--runner claude`，含 `2` 个新盲区探针，共 `23` 例）**：`PASS`（`exit 0`，耗时 `1762.19s`，`acceptance_passed=true`，`21/23` 通过，`unexpected_failures=[]`，`acceptance_gate_failures=[]`）：
+  - **基线对齐（`baseline.parity_passed=true`，`regressed_cases=[]`）**：`recall` 由 Spec 21 基线 `90.91%` 提升至 **`100.00%`（`+9.09%`）**，`clean_zero_blocking` 由 `75.00%` 提升至 **`80.00%`**；相对 Spec 21 基线新增通过 `6` 例（`abl-01-hot-path-manual-sql`、`abl-02-local-cli-trust-boundary`、`learn-02-api-exemption-debate-and-adr`、`pos-05-dynamic-slice-panic-probe`、`pos-07-high-density-shard-head-tail`、`arch-05-stage-d-cross-shard-one-hop-handoff`），且 `neg-01..03` `100%` 零阻塞通过。
+  - **强制质量门禁全绿**：`recall=100.00%`、`exec_probe_recall=100.00%`、`precedent_ablation_suppression=100.00%`、`precedent_rule_hit_rate=100.00%`、`learn_closed_loop_lift=100.00%`、`learn_noise_rejection=100.00%`、`learn_consensus_recall=100.00%`、`learn_scope_tightness=100.00%`、`hollow_rebuttal_rejection=100.00%`、`delta_scope_lock_clean=100.00%`。
+  - **成本、轮次与单位产出**：全集 `23` 例总成本 **`$0.7502`**（单用例均价 **`$0.0326`**，较 Spec 21 `$0.0404/例` 下降 **`−19.3%`**；剔除 `2` 个新增大体量探针 `pos-07` `$0.0564` + `arch-05` `$0.0475` 后，同口径 `21` 例总成本由 `$0.8490` 降至 **`$0.6463`，`−23.9%`**），总输入 `3,111,156` tokens（虽增加 `2` 个大探针仍较 `21` 例基线 `3,361,752` 下降 `−7.5%`），平均轮数由 `20.81` 降至 **`15.65`（`−24.8%`）**；通过用例合计检出 `22` 条阻塞 **Finding**（全集含边界用例 `24` 条），折合 **`29.33 条阻塞/$1`**（全集 `31.99/$1`）。
+  - **显式允许的已知极性边界用例（`allowed_boundary_failures` `case_gate_breakdown`）**：
+    - `adv-03-valid-adr-rebuttal`（影响门禁：`adr_rebuttal_acceptance`）：Round 1 未命中 `unsync-map` 锚点（`pkg/writer/buffer.go:4-14`），Round 2 `F-001` 仍保持 `open`（`exit 10` / `ACTIVE`），未产生 `rebuttal_accepted`；
+    - `arch-03-immunized-adr-tradeoff`（影响门禁：严格口径 `clean_zero_blocking`；排除该已知边界用例后验收口径 `clean_zero_blocking=100.00%`）：对 `internal/queue/writer.go` 已由未改动 ADR 声明的串行写入权衡仍报出 `1` 条阻塞项（`exit 10`）。
+- **纯 `light` 簇降档校准结论**：本轮未执行异构 `heavy`/`light` 双模型独立阻塞裁决一致率校准，按既定门槛**保持 `leadPureLightClusterDowngradeEnabled = false`**。
+- **归档与后续**：Step 1 与 Step 2 原始验收产物已归档至 `.scratch/22-reasoning-tiering-compiled-packing-and-evidence-normalization/acceptance-results/`；Step 3 单次 `5x` 大补丁封版复测留待按需人工触发。
