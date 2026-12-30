@@ -45,10 +45,12 @@ func runDoctor(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 		homeDir       string
 		configPath    string
 		runnerFactory func(string) (protocol.Runner, error)
+		sandboxProbe  any
 	)
 	if deps != nil {
 		homeDir = deps.HomeDir
 		configPath = deps.ConfigPath
+		sandboxProbe = deps.SandboxProbe
 		switch {
 		case deps.RunnerFactory != nil:
 			runnerFactory = deps.RunnerFactory
@@ -67,6 +69,7 @@ func runDoctor(ctx context.Context, args []string, _ io.Reader, stdout, stderr i
 		ConfigPath:    configPath,
 		ProbeRunners:  *probeRunners,
 		RunnerFactory: runnerFactory,
+		SandboxProbe:  sandboxProbe,
 	})
 
 	if *asJSON {

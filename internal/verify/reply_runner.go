@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -36,13 +37,15 @@ const (
 	failDigestMaxBytes     = 128 * 1024
 	failTruncationBoundary = "FAIL_TRUNCATION_BOUNDARY"
 	layerChangedTests      = "changed_tests"
+	layerExplicitTestCmd   = "explicit_test_cmd"
 	runnerCargo            = "cargo"
 	cargoManifestLower     = "cargo.toml"
 	dirTest                = "test"
 	dirTests               = "tests"
 	failMarker             = "FAIL"
 	replyCmdWaitDelay      = 2 * time.Second
-	seatbeltProbeLimit     = 2 * time.Second
+	runnerPytest           = "pytest"
+	testOutputFailed       = "FAILED"
 )
 
 var (
@@ -122,7 +125,7 @@ func isCommentOnlyTestLine(normPath, content string) bool {
 		return true
 	}
 	switch strings.ToLower(path.Ext(normPath)) {
-	case ".py", ".rb", ".sh", ".bash", ".zsh":
+	case extPython, ".rb", ".sh", ".bash", ".zsh":
 		return strings.HasPrefix(trimmed, "#")
 	default:
 		// Do not treat "#" as a comment here because Rust attributes (#[test]) start with "#".
@@ -242,13 +245,17 @@ func (*Executor) RunReplyVerification(ctx context.Context, req *reviewer.ReplyVe
 	case anyEnvUnavail:
 		status = reviewer.ReplyVerifyEnvUnavailable
 	}
+	passedScopes, failedScopes, unattributed := aggregateReplyScopes(results)
 	out := reviewer.ReplyVerificationOutcome{
-		Status:         status,
-		HardFailure:    anyHardFail,
-		EnvUnavailable: !anyHardFail && anyEnvUnavail,
-		Reason:         envReason,
-		Duration:       time.Since(start),
-		Layers:         results,
+		Status:              status,
+		HardFailure:         anyHardFail,
+		EnvUnavailable:      !anyHardFail && anyEnvUnavail,
+		Reason:              envReason,
+		Duration:            time.Since(start),
+		Layers:              results,
+		PassedScopes:        passedScopes,
+		FailedScopes:        failedScopes,
+		UnattributedFailure: unattributed,
 	}
 	out.Report = FormatReplyVerificationBlock(&out)
 	return out
@@ -257,6 +264,11 @@ func (*Executor) RunReplyVerification(ctx context.Context, req *reviewer.ReplyVe
 func hasCandidateReplyFiles(req *reviewer.ReplyVerificationRequest) bool {
 	if strings.TrimSpace(req.Config.TestCmd) != "" {
 		return true
+	}
+	for _, scope := range req.TargetScopes {
+		if strings.TrimSpace(scope) != "" {
+			return true
+		}
 	}
 	for _, f := range mergeUnique(req.ChangedFiles, req.FindingFiles) {
 		lower := strings.ToLower(normalizeSlashPath(f))
@@ -276,11 +288,12 @@ func missingRunnerMessage(missingRunners []string) string {
 
 func missingRunnerLayer(missingRunners []string, msg string) reviewer.ReplyTestLayerResult {
 	return reviewer.ReplyTestLayerResult{
-		Layer:          "runner_lookup",
-		Command:        strings.Join(missingRunners, ", "),
-		ExitCode:       -1,
-		EnvUnavailable: true,
-		Output:         msg,
+		Layer:               "runner_lookup",
+		Command:             strings.Join(missingRunners, ", "),
+		ExitCode:            -1,
+		EnvUnavailable:      true,
+		Output:              msg,
+		UnattributedFailure: false,
 	}
 }
 
@@ -349,7 +362,7 @@ func runReplyLayers(
 
 func layersNeedGoModCache(layers []replyTestSpec) bool {
 	for _, l := range layers {
-		if l.bin == "go" || l.layer == "explicit_test_cmd" {
+		if l.bin == "go" || l.layer == layerExplicitTestCmd {
 			return true
 		}
 	}
@@ -368,10 +381,18 @@ func buildReplyTestLayers(tmpDir string, req *reviewer.ReplyVerificationRequest)
 		if _, err := exec.LookPath("sh"); err != nil {
 			return nil, []string{"sh"}
 		}
-		return []replyTestSpec{{layer: "explicit_test_cmd", label: cmd, bin: "sh", args: []string{"-c", cmd}}}, nil
+		return []replyTestSpec{{layer: layerExplicitTestCmd, label: cmd, bin: "sh", args: []string{"-c", cmd}}}, nil
 	}
 	allChanged := mergeUnique(req.ChangedFiles, req.FindingFiles)
-	if goSpecs, missing := buildGoReplySpecs(tmpDir, allChanged, req.TestDiff); len(goSpecs) > 0 {
+	targetFiles := make([]string, 0, len(req.TargetScopes))
+	for _, scope := range req.TargetScopes {
+		norm := normalizeSlashPath(scope)
+		if norm != "" && path.Ext(norm) != "" {
+			targetFiles = append(targetFiles, norm)
+		}
+	}
+	allChanged = mergeUnique(allChanged, targetFiles)
+	if goSpecs, missing := buildGoReplySpecs(tmpDir, allChanged, req.TestDiff, req.TargetScopes); len(goSpecs) > 0 {
 		specs = append(specs, goSpecs...)
 	} else if missing != "" {
 		missingRunners = append(missingRunners, missing)
@@ -389,13 +410,13 @@ func buildReplyTestLayers(tmpDir string, req *reviewer.ReplyVerificationRequest)
 	return specs, missingRunners
 }
 
-func buildGoReplySpecs(tmpDir string, allChanged []string, testDiff string) (specs []replyTestSpec, missingRunner string) {
+func buildGoReplySpecs(tmpDir string, allChanged []string, testDiff string, targetScopes []string) (specs []replyTestSpec, missingRunner string) {
 	if !fileExists(filepath.Join(tmpDir, "go.mod")) {
 		return nil, ""
 	}
 	useReadonlyMod := !dirExists(filepath.Join(tmpDir, "vendor"))
 	l1 := buildGoChangedTestsSpec(tmpDir, testDiff, useReadonlyMod)
-	l2 := buildGoImpactedPkgsSpec(tmpDir, allChanged, useReadonlyMod)
+	l2 := buildGoImpactedPkgsSpec(tmpDir, allChanged, targetScopes, useReadonlyMod)
 	if l1 == nil && l2 == nil {
 		return nil, ""
 	}
@@ -429,18 +450,18 @@ func buildPythonReplySpec(tmpDir string, allChanged []string) (spec *replyTestSp
 	if len(pyTests) == 0 {
 		return nil, ""
 	}
-	if _, err := exec.LookPath("pytest"); err != nil {
-		return nil, "pytest"
+	if _, err := exec.LookPath(runnerPytest); err != nil {
+		return nil, runnerPytest
 	}
 	slices.Sort(pyTests)
 	cacheDir := filepath.Join(tmpDir, ".cr-pytest-cache")
 	args := make([]string, 0, 3+len(pyTests))
-	args = append(args, "-o", "cache_dir="+cacheDir, "-q")
+	args = append(args, "-o", "cache_dir="+cacheDir, "-v")
 	args = append(args, pyTests...)
 	return &replyTestSpec{
 		layer: layerChangedTests,
 		label: "pytest " + strings.Join(args, " "),
-		bin:   "pytest",
+		bin:   runnerPytest,
 		args:  args,
 	}, ""
 }
@@ -869,21 +890,41 @@ func buildGoChangedTestsSpec(tmpDir, testDiff string, useReadonlyMod bool) *repl
 	}
 }
 
-func buildGoImpactedPkgsSpec(tmpDir string, files []string, useReadonlyMod bool) *replyTestSpec {
+func buildGoImpactedPkgsSpec(tmpDir string, files, targetScopes []string, useReadonlyMod bool) *replyTestSpec {
 	seen := make(map[string]bool)
 	var pkgs []string
+	addPkg := func(pkg string, requireTests bool) {
+		if seen[pkg] {
+			return
+		}
+		dir := filepath.Join(tmpDir, filepath.FromSlash(strings.TrimPrefix(pkg, "./")))
+		if requireTests {
+			if !dirContainsGoTests(dir) {
+				return
+			}
+		} else if !dirContainsGoFiles(dir) {
+			return
+		}
+		seen[pkg] = true
+		pkgs = append(pkgs, pkg)
+	}
 	for _, f := range files {
 		norm := normalizeSlashPath(f)
 		if !strings.HasSuffix(strings.ToLower(norm), ".go") {
 			continue
 		}
-		pkg := goRelPkg(norm)
-		dir := filepath.Join(tmpDir, filepath.FromSlash(strings.TrimPrefix(pkg, "./")))
-		if !dirContainsGoTests(dir) || seen[pkg] {
+		addPkg(goRelPkg(norm), true)
+	}
+	for _, rawScope := range targetScopes {
+		scope := strings.TrimSpace(strings.TrimPrefix(normalizeSlashPath(rawScope), "./"))
+		if scope == "" || scope == "unattributed" || scope == layerExplicitTestCmd || path.Ext(scope) != "" {
 			continue
 		}
-		seen[pkg] = true
-		pkgs = append(pkgs, pkg)
+		if scope == "." {
+			addPkg(".", false)
+			continue
+		}
+		addPkg("./"+scope, false)
 	}
 	if len(pkgs) == 0 {
 		return nil
@@ -902,6 +943,19 @@ func buildGoImpactedPkgsSpec(tmpDir string, files []string, useReadonlyMod bool)
 		bin:   "go",
 		args:  args,
 	}
+}
+
+func dirContainsGoFiles(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".go") {
+			return true
+		}
+	}
+	return false
 }
 
 func goRelPkg(normPath string) string {
@@ -1031,14 +1085,7 @@ func findRustCrateName(tmpDir, normPath string) string {
 }
 
 func probeSeatbelt() bool {
-	if !fileExists(seatbeltBinary) {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), seatbeltProbeLimit)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, seatbeltBinary, "-p", "(version 1)(allow default)", "/usr/bin/true")
-	procgroup.Configure(cmd, replyCmdWaitDelay)
-	return cmd.Run() == nil
+	return probeSeatbeltResult().Available
 }
 
 func unlinkRepoDepSymlinks(tmpDir string) {
@@ -1152,6 +1199,7 @@ func resolveHostGoEnv(ctx context.Context, key string) string {
 }
 
 type headTailBuffer struct {
+	mu                   sync.Mutex
 	head                 []byte
 	tail                 []byte
 	headLimit            int
@@ -1177,6 +1225,8 @@ func newHeadTailBuffer(headLimit, tailLimit int) *headTailBuffer {
 }
 
 func (b *headTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	total := len(p)
 	b.streamLines(p)
 	if rem := b.headLimit - len(b.head); rem > 0 {
@@ -1303,7 +1353,7 @@ func (b *headTailBuffer) recordSummaryBoundary(raw, trimmed, leftTrim string, li
 		if wasFail {
 			b.appendFailDigest(raw)
 		}
-	case trimmed == failMarker, trimmed == "FAILED":
+	case trimmed == failMarker, trimmed == testOutputFailed:
 		b.inFailSection = false
 		b.appendFailDigest(raw)
 	case strings.HasPrefix(trimmed, "FAILED "), strings.HasPrefix(trimmed, "ERROR "):
@@ -1397,8 +1447,9 @@ func executeReplyTestCommand(
 	procgroup.Configure(cmd, replyCmdWaitDelay)
 
 	buf := newHeadTailBuffer(outputHeadBytes, outputTailBytes)
-	cmd.Stdout = buf
-	cmd.Stderr = buf
+	collector := newScopeCollector(tmpDir, spec.layer, spec.bin, spec.label)
+	cmd.Stdout = io.MultiWriter(buf, collector)
+	cmd.Stderr = io.MultiWriter(buf, collector)
 	err := cmd.Run()
 	dur := time.Since(start)
 	compactOut := buf.compactString(maxLayerOutputBytes)
@@ -1414,19 +1465,24 @@ func executeReplyTestCommand(
 			errText := err.Error()
 			compactOut = truncateUTF8Verify(errText, maxLayerOutputBytes)
 			infraHit = classifyInfraFailure(errText)
+			collector.feedText(errText)
 		} else {
 			infraHit = classifyBufferInfraFailure(buf)
 		}
 	}
 	timedOut := err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled))
 	envUnavail := exitCode != 0 && (timedOut || infraHit)
+	passedScopes, failedScopes, unattributed := collector.finish(exitCode, timedOut)
 	return reviewer.ReplyTestLayerResult{
-		Layer:          spec.layer,
-		Command:        spec.label,
-		ExitCode:       exitCode,
-		EnvUnavailable: envUnavail,
-		Duration:       dur,
-		Output:         compactOut,
+		Layer:               spec.layer,
+		Command:             spec.label,
+		ExitCode:            exitCode,
+		EnvUnavailable:      envUnavail,
+		Duration:            dur,
+		Output:              compactOut,
+		PassedScopes:        passedScopes,
+		FailedScopes:        failedScopes,
+		UnattributedFailure: unattributed,
 	}
 }
 
@@ -1445,7 +1501,7 @@ func classifyInfraFailure(output string) bool {
 	}
 	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == failMarker || trimmed == "FAILED" {
+		if trimmed == failMarker || trimmed == testOutputFailed {
 			return false
 		}
 	}

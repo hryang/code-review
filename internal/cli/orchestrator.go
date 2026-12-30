@@ -19,6 +19,7 @@ func defaultOrchestrator(_ string, deps *Dependencies, stderr io.Writer) (protoc
 	var now func() time.Time
 	var injectedRunner protocol.Runner
 	var injectedFactory func(name string) (protocol.Runner, error)
+	var verificationRunner reviewer.VerificationExecutor
 
 	if deps != nil {
 		homeDir = deps.HomeDir
@@ -27,6 +28,7 @@ func defaultOrchestrator(_ string, deps *Dependencies, stderr io.Writer) (protoc
 		now = deps.Now
 		injectedRunner = deps.Runner
 		injectedFactory = deps.RunnerFactory
+		verificationRunner = deps.VerificationRunner
 	}
 
 	crHome, err := crHomeFromDeps(deps)
@@ -52,13 +54,17 @@ func defaultOrchestrator(_ string, deps *Dependencies, stderr io.Writer) (protoc
 		factory = injectedFactory
 	}
 
+	if verificationRunner == nil {
+		verificationRunner = verify.NewExecutor()
+	}
+
 	return reviewer.NewOrchestrator(&reviewer.OrchestratorOptions{
 		HomeDir:            homeDir,
 		CRHome:             crHome,
 		ConfigPath:         configPath,
 		Config:             &cfg,
 		RunnerFactory:      factory,
-		VerificationRunner: verify.NewExecutor(),
+		VerificationRunner: verificationRunner,
 		NoTelemetry:        noTelemetry,
 		Stderr:             stderr,
 		Now:                now,

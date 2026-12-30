@@ -16,6 +16,7 @@ import (
 
 	"github.com/hryang/code-review/internal/pricing"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 const (
@@ -96,7 +97,12 @@ func (r *ClaudeRunner) Run(ctx context.Context, req protocol.RunRequest) (protoc
 	if err != nil {
 		return protocol.RunResult{}, wrapClaudeError(err, secret)
 	}
-	settingsPath, cleanupSettings, err := r.prepareSettings(&req, sandboxMode)
+	proxyURL, settingsHasBaseURL, settingsSource, cleanupProxy := r.startThinkingProxy(ctx, &req)
+	defer cleanupProxy()
+	if proxyURL != "" {
+		envOverrides["ANTHROPIC_BASE_URL"] = proxyURL
+	}
+	settingsPath, cleanupSettings, err := r.prepareSettings(&req, sandboxMode, proxyURL, settingsHasBaseURL, settingsSource)
 	if err != nil {
 		return protocol.RunResult{}, wrapClaudeError(err, secret)
 	}
@@ -258,36 +264,92 @@ func (r *ClaudeRunner) buildChildEnv(secret string, overrides map[string]string)
 	return env
 }
 
-func (r *ClaudeRunner) prepareSettings(req *protocol.RunRequest, sandboxMode protocol.SandboxMode) (settingsPath string, cleanup func(), err error) {
+func (r *ClaudeRunner) prepareSettings(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, proxyURL string, settingsHasBaseURL bool, settingsSource string) (settingsPath string, cleanup func(), err error) {
 	noop := func() {}
-	if sandboxMode != protocol.SandboxEphemeralWorktreeExec {
+	needProxySettings := proxyURL != "" && settingsHasBaseURL
+	if sandboxMode != protocol.SandboxEphemeralWorktreeExec && !needProxySettings {
 		if configured := strings.TrimSpace(r.Options.Settings); configured != "" {
 			return expandUserPath(configured), noop, nil
 		}
 		return "", noop, nil
 	}
 
-	settings := map[string]json.RawMessage{}
-	if configured := strings.TrimSpace(r.Options.Settings); configured != "" {
-		data, readErr := os.ReadFile(expandUserPath(configured))
-		if readErr != nil {
-			return "", noop, fmt.Errorf("read claude settings %s: %w", configured, readErr)
-		}
-		if unmarshalErr := json.Unmarshal(data, &settings); unmarshalErr != nil {
-			return "", noop, fmt.Errorf("parse claude settings %s: %w", configured, unmarshalErr)
-		}
-		if settings == nil {
-			settings = map[string]json.RawMessage{}
+	settings, err := loadClaudeSettingsBase(r.Options.Settings, settingsSource, needProxySettings)
+	if err != nil {
+		return "", noop, err
+	}
+	if needProxySettings {
+		if mergeErr := mergeClaudeSettingsProxyEnv(settings, proxyURL); mergeErr != nil {
+			return "", noop, mergeErr
 		}
 	}
+	if sandboxMode == protocol.SandboxEphemeralWorktreeExec {
+		sandboxBytes, marshalErr := buildClaudeSandboxSettings(req)
+		if marshalErr != nil {
+			return "", noop, marshalErr
+		}
+		settings["sandbox"] = sandboxBytes
+	}
 
+	body, err := json.Marshal(settings)
+	if err != nil {
+		return "", noop, fmt.Errorf("marshal claude settings: %w", err)
+	}
+	path, cleanupFile, err := writeTempFile("cr-claude-settings-*.json", string(body))
+	if err != nil {
+		return "", noop, err
+	}
+	return path, cleanupFile, nil
+}
+
+func loadClaudeSettingsBase(configured, fallback string, allowFallback bool) (map[string]json.RawMessage, error) {
+	settings := map[string]json.RawMessage{}
+	baseSettingsPath := strings.TrimSpace(configured)
+	if baseSettingsPath != "" {
+		baseSettingsPath = expandUserPath(baseSettingsPath)
+	} else if allowFallback {
+		baseSettingsPath = fallback
+	}
+	if baseSettingsPath == "" {
+		return settings, nil
+	}
+	data, readErr := os.ReadFile(baseSettingsPath)
+	if readErr != nil {
+		return nil, fmt.Errorf("read claude settings %s: %w", baseSettingsPath, readErr)
+	}
+	if unmarshalErr := json.Unmarshal(data, &settings); unmarshalErr != nil {
+		return nil, fmt.Errorf("parse claude settings %s: %w", baseSettingsPath, unmarshalErr)
+	}
+	if settings == nil {
+		return map[string]json.RawMessage{}, nil
+	}
+	return settings, nil
+}
+
+func mergeClaudeSettingsProxyEnv(settings map[string]json.RawMessage, proxyURL string) error {
+	envMap := map[string]string{}
+	if rawEnv, ok := settings["env"]; ok && len(bytes.TrimSpace(rawEnv)) > 0 {
+		if unmarshalErr := json.Unmarshal(rawEnv, &envMap); unmarshalErr != nil {
+			return fmt.Errorf("parse claude settings env: %w", unmarshalErr)
+		}
+	}
+	envMap["ANTHROPIC_BASE_URL"] = proxyURL
+	envBytes, marshalErr := json.Marshal(envMap)
+	if marshalErr != nil {
+		return fmt.Errorf("marshal claude settings env: %w", marshalErr)
+	}
+	settings["env"] = envBytes
+	return nil
+}
+
+func buildClaudeSandboxSettings(req *protocol.RunRequest) (json.RawMessage, error) {
 	allowWrite := []string{canonicalizeClaudePath(req.WorkDir)}
 	rawDirs := nonEmptyDirs(req.ReadOnlyDirs)
 	denyWrite := make([]string, 0, len(rawDirs))
 	for _, dir := range rawDirs {
 		denyWrite = append(denyWrite, canonicalizeClaudePath(dir))
 	}
-	sandboxBytes, err := json.Marshal(map[string]any{
+	sandboxBytes, marshalErr := json.Marshal(map[string]any{
 		valueEnabled:               true,
 		"failIfUnavailable":        true,
 		"autoAllowBashIfSandboxed": true,
@@ -301,20 +363,10 @@ func (r *ClaudeRunner) prepareSettings(req *protocol.RunRequest, sandboxMode pro
 			"allowLocalBinding": true,
 		},
 	})
-	if err != nil {
-		return "", noop, fmt.Errorf("marshal claude sandbox settings: %w", err)
+	if marshalErr != nil {
+		return nil, fmt.Errorf("marshal claude sandbox settings: %w", marshalErr)
 	}
-	settings["sandbox"] = sandboxBytes
-
-	body, err := json.Marshal(settings)
-	if err != nil {
-		return "", noop, fmt.Errorf("marshal claude settings: %w", err)
-	}
-	path, cleanupFile, err := writeTempFile("cr-claude-settings-*.json", string(body))
-	if err != nil {
-		return "", noop, err
-	}
-	return path, cleanupFile, nil
+	return sandboxBytes, nil
 }
 
 func canonicalizeClaudePath(p string) string {
@@ -343,7 +395,7 @@ func prepareClaudeSandboxEnv(req *protocol.RunRequest, sandboxMode protocol.Sand
 		"XDG_CACHE_HOME": filepath.Join(base, "xdg-cache"),
 	}
 	for name, dir := range dirs {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := statefs.MkdirAllPath(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create claude sandbox %s dir %s: %w", name, dir, err)
 		}
 	}

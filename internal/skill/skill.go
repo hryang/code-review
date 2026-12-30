@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 const (
@@ -132,10 +134,10 @@ func Remove(opts RemoveOptions) (RemoveResult, error) {
 	removedTarget := false
 	if targetManaged {
 		skillPath := filepath.Join(targetDir, skillFileName)
-		if err := os.Remove(skillPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := statefs.RemovePath(skillPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return RemoveResult{}, fmt.Errorf("remove managed skill file %s: %w", skillPath, err)
 		}
-		if err := os.Remove(targetDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := statefs.RemovePath(targetDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 			// Leave directory intact if unrelated user files exist inside it.
 			skippedPaths = append(skippedPaths, targetDir)
 		}
@@ -249,7 +251,7 @@ func checkHostLinkConflict(linkPath, targetDir string, force bool) (bool, error)
 func writeManagedStub(targetDir, skillPath, content string) error {
 	if info, err := os.Lstat(targetDir); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			if rmErr := os.Remove(targetDir); rmErr != nil {
+			if rmErr := statefs.RemovePath(targetDir); rmErr != nil {
 				return fmt.Errorf("remove conflicting skill path %s: %w", targetDir, rmErr)
 			}
 		}
@@ -257,37 +259,12 @@ func writeManagedStub(targetDir, skillPath, content string) error {
 		return fmt.Errorf("inspect target skill path %s: %w", targetDir, err)
 	}
 
-	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+	if err := statefs.MkdirAllPath(targetDir, 0o750); err != nil {
 		return fmt.Errorf("create skill directory %s: %w", targetDir, err)
 	}
-
-	tmp, err := os.CreateTemp(targetDir, ".SKILL.md.tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp skill file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	success := false
-	defer func() {
-		if !success {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp skill file: %w", err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp skill file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp skill file: %w", err)
-	}
-	if err := os.Rename(tmpPath, skillPath); err != nil {
+	if err := statefs.WriteFileAtomicPath(skillPath, []byte(content), 0o600); err != nil {
 		return fmt.Errorf("install skill file %s: %w", skillPath, err)
 	}
-	success = true
 	return nil
 }
 
@@ -296,7 +273,7 @@ func ensureHostSymlinks(activeHosts []string, name, targetDir string, force bool
 
 	for _, hostRoot := range activeHosts {
 		skillsDir := filepath.Join(hostRoot, "skills")
-		if err := os.MkdirAll(skillsDir, 0o750); err != nil {
+		if err := statefs.MkdirAllPath(skillsDir, 0o750); err != nil {
 			return nil, fmt.Errorf("create host skills directory %s: %w", skillsDir, err)
 		}
 
@@ -310,7 +287,7 @@ func ensureHostSymlinks(activeHosts []string, name, targetDir string, force bool
 			continue
 		}
 
-		if err := os.Symlink(targetDir, linkPath); err != nil {
+		if err := statefs.SymlinkPath(targetDir, linkPath); err != nil {
 			return nil, fmt.Errorf("create symlink %s -> %s: %w", linkPath, targetDir, err)
 		}
 		symlinks = append(symlinks, linkPath)
@@ -341,7 +318,7 @@ func prepareHostLink(linkPath, targetDir string, force bool) (alreadyLinked bool
 	if !force {
 		return false, fmt.Errorf("refusing to overwrite existing host skill at %s (pass --force to overwrite)", linkPath)
 	}
-	if rmErr := os.RemoveAll(linkPath); rmErr != nil {
+	if rmErr := statefs.RemoveAllPath(linkPath); rmErr != nil {
 		return false, fmt.Errorf("remove conflicting host skill %s: %w", linkPath, rmErr)
 	}
 	return false, nil
@@ -396,7 +373,7 @@ func removeHostSymlinks(homeDir, name, targetDir string) (removed, skipped []str
 			continue
 		}
 
-		if rmErr := os.Remove(linkPath); rmErr != nil {
+		if rmErr := statefs.RemovePath(linkPath); rmErr != nil {
 			return nil, nil, fmt.Errorf("remove host symlink %s: %w", linkPath, rmErr)
 		}
 		removed = append(removed, linkPath)

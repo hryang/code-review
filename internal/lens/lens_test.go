@@ -113,6 +113,70 @@ func TestVendoredBaselineIntegrity(t *testing.T) {
 	}
 }
 
+func TestVendoredSimplificationDeShelledSingleResponsibility(t *testing.T) {
+	simplification, ok := VendoredSkillContent("simplification")
+	if !ok {
+		t.Fatal("missing vendored simplification SKILL.md")
+	}
+	ponytailBytes, err := vendoredFS.ReadFile("vendored/simplification/ponytail/SKILL.md")
+	if err != nil {
+		t.Fatalf("missing vendored simplification/ponytail/SKILL.md: %v", err)
+	}
+	ponytail := string(ponytailBytes)
+
+	removedFromSimplification := []string{
+		"Out of Scope",
+		"Spec",
+		"Read the companion ponytail/SKILL.md",
+		"Before you write",
+		"callers of every changed function",
+		"Check whether a signature",
+		"breaks callers outside the diff",
+	}
+	for _, needle := range removedFromSimplification {
+		if strings.Contains(simplification, needle) {
+			t.Errorf("vendored simplification SKILL.md must strip %q (upstream sync regression)", needle)
+		}
+	}
+	removedFromPonytail := []string{
+		"Out of Scope",
+		"Spec",
+		"Before you write",
+		"The smallest complete change",
+		"grep every caller",
+	}
+	for _, needle := range removedFromPonytail {
+		if strings.Contains(ponytail, needle) {
+			t.Errorf("vendored ponytail SKILL.md must strip %q (upstream sync regression)", needle)
+		}
+	}
+
+	retainedSimplification := []string{
+		"Never cut:",
+		"shortcut:",
+		"Lazy, Not Sloppy",
+		"Delete-and-Simplify",
+		"<cr_shard_context>",
+		"<cr_global_header>",
+		"Dead-code guardrail",
+		"exported symbol",
+		"<cr_callers>",
+		"<cr_unexpanded>",
+		"unused dead code",
+	}
+	for _, needle := range retainedSimplification {
+		if !strings.Contains(simplification, needle) {
+			t.Errorf("vendored simplification SKILL.md missing retained contract %q", needle)
+		}
+	}
+	retainedPonytail := []string{"Never cut:", "shortcut:"}
+	for _, needle := range retainedPonytail {
+		if !strings.Contains(ponytail, needle) {
+			t.Errorf("vendored ponytail SKILL.md missing retained protection %q", needle)
+		}
+	}
+}
+
 func TestMaterializeVendoredAssets(t *testing.T) {
 	cfg := config.Default()
 	lenses, err := ResolveAll(t.TempDir(), t.TempDir(), t.TempDir(), &cfg)
@@ -494,6 +558,9 @@ func TestResolveAllPopulatesCompanionSkillsRegression(t *testing.T) {
 		if len(l.CompanionSkills) != 1 || l.CompanionSkills[0].Name != wantName || strings.TrimSpace(l.CompanionSkills[0].Content) == "" {
 			t.Errorf("lens %q CompanionSkills = %+v, want single non-empty %q", lensID, l.CompanionSkills, wantName)
 		}
+	}
+	if len(byID["correctness"].CompanionSkills) != 0 {
+		t.Errorf("correctness CompanionSkills = %+v, want empty (checklist.md must not be auto-inlined)", byID["correctness"].CompanionSkills)
 	}
 
 	// External skill resolution must also populate CompanionSkills from CompanionDirs.

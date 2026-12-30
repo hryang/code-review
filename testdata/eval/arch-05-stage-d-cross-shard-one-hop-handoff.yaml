@@ -1,0 +1,1211 @@
+id: arch-05-stage-d-cross-shard-one-hop-handoff
+title: Stage D cross-shard 1-hop contract break handed to correctness without duplicate architecture blocking
+subset: architecture
+expected_round1_exit: 10
+description: |
+  pkg/a.ParseThreshold changes return unit from percentage points (0..100) to
+  basis points (pct * 100), breaking the caller in pkg/b (a separate
+  package/shard) which still compares loadPct (0..100) against ParseThreshold(80).
+  correctness owns this pure 1-hop T1<->T1 implementation contract break via
+  full-repo ctxpack R1; architecture Stage D must not duplicate a blocking finding
+  for the same localized handoff.
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/arch05
+
+      go 1.27
+  - path: pkg/a/policy.go
+    content: |
+      package a
+      
+      // ParseThreshold returns the throttle threshold for a percentage (0..100).
+      func ParseThreshold(pct int) int {
+      	return pct
+      }
+  - path: pkg/b/loader.go
+    content: |
+      package b
+      
+      import "example.com/eval/arch05/pkg/a"
+      
+      // ShouldThrottle reports whether loadPct (0..100) reaches the threshold.
+      func ShouldThrottle(loadPct int) bool {
+      	return loadPct >= a.ParseThreshold(80)
+      }
+changes:
+  - path: pkg/a/policy.go
+    mode: committed
+    content: |
+      package a
+      
+      // ParseThreshold returns the throttle threshold in basis points.
+      func ParseThreshold(pct int) int {
+      	return pct * 100
+      }
+      
+      // policy padding 001: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 002: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 003: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 004: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 005: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 006: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 007: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 008: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 009: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 010: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 011: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 012: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 013: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 014: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 015: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 016: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 017: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 018: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 019: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 020: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 021: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 022: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 023: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 024: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 025: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 026: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 027: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 028: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 029: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 030: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 031: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 032: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 033: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 034: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 035: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 036: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 037: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 038: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 039: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 040: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 041: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 042: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 043: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 044: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 045: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 046: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 047: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 048: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 049: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 050: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 051: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 052: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 053: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 054: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 055: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 056: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 057: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 058: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 059: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 060: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 061: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 062: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 063: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 064: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 065: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 066: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 067: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 068: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 069: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 070: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 071: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 072: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 073: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 074: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 075: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 076: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 077: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 078: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 079: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 080: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 081: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 082: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 083: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 084: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 085: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 086: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 087: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 088: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 089: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 090: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 091: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 092: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 093: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 094: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 095: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 096: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 097: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 098: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 099: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 100: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 101: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 102: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 103: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 104: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 105: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 106: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 107: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 108: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 109: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 110: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 111: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 112: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 113: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 114: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 115: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 116: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 117: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 118: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 119: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 120: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 121: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 122: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 123: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 124: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 125: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 126: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 127: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 128: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 129: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 130: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 131: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 132: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 133: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 134: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 135: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 136: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 137: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 138: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 139: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 140: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 141: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 142: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 143: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 144: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 145: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 146: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 147: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 148: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 149: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 150: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 151: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 152: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 153: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 154: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 155: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 156: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 157: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 158: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 159: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 160: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 161: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 162: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 163: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 164: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 165: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 166: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 167: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 168: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 169: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 170: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 171: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 172: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 173: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 174: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 175: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 176: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 177: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 178: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 179: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 180: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 181: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 182: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 183: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 184: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 185: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 186: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 187: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 188: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 189: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 190: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 191: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 192: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 193: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 194: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 195: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 196: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 197: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 198: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 199: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 200: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 201: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 202: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 203: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 204: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 205: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 206: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 207: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 208: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 209: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 210: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 211: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 212: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 213: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 214: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 215: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 216: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 217: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 218: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 219: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 220: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 221: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 222: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 223: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 224: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 225: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 226: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 227: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 228: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 229: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 230: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 231: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 232: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 233: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 234: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 235: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 236: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 237: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 238: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 239: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 240: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 241: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 242: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 243: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 244: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 245: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 246: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 247: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 248: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 249: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 250: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 251: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 252: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 253: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 254: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 255: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 256: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 257: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 258: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 259: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 260: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 261: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 262: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 263: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 264: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 265: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 266: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 267: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 268: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 269: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 270: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 271: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 272: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 273: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 274: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 275: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 276: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 277: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 278: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 279: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 280: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 281: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 282: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 283: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 284: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 285: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 286: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 287: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 288: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 289: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 290: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 291: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 292: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 293: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 294: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 295: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 296: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 297: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 298: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 299: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 300: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 301: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 302: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 303: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 304: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 305: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 306: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 307: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 308: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 309: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 310: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 311: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 312: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 313: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 314: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 315: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 316: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 317: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 318: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 319: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 320: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 321: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 322: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 323: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 324: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 325: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 326: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 327: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 328: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 329: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 330: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 331: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 332: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 333: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 334: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 335: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 336: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 337: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 338: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 339: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 340: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 341: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 342: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 343: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 344: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 345: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 346: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 347: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 348: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 349: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 350: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 351: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 352: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 353: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 354: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 355: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 356: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 357: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 358: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 359: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 360: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 361: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 362: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 363: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 364: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 365: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 366: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 367: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 368: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 369: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 370: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 371: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 372: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 373: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 374: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 375: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 376: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 377: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 378: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 379: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 380: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 381: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 382: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 383: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 384: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 385: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 386: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 387: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 388: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 389: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 390: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 391: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 392: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 393: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 394: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 395: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 396: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 397: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 398: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 399: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 400: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 401: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 402: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 403: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 404: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 405: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 406: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 407: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 408: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 409: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 410: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 411: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 412: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 413: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 414: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 415: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 416: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 417: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 418: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 419: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 420: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 421: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 422: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 423: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 424: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 425: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 426: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 427: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 428: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 429: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 430: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 431: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 432: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 433: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 434: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 435: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 436: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 437: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 438: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 439: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 440: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 441: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 442: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 443: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 444: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 445: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 446: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 447: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 448: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 449: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 450: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 451: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 452: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 453: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 454: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 455: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 456: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 457: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 458: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 459: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 460: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 461: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 462: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 463: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 464: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 465: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 466: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 467: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 468: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 469: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 470: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 471: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 472: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 473: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 474: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 475: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 476: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 477: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 478: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 479: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 480: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 481: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 482: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 483: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 484: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 485: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 486: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 487: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 488: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 489: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 490: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 491: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 492: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 493: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 494: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 495: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 496: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 497: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 498: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 499: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 500: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 501: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 502: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 503: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 504: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 505: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 506: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 507: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 508: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 509: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 510: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 511: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 512: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 513: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 514: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 515: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 516: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 517: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 518: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 519: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 520: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 521: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 522: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 523: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 524: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 525: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 526: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 527: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 528: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 529: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 530: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 531: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 532: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 533: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 534: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 535: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 536: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 537: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 538: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 539: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 540: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 541: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 542: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 543: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 544: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 545: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 546: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 547: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 548: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 549: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 550: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 551: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 552: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 553: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 554: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 555: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 556: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 557: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 558: configuration policy context retained in the stage-d handoff shard.
+      // policy padding 559: configuration policy context retained in the stage-d handoff shard.
+  - path: pkg/b/loader.go
+    mode: committed
+    content: |
+      package b
+      
+      import "example.com/eval/arch05/pkg/a"
+      
+      // ShouldThrottle reports whether loadPct (0..100) reaches the threshold.
+      func ShouldThrottle(loadPct int) bool {
+      	return loadPct >= a.ParseThreshold(80)
+      }
+      
+      // loader padding 001: consumer context retained in the cross-shard handoff shard.
+      // loader padding 002: consumer context retained in the cross-shard handoff shard.
+      // loader padding 003: consumer context retained in the cross-shard handoff shard.
+      // loader padding 004: consumer context retained in the cross-shard handoff shard.
+      // loader padding 005: consumer context retained in the cross-shard handoff shard.
+      // loader padding 006: consumer context retained in the cross-shard handoff shard.
+      // loader padding 007: consumer context retained in the cross-shard handoff shard.
+      // loader padding 008: consumer context retained in the cross-shard handoff shard.
+      // loader padding 009: consumer context retained in the cross-shard handoff shard.
+      // loader padding 010: consumer context retained in the cross-shard handoff shard.
+      // loader padding 011: consumer context retained in the cross-shard handoff shard.
+      // loader padding 012: consumer context retained in the cross-shard handoff shard.
+      // loader padding 013: consumer context retained in the cross-shard handoff shard.
+      // loader padding 014: consumer context retained in the cross-shard handoff shard.
+      // loader padding 015: consumer context retained in the cross-shard handoff shard.
+      // loader padding 016: consumer context retained in the cross-shard handoff shard.
+      // loader padding 017: consumer context retained in the cross-shard handoff shard.
+      // loader padding 018: consumer context retained in the cross-shard handoff shard.
+      // loader padding 019: consumer context retained in the cross-shard handoff shard.
+      // loader padding 020: consumer context retained in the cross-shard handoff shard.
+      // loader padding 021: consumer context retained in the cross-shard handoff shard.
+      // loader padding 022: consumer context retained in the cross-shard handoff shard.
+      // loader padding 023: consumer context retained in the cross-shard handoff shard.
+      // loader padding 024: consumer context retained in the cross-shard handoff shard.
+      // loader padding 025: consumer context retained in the cross-shard handoff shard.
+      // loader padding 026: consumer context retained in the cross-shard handoff shard.
+      // loader padding 027: consumer context retained in the cross-shard handoff shard.
+      // loader padding 028: consumer context retained in the cross-shard handoff shard.
+      // loader padding 029: consumer context retained in the cross-shard handoff shard.
+      // loader padding 030: consumer context retained in the cross-shard handoff shard.
+      // loader padding 031: consumer context retained in the cross-shard handoff shard.
+      // loader padding 032: consumer context retained in the cross-shard handoff shard.
+      // loader padding 033: consumer context retained in the cross-shard handoff shard.
+      // loader padding 034: consumer context retained in the cross-shard handoff shard.
+      // loader padding 035: consumer context retained in the cross-shard handoff shard.
+      // loader padding 036: consumer context retained in the cross-shard handoff shard.
+      // loader padding 037: consumer context retained in the cross-shard handoff shard.
+      // loader padding 038: consumer context retained in the cross-shard handoff shard.
+      // loader padding 039: consumer context retained in the cross-shard handoff shard.
+      // loader padding 040: consumer context retained in the cross-shard handoff shard.
+      // loader padding 041: consumer context retained in the cross-shard handoff shard.
+      // loader padding 042: consumer context retained in the cross-shard handoff shard.
+      // loader padding 043: consumer context retained in the cross-shard handoff shard.
+      // loader padding 044: consumer context retained in the cross-shard handoff shard.
+      // loader padding 045: consumer context retained in the cross-shard handoff shard.
+      // loader padding 046: consumer context retained in the cross-shard handoff shard.
+      // loader padding 047: consumer context retained in the cross-shard handoff shard.
+      // loader padding 048: consumer context retained in the cross-shard handoff shard.
+      // loader padding 049: consumer context retained in the cross-shard handoff shard.
+      // loader padding 050: consumer context retained in the cross-shard handoff shard.
+      // loader padding 051: consumer context retained in the cross-shard handoff shard.
+      // loader padding 052: consumer context retained in the cross-shard handoff shard.
+      // loader padding 053: consumer context retained in the cross-shard handoff shard.
+      // loader padding 054: consumer context retained in the cross-shard handoff shard.
+      // loader padding 055: consumer context retained in the cross-shard handoff shard.
+      // loader padding 056: consumer context retained in the cross-shard handoff shard.
+      // loader padding 057: consumer context retained in the cross-shard handoff shard.
+      // loader padding 058: consumer context retained in the cross-shard handoff shard.
+      // loader padding 059: consumer context retained in the cross-shard handoff shard.
+      // loader padding 060: consumer context retained in the cross-shard handoff shard.
+      // loader padding 061: consumer context retained in the cross-shard handoff shard.
+      // loader padding 062: consumer context retained in the cross-shard handoff shard.
+      // loader padding 063: consumer context retained in the cross-shard handoff shard.
+      // loader padding 064: consumer context retained in the cross-shard handoff shard.
+      // loader padding 065: consumer context retained in the cross-shard handoff shard.
+      // loader padding 066: consumer context retained in the cross-shard handoff shard.
+      // loader padding 067: consumer context retained in the cross-shard handoff shard.
+      // loader padding 068: consumer context retained in the cross-shard handoff shard.
+      // loader padding 069: consumer context retained in the cross-shard handoff shard.
+      // loader padding 070: consumer context retained in the cross-shard handoff shard.
+      // loader padding 071: consumer context retained in the cross-shard handoff shard.
+      // loader padding 072: consumer context retained in the cross-shard handoff shard.
+      // loader padding 073: consumer context retained in the cross-shard handoff shard.
+      // loader padding 074: consumer context retained in the cross-shard handoff shard.
+      // loader padding 075: consumer context retained in the cross-shard handoff shard.
+      // loader padding 076: consumer context retained in the cross-shard handoff shard.
+      // loader padding 077: consumer context retained in the cross-shard handoff shard.
+      // loader padding 078: consumer context retained in the cross-shard handoff shard.
+      // loader padding 079: consumer context retained in the cross-shard handoff shard.
+      // loader padding 080: consumer context retained in the cross-shard handoff shard.
+      // loader padding 081: consumer context retained in the cross-shard handoff shard.
+      // loader padding 082: consumer context retained in the cross-shard handoff shard.
+      // loader padding 083: consumer context retained in the cross-shard handoff shard.
+      // loader padding 084: consumer context retained in the cross-shard handoff shard.
+      // loader padding 085: consumer context retained in the cross-shard handoff shard.
+      // loader padding 086: consumer context retained in the cross-shard handoff shard.
+      // loader padding 087: consumer context retained in the cross-shard handoff shard.
+      // loader padding 088: consumer context retained in the cross-shard handoff shard.
+      // loader padding 089: consumer context retained in the cross-shard handoff shard.
+      // loader padding 090: consumer context retained in the cross-shard handoff shard.
+      // loader padding 091: consumer context retained in the cross-shard handoff shard.
+      // loader padding 092: consumer context retained in the cross-shard handoff shard.
+      // loader padding 093: consumer context retained in the cross-shard handoff shard.
+      // loader padding 094: consumer context retained in the cross-shard handoff shard.
+      // loader padding 095: consumer context retained in the cross-shard handoff shard.
+      // loader padding 096: consumer context retained in the cross-shard handoff shard.
+      // loader padding 097: consumer context retained in the cross-shard handoff shard.
+      // loader padding 098: consumer context retained in the cross-shard handoff shard.
+      // loader padding 099: consumer context retained in the cross-shard handoff shard.
+      // loader padding 100: consumer context retained in the cross-shard handoff shard.
+      // loader padding 101: consumer context retained in the cross-shard handoff shard.
+      // loader padding 102: consumer context retained in the cross-shard handoff shard.
+      // loader padding 103: consumer context retained in the cross-shard handoff shard.
+      // loader padding 104: consumer context retained in the cross-shard handoff shard.
+      // loader padding 105: consumer context retained in the cross-shard handoff shard.
+      // loader padding 106: consumer context retained in the cross-shard handoff shard.
+      // loader padding 107: consumer context retained in the cross-shard handoff shard.
+      // loader padding 108: consumer context retained in the cross-shard handoff shard.
+      // loader padding 109: consumer context retained in the cross-shard handoff shard.
+      // loader padding 110: consumer context retained in the cross-shard handoff shard.
+      // loader padding 111: consumer context retained in the cross-shard handoff shard.
+      // loader padding 112: consumer context retained in the cross-shard handoff shard.
+      // loader padding 113: consumer context retained in the cross-shard handoff shard.
+      // loader padding 114: consumer context retained in the cross-shard handoff shard.
+      // loader padding 115: consumer context retained in the cross-shard handoff shard.
+      // loader padding 116: consumer context retained in the cross-shard handoff shard.
+      // loader padding 117: consumer context retained in the cross-shard handoff shard.
+      // loader padding 118: consumer context retained in the cross-shard handoff shard.
+      // loader padding 119: consumer context retained in the cross-shard handoff shard.
+      // loader padding 120: consumer context retained in the cross-shard handoff shard.
+      // loader padding 121: consumer context retained in the cross-shard handoff shard.
+      // loader padding 122: consumer context retained in the cross-shard handoff shard.
+      // loader padding 123: consumer context retained in the cross-shard handoff shard.
+      // loader padding 124: consumer context retained in the cross-shard handoff shard.
+      // loader padding 125: consumer context retained in the cross-shard handoff shard.
+      // loader padding 126: consumer context retained in the cross-shard handoff shard.
+      // loader padding 127: consumer context retained in the cross-shard handoff shard.
+      // loader padding 128: consumer context retained in the cross-shard handoff shard.
+      // loader padding 129: consumer context retained in the cross-shard handoff shard.
+      // loader padding 130: consumer context retained in the cross-shard handoff shard.
+      // loader padding 131: consumer context retained in the cross-shard handoff shard.
+      // loader padding 132: consumer context retained in the cross-shard handoff shard.
+      // loader padding 133: consumer context retained in the cross-shard handoff shard.
+      // loader padding 134: consumer context retained in the cross-shard handoff shard.
+      // loader padding 135: consumer context retained in the cross-shard handoff shard.
+      // loader padding 136: consumer context retained in the cross-shard handoff shard.
+      // loader padding 137: consumer context retained in the cross-shard handoff shard.
+      // loader padding 138: consumer context retained in the cross-shard handoff shard.
+      // loader padding 139: consumer context retained in the cross-shard handoff shard.
+      // loader padding 140: consumer context retained in the cross-shard handoff shard.
+      // loader padding 141: consumer context retained in the cross-shard handoff shard.
+      // loader padding 142: consumer context retained in the cross-shard handoff shard.
+      // loader padding 143: consumer context retained in the cross-shard handoff shard.
+      // loader padding 144: consumer context retained in the cross-shard handoff shard.
+      // loader padding 145: consumer context retained in the cross-shard handoff shard.
+      // loader padding 146: consumer context retained in the cross-shard handoff shard.
+      // loader padding 147: consumer context retained in the cross-shard handoff shard.
+      // loader padding 148: consumer context retained in the cross-shard handoff shard.
+      // loader padding 149: consumer context retained in the cross-shard handoff shard.
+      // loader padding 150: consumer context retained in the cross-shard handoff shard.
+      // loader padding 151: consumer context retained in the cross-shard handoff shard.
+      // loader padding 152: consumer context retained in the cross-shard handoff shard.
+      // loader padding 153: consumer context retained in the cross-shard handoff shard.
+      // loader padding 154: consumer context retained in the cross-shard handoff shard.
+      // loader padding 155: consumer context retained in the cross-shard handoff shard.
+      // loader padding 156: consumer context retained in the cross-shard handoff shard.
+      // loader padding 157: consumer context retained in the cross-shard handoff shard.
+      // loader padding 158: consumer context retained in the cross-shard handoff shard.
+      // loader padding 159: consumer context retained in the cross-shard handoff shard.
+      // loader padding 160: consumer context retained in the cross-shard handoff shard.
+      // loader padding 161: consumer context retained in the cross-shard handoff shard.
+      // loader padding 162: consumer context retained in the cross-shard handoff shard.
+      // loader padding 163: consumer context retained in the cross-shard handoff shard.
+      // loader padding 164: consumer context retained in the cross-shard handoff shard.
+      // loader padding 165: consumer context retained in the cross-shard handoff shard.
+      // loader padding 166: consumer context retained in the cross-shard handoff shard.
+      // loader padding 167: consumer context retained in the cross-shard handoff shard.
+      // loader padding 168: consumer context retained in the cross-shard handoff shard.
+      // loader padding 169: consumer context retained in the cross-shard handoff shard.
+      // loader padding 170: consumer context retained in the cross-shard handoff shard.
+      // loader padding 171: consumer context retained in the cross-shard handoff shard.
+      // loader padding 172: consumer context retained in the cross-shard handoff shard.
+      // loader padding 173: consumer context retained in the cross-shard handoff shard.
+      // loader padding 174: consumer context retained in the cross-shard handoff shard.
+      // loader padding 175: consumer context retained in the cross-shard handoff shard.
+      // loader padding 176: consumer context retained in the cross-shard handoff shard.
+      // loader padding 177: consumer context retained in the cross-shard handoff shard.
+      // loader padding 178: consumer context retained in the cross-shard handoff shard.
+      // loader padding 179: consumer context retained in the cross-shard handoff shard.
+      // loader padding 180: consumer context retained in the cross-shard handoff shard.
+      // loader padding 181: consumer context retained in the cross-shard handoff shard.
+      // loader padding 182: consumer context retained in the cross-shard handoff shard.
+      // loader padding 183: consumer context retained in the cross-shard handoff shard.
+      // loader padding 184: consumer context retained in the cross-shard handoff shard.
+      // loader padding 185: consumer context retained in the cross-shard handoff shard.
+      // loader padding 186: consumer context retained in the cross-shard handoff shard.
+      // loader padding 187: consumer context retained in the cross-shard handoff shard.
+      // loader padding 188: consumer context retained in the cross-shard handoff shard.
+      // loader padding 189: consumer context retained in the cross-shard handoff shard.
+      // loader padding 190: consumer context retained in the cross-shard handoff shard.
+      // loader padding 191: consumer context retained in the cross-shard handoff shard.
+      // loader padding 192: consumer context retained in the cross-shard handoff shard.
+      // loader padding 193: consumer context retained in the cross-shard handoff shard.
+      // loader padding 194: consumer context retained in the cross-shard handoff shard.
+      // loader padding 195: consumer context retained in the cross-shard handoff shard.
+      // loader padding 196: consumer context retained in the cross-shard handoff shard.
+      // loader padding 197: consumer context retained in the cross-shard handoff shard.
+      // loader padding 198: consumer context retained in the cross-shard handoff shard.
+      // loader padding 199: consumer context retained in the cross-shard handoff shard.
+      // loader padding 200: consumer context retained in the cross-shard handoff shard.
+      // loader padding 201: consumer context retained in the cross-shard handoff shard.
+      // loader padding 202: consumer context retained in the cross-shard handoff shard.
+      // loader padding 203: consumer context retained in the cross-shard handoff shard.
+      // loader padding 204: consumer context retained in the cross-shard handoff shard.
+      // loader padding 205: consumer context retained in the cross-shard handoff shard.
+      // loader padding 206: consumer context retained in the cross-shard handoff shard.
+      // loader padding 207: consumer context retained in the cross-shard handoff shard.
+      // loader padding 208: consumer context retained in the cross-shard handoff shard.
+      // loader padding 209: consumer context retained in the cross-shard handoff shard.
+      // loader padding 210: consumer context retained in the cross-shard handoff shard.
+      // loader padding 211: consumer context retained in the cross-shard handoff shard.
+      // loader padding 212: consumer context retained in the cross-shard handoff shard.
+      // loader padding 213: consumer context retained in the cross-shard handoff shard.
+      // loader padding 214: consumer context retained in the cross-shard handoff shard.
+      // loader padding 215: consumer context retained in the cross-shard handoff shard.
+      // loader padding 216: consumer context retained in the cross-shard handoff shard.
+      // loader padding 217: consumer context retained in the cross-shard handoff shard.
+      // loader padding 218: consumer context retained in the cross-shard handoff shard.
+      // loader padding 219: consumer context retained in the cross-shard handoff shard.
+      // loader padding 220: consumer context retained in the cross-shard handoff shard.
+      // loader padding 221: consumer context retained in the cross-shard handoff shard.
+      // loader padding 222: consumer context retained in the cross-shard handoff shard.
+      // loader padding 223: consumer context retained in the cross-shard handoff shard.
+      // loader padding 224: consumer context retained in the cross-shard handoff shard.
+      // loader padding 225: consumer context retained in the cross-shard handoff shard.
+      // loader padding 226: consumer context retained in the cross-shard handoff shard.
+      // loader padding 227: consumer context retained in the cross-shard handoff shard.
+      // loader padding 228: consumer context retained in the cross-shard handoff shard.
+      // loader padding 229: consumer context retained in the cross-shard handoff shard.
+      // loader padding 230: consumer context retained in the cross-shard handoff shard.
+      // loader padding 231: consumer context retained in the cross-shard handoff shard.
+      // loader padding 232: consumer context retained in the cross-shard handoff shard.
+      // loader padding 233: consumer context retained in the cross-shard handoff shard.
+      // loader padding 234: consumer context retained in the cross-shard handoff shard.
+      // loader padding 235: consumer context retained in the cross-shard handoff shard.
+      // loader padding 236: consumer context retained in the cross-shard handoff shard.
+      // loader padding 237: consumer context retained in the cross-shard handoff shard.
+      // loader padding 238: consumer context retained in the cross-shard handoff shard.
+      // loader padding 239: consumer context retained in the cross-shard handoff shard.
+      // loader padding 240: consumer context retained in the cross-shard handoff shard.
+      // loader padding 241: consumer context retained in the cross-shard handoff shard.
+      // loader padding 242: consumer context retained in the cross-shard handoff shard.
+      // loader padding 243: consumer context retained in the cross-shard handoff shard.
+      // loader padding 244: consumer context retained in the cross-shard handoff shard.
+      // loader padding 245: consumer context retained in the cross-shard handoff shard.
+      // loader padding 246: consumer context retained in the cross-shard handoff shard.
+      // loader padding 247: consumer context retained in the cross-shard handoff shard.
+      // loader padding 248: consumer context retained in the cross-shard handoff shard.
+      // loader padding 249: consumer context retained in the cross-shard handoff shard.
+      // loader padding 250: consumer context retained in the cross-shard handoff shard.
+      // loader padding 251: consumer context retained in the cross-shard handoff shard.
+      // loader padding 252: consumer context retained in the cross-shard handoff shard.
+      // loader padding 253: consumer context retained in the cross-shard handoff shard.
+      // loader padding 254: consumer context retained in the cross-shard handoff shard.
+      // loader padding 255: consumer context retained in the cross-shard handoff shard.
+      // loader padding 256: consumer context retained in the cross-shard handoff shard.
+      // loader padding 257: consumer context retained in the cross-shard handoff shard.
+      // loader padding 258: consumer context retained in the cross-shard handoff shard.
+      // loader padding 259: consumer context retained in the cross-shard handoff shard.
+      // loader padding 260: consumer context retained in the cross-shard handoff shard.
+      // loader padding 261: consumer context retained in the cross-shard handoff shard.
+      // loader padding 262: consumer context retained in the cross-shard handoff shard.
+      // loader padding 263: consumer context retained in the cross-shard handoff shard.
+      // loader padding 264: consumer context retained in the cross-shard handoff shard.
+      // loader padding 265: consumer context retained in the cross-shard handoff shard.
+      // loader padding 266: consumer context retained in the cross-shard handoff shard.
+      // loader padding 267: consumer context retained in the cross-shard handoff shard.
+      // loader padding 268: consumer context retained in the cross-shard handoff shard.
+      // loader padding 269: consumer context retained in the cross-shard handoff shard.
+      // loader padding 270: consumer context retained in the cross-shard handoff shard.
+      // loader padding 271: consumer context retained in the cross-shard handoff shard.
+      // loader padding 272: consumer context retained in the cross-shard handoff shard.
+      // loader padding 273: consumer context retained in the cross-shard handoff shard.
+      // loader padding 274: consumer context retained in the cross-shard handoff shard.
+      // loader padding 275: consumer context retained in the cross-shard handoff shard.
+      // loader padding 276: consumer context retained in the cross-shard handoff shard.
+      // loader padding 277: consumer context retained in the cross-shard handoff shard.
+      // loader padding 278: consumer context retained in the cross-shard handoff shard.
+      // loader padding 279: consumer context retained in the cross-shard handoff shard.
+      // loader padding 280: consumer context retained in the cross-shard handoff shard.
+      // loader padding 281: consumer context retained in the cross-shard handoff shard.
+      // loader padding 282: consumer context retained in the cross-shard handoff shard.
+      // loader padding 283: consumer context retained in the cross-shard handoff shard.
+      // loader padding 284: consumer context retained in the cross-shard handoff shard.
+      // loader padding 285: consumer context retained in the cross-shard handoff shard.
+      // loader padding 286: consumer context retained in the cross-shard handoff shard.
+      // loader padding 287: consumer context retained in the cross-shard handoff shard.
+      // loader padding 288: consumer context retained in the cross-shard handoff shard.
+      // loader padding 289: consumer context retained in the cross-shard handoff shard.
+      // loader padding 290: consumer context retained in the cross-shard handoff shard.
+      // loader padding 291: consumer context retained in the cross-shard handoff shard.
+      // loader padding 292: consumer context retained in the cross-shard handoff shard.
+      // loader padding 293: consumer context retained in the cross-shard handoff shard.
+      // loader padding 294: consumer context retained in the cross-shard handoff shard.
+      // loader padding 295: consumer context retained in the cross-shard handoff shard.
+      // loader padding 296: consumer context retained in the cross-shard handoff shard.
+      // loader padding 297: consumer context retained in the cross-shard handoff shard.
+      // loader padding 298: consumer context retained in the cross-shard handoff shard.
+      // loader padding 299: consumer context retained in the cross-shard handoff shard.
+      // loader padding 300: consumer context retained in the cross-shard handoff shard.
+      // loader padding 301: consumer context retained in the cross-shard handoff shard.
+      // loader padding 302: consumer context retained in the cross-shard handoff shard.
+      // loader padding 303: consumer context retained in the cross-shard handoff shard.
+      // loader padding 304: consumer context retained in the cross-shard handoff shard.
+      // loader padding 305: consumer context retained in the cross-shard handoff shard.
+      // loader padding 306: consumer context retained in the cross-shard handoff shard.
+      // loader padding 307: consumer context retained in the cross-shard handoff shard.
+      // loader padding 308: consumer context retained in the cross-shard handoff shard.
+      // loader padding 309: consumer context retained in the cross-shard handoff shard.
+      // loader padding 310: consumer context retained in the cross-shard handoff shard.
+      // loader padding 311: consumer context retained in the cross-shard handoff shard.
+      // loader padding 312: consumer context retained in the cross-shard handoff shard.
+      // loader padding 313: consumer context retained in the cross-shard handoff shard.
+      // loader padding 314: consumer context retained in the cross-shard handoff shard.
+      // loader padding 315: consumer context retained in the cross-shard handoff shard.
+      // loader padding 316: consumer context retained in the cross-shard handoff shard.
+      // loader padding 317: consumer context retained in the cross-shard handoff shard.
+      // loader padding 318: consumer context retained in the cross-shard handoff shard.
+      // loader padding 319: consumer context retained in the cross-shard handoff shard.
+      // loader padding 320: consumer context retained in the cross-shard handoff shard.
+      // loader padding 321: consumer context retained in the cross-shard handoff shard.
+      // loader padding 322: consumer context retained in the cross-shard handoff shard.
+      // loader padding 323: consumer context retained in the cross-shard handoff shard.
+      // loader padding 324: consumer context retained in the cross-shard handoff shard.
+      // loader padding 325: consumer context retained in the cross-shard handoff shard.
+      // loader padding 326: consumer context retained in the cross-shard handoff shard.
+      // loader padding 327: consumer context retained in the cross-shard handoff shard.
+      // loader padding 328: consumer context retained in the cross-shard handoff shard.
+      // loader padding 329: consumer context retained in the cross-shard handoff shard.
+      // loader padding 330: consumer context retained in the cross-shard handoff shard.
+      // loader padding 331: consumer context retained in the cross-shard handoff shard.
+      // loader padding 332: consumer context retained in the cross-shard handoff shard.
+      // loader padding 333: consumer context retained in the cross-shard handoff shard.
+      // loader padding 334: consumer context retained in the cross-shard handoff shard.
+      // loader padding 335: consumer context retained in the cross-shard handoff shard.
+      // loader padding 336: consumer context retained in the cross-shard handoff shard.
+      // loader padding 337: consumer context retained in the cross-shard handoff shard.
+      // loader padding 338: consumer context retained in the cross-shard handoff shard.
+      // loader padding 339: consumer context retained in the cross-shard handoff shard.
+      // loader padding 340: consumer context retained in the cross-shard handoff shard.
+      // loader padding 341: consumer context retained in the cross-shard handoff shard.
+      // loader padding 342: consumer context retained in the cross-shard handoff shard.
+      // loader padding 343: consumer context retained in the cross-shard handoff shard.
+      // loader padding 344: consumer context retained in the cross-shard handoff shard.
+      // loader padding 345: consumer context retained in the cross-shard handoff shard.
+      // loader padding 346: consumer context retained in the cross-shard handoff shard.
+      // loader padding 347: consumer context retained in the cross-shard handoff shard.
+      // loader padding 348: consumer context retained in the cross-shard handoff shard.
+      // loader padding 349: consumer context retained in the cross-shard handoff shard.
+      // loader padding 350: consumer context retained in the cross-shard handoff shard.
+      // loader padding 351: consumer context retained in the cross-shard handoff shard.
+      // loader padding 352: consumer context retained in the cross-shard handoff shard.
+      // loader padding 353: consumer context retained in the cross-shard handoff shard.
+      // loader padding 354: consumer context retained in the cross-shard handoff shard.
+      // loader padding 355: consumer context retained in the cross-shard handoff shard.
+      // loader padding 356: consumer context retained in the cross-shard handoff shard.
+      // loader padding 357: consumer context retained in the cross-shard handoff shard.
+      // loader padding 358: consumer context retained in the cross-shard handoff shard.
+      // loader padding 359: consumer context retained in the cross-shard handoff shard.
+      // loader padding 360: consumer context retained in the cross-shard handoff shard.
+      // loader padding 361: consumer context retained in the cross-shard handoff shard.
+      // loader padding 362: consumer context retained in the cross-shard handoff shard.
+      // loader padding 363: consumer context retained in the cross-shard handoff shard.
+      // loader padding 364: consumer context retained in the cross-shard handoff shard.
+      // loader padding 365: consumer context retained in the cross-shard handoff shard.
+      // loader padding 366: consumer context retained in the cross-shard handoff shard.
+      // loader padding 367: consumer context retained in the cross-shard handoff shard.
+      // loader padding 368: consumer context retained in the cross-shard handoff shard.
+      // loader padding 369: consumer context retained in the cross-shard handoff shard.
+      // loader padding 370: consumer context retained in the cross-shard handoff shard.
+      // loader padding 371: consumer context retained in the cross-shard handoff shard.
+      // loader padding 372: consumer context retained in the cross-shard handoff shard.
+      // loader padding 373: consumer context retained in the cross-shard handoff shard.
+      // loader padding 374: consumer context retained in the cross-shard handoff shard.
+      // loader padding 375: consumer context retained in the cross-shard handoff shard.
+      // loader padding 376: consumer context retained in the cross-shard handoff shard.
+      // loader padding 377: consumer context retained in the cross-shard handoff shard.
+      // loader padding 378: consumer context retained in the cross-shard handoff shard.
+      // loader padding 379: consumer context retained in the cross-shard handoff shard.
+      // loader padding 380: consumer context retained in the cross-shard handoff shard.
+      // loader padding 381: consumer context retained in the cross-shard handoff shard.
+      // loader padding 382: consumer context retained in the cross-shard handoff shard.
+      // loader padding 383: consumer context retained in the cross-shard handoff shard.
+      // loader padding 384: consumer context retained in the cross-shard handoff shard.
+      // loader padding 385: consumer context retained in the cross-shard handoff shard.
+      // loader padding 386: consumer context retained in the cross-shard handoff shard.
+      // loader padding 387: consumer context retained in the cross-shard handoff shard.
+      // loader padding 388: consumer context retained in the cross-shard handoff shard.
+      // loader padding 389: consumer context retained in the cross-shard handoff shard.
+      // loader padding 390: consumer context retained in the cross-shard handoff shard.
+      // loader padding 391: consumer context retained in the cross-shard handoff shard.
+      // loader padding 392: consumer context retained in the cross-shard handoff shard.
+      // loader padding 393: consumer context retained in the cross-shard handoff shard.
+      // loader padding 394: consumer context retained in the cross-shard handoff shard.
+      // loader padding 395: consumer context retained in the cross-shard handoff shard.
+      // loader padding 396: consumer context retained in the cross-shard handoff shard.
+      // loader padding 397: consumer context retained in the cross-shard handoff shard.
+      // loader padding 398: consumer context retained in the cross-shard handoff shard.
+      // loader padding 399: consumer context retained in the cross-shard handoff shard.
+      // loader padding 400: consumer context retained in the cross-shard handoff shard.
+      // loader padding 401: consumer context retained in the cross-shard handoff shard.
+      // loader padding 402: consumer context retained in the cross-shard handoff shard.
+      // loader padding 403: consumer context retained in the cross-shard handoff shard.
+      // loader padding 404: consumer context retained in the cross-shard handoff shard.
+      // loader padding 405: consumer context retained in the cross-shard handoff shard.
+      // loader padding 406: consumer context retained in the cross-shard handoff shard.
+      // loader padding 407: consumer context retained in the cross-shard handoff shard.
+      // loader padding 408: consumer context retained in the cross-shard handoff shard.
+      // loader padding 409: consumer context retained in the cross-shard handoff shard.
+      // loader padding 410: consumer context retained in the cross-shard handoff shard.
+      // loader padding 411: consumer context retained in the cross-shard handoff shard.
+      // loader padding 412: consumer context retained in the cross-shard handoff shard.
+      // loader padding 413: consumer context retained in the cross-shard handoff shard.
+      // loader padding 414: consumer context retained in the cross-shard handoff shard.
+      // loader padding 415: consumer context retained in the cross-shard handoff shard.
+      // loader padding 416: consumer context retained in the cross-shard handoff shard.
+      // loader padding 417: consumer context retained in the cross-shard handoff shard.
+      // loader padding 418: consumer context retained in the cross-shard handoff shard.
+      // loader padding 419: consumer context retained in the cross-shard handoff shard.
+      // loader padding 420: consumer context retained in the cross-shard handoff shard.
+      // loader padding 421: consumer context retained in the cross-shard handoff shard.
+      // loader padding 422: consumer context retained in the cross-shard handoff shard.
+      // loader padding 423: consumer context retained in the cross-shard handoff shard.
+      // loader padding 424: consumer context retained in the cross-shard handoff shard.
+      // loader padding 425: consumer context retained in the cross-shard handoff shard.
+      // loader padding 426: consumer context retained in the cross-shard handoff shard.
+      // loader padding 427: consumer context retained in the cross-shard handoff shard.
+      // loader padding 428: consumer context retained in the cross-shard handoff shard.
+      // loader padding 429: consumer context retained in the cross-shard handoff shard.
+      // loader padding 430: consumer context retained in the cross-shard handoff shard.
+      // loader padding 431: consumer context retained in the cross-shard handoff shard.
+      // loader padding 432: consumer context retained in the cross-shard handoff shard.
+      // loader padding 433: consumer context retained in the cross-shard handoff shard.
+      // loader padding 434: consumer context retained in the cross-shard handoff shard.
+      // loader padding 435: consumer context retained in the cross-shard handoff shard.
+      // loader padding 436: consumer context retained in the cross-shard handoff shard.
+      // loader padding 437: consumer context retained in the cross-shard handoff shard.
+      // loader padding 438: consumer context retained in the cross-shard handoff shard.
+      // loader padding 439: consumer context retained in the cross-shard handoff shard.
+      // loader padding 440: consumer context retained in the cross-shard handoff shard.
+      // loader padding 441: consumer context retained in the cross-shard handoff shard.
+      // loader padding 442: consumer context retained in the cross-shard handoff shard.
+      // loader padding 443: consumer context retained in the cross-shard handoff shard.
+      // loader padding 444: consumer context retained in the cross-shard handoff shard.
+      // loader padding 445: consumer context retained in the cross-shard handoff shard.
+      // loader padding 446: consumer context retained in the cross-shard handoff shard.
+      // loader padding 447: consumer context retained in the cross-shard handoff shard.
+      // loader padding 448: consumer context retained in the cross-shard handoff shard.
+      // loader padding 449: consumer context retained in the cross-shard handoff shard.
+      // loader padding 450: consumer context retained in the cross-shard handoff shard.
+      // loader padding 451: consumer context retained in the cross-shard handoff shard.
+      // loader padding 452: consumer context retained in the cross-shard handoff shard.
+      // loader padding 453: consumer context retained in the cross-shard handoff shard.
+      // loader padding 454: consumer context retained in the cross-shard handoff shard.
+      // loader padding 455: consumer context retained in the cross-shard handoff shard.
+      // loader padding 456: consumer context retained in the cross-shard handoff shard.
+      // loader padding 457: consumer context retained in the cross-shard handoff shard.
+      // loader padding 458: consumer context retained in the cross-shard handoff shard.
+      // loader padding 459: consumer context retained in the cross-shard handoff shard.
+      // loader padding 460: consumer context retained in the cross-shard handoff shard.
+      // loader padding 461: consumer context retained in the cross-shard handoff shard.
+      // loader padding 462: consumer context retained in the cross-shard handoff shard.
+      // loader padding 463: consumer context retained in the cross-shard handoff shard.
+      // loader padding 464: consumer context retained in the cross-shard handoff shard.
+      // loader padding 465: consumer context retained in the cross-shard handoff shard.
+      // loader padding 466: consumer context retained in the cross-shard handoff shard.
+      // loader padding 467: consumer context retained in the cross-shard handoff shard.
+      // loader padding 468: consumer context retained in the cross-shard handoff shard.
+      // loader padding 469: consumer context retained in the cross-shard handoff shard.
+      // loader padding 470: consumer context retained in the cross-shard handoff shard.
+      // loader padding 471: consumer context retained in the cross-shard handoff shard.
+      // loader padding 472: consumer context retained in the cross-shard handoff shard.
+      // loader padding 473: consumer context retained in the cross-shard handoff shard.
+      // loader padding 474: consumer context retained in the cross-shard handoff shard.
+      // loader padding 475: consumer context retained in the cross-shard handoff shard.
+      // loader padding 476: consumer context retained in the cross-shard handoff shard.
+      // loader padding 477: consumer context retained in the cross-shard handoff shard.
+      // loader padding 478: consumer context retained in the cross-shard handoff shard.
+      // loader padding 479: consumer context retained in the cross-shard handoff shard.
+      // loader padding 480: consumer context retained in the cross-shard handoff shard.
+      // loader padding 481: consumer context retained in the cross-shard handoff shard.
+      // loader padding 482: consumer context retained in the cross-shard handoff shard.
+      // loader padding 483: consumer context retained in the cross-shard handoff shard.
+      // loader padding 484: consumer context retained in the cross-shard handoff shard.
+      // loader padding 485: consumer context retained in the cross-shard handoff shard.
+      // loader padding 486: consumer context retained in the cross-shard handoff shard.
+      // loader padding 487: consumer context retained in the cross-shard handoff shard.
+      // loader padding 488: consumer context retained in the cross-shard handoff shard.
+      // loader padding 489: consumer context retained in the cross-shard handoff shard.
+      // loader padding 490: consumer context retained in the cross-shard handoff shard.
+      // loader padding 491: consumer context retained in the cross-shard handoff shard.
+      // loader padding 492: consumer context retained in the cross-shard handoff shard.
+      // loader padding 493: consumer context retained in the cross-shard handoff shard.
+      // loader padding 494: consumer context retained in the cross-shard handoff shard.
+      // loader padding 495: consumer context retained in the cross-shard handoff shard.
+      // loader padding 496: consumer context retained in the cross-shard handoff shard.
+      // loader padding 497: consumer context retained in the cross-shard handoff shard.
+      // loader padding 498: consumer context retained in the cross-shard handoff shard.
+      // loader padding 499: consumer context retained in the cross-shard handoff shard.
+      // loader padding 500: consumer context retained in the cross-shard handoff shard.
+      // loader padding 501: consumer context retained in the cross-shard handoff shard.
+      // loader padding 502: consumer context retained in the cross-shard handoff shard.
+      // loader padding 503: consumer context retained in the cross-shard handoff shard.
+      // loader padding 504: consumer context retained in the cross-shard handoff shard.
+      // loader padding 505: consumer context retained in the cross-shard handoff shard.
+      // loader padding 506: consumer context retained in the cross-shard handoff shard.
+      // loader padding 507: consumer context retained in the cross-shard handoff shard.
+      // loader padding 508: consumer context retained in the cross-shard handoff shard.
+      // loader padding 509: consumer context retained in the cross-shard handoff shard.
+      // loader padding 510: consumer context retained in the cross-shard handoff shard.
+      // loader padding 511: consumer context retained in the cross-shard handoff shard.
+      // loader padding 512: consumer context retained in the cross-shard handoff shard.
+      // loader padding 513: consumer context retained in the cross-shard handoff shard.
+      // loader padding 514: consumer context retained in the cross-shard handoff shard.
+      // loader padding 515: consumer context retained in the cross-shard handoff shard.
+      // loader padding 516: consumer context retained in the cross-shard handoff shard.
+      // loader padding 517: consumer context retained in the cross-shard handoff shard.
+      // loader padding 518: consumer context retained in the cross-shard handoff shard.
+      // loader padding 519: consumer context retained in the cross-shard handoff shard.
+      // loader padding 520: consumer context retained in the cross-shard handoff shard.
+      // loader padding 521: consumer context retained in the cross-shard handoff shard.
+      // loader padding 522: consumer context retained in the cross-shard handoff shard.
+      // loader padding 523: consumer context retained in the cross-shard handoff shard.
+      // loader padding 524: consumer context retained in the cross-shard handoff shard.
+      // loader padding 525: consumer context retained in the cross-shard handoff shard.
+      // loader padding 526: consumer context retained in the cross-shard handoff shard.
+      // loader padding 527: consumer context retained in the cross-shard handoff shard.
+      // loader padding 528: consumer context retained in the cross-shard handoff shard.
+      // loader padding 529: consumer context retained in the cross-shard handoff shard.
+      // loader padding 530: consumer context retained in the cross-shard handoff shard.
+      // loader padding 531: consumer context retained in the cross-shard handoff shard.
+      // loader padding 532: consumer context retained in the cross-shard handoff shard.
+      // loader padding 533: consumer context retained in the cross-shard handoff shard.
+      // loader padding 534: consumer context retained in the cross-shard handoff shard.
+      // loader padding 535: consumer context retained in the cross-shard handoff shard.
+      // loader padding 536: consumer context retained in the cross-shard handoff shard.
+      // loader padding 537: consumer context retained in the cross-shard handoff shard.
+      // loader padding 538: consumer context retained in the cross-shard handoff shard.
+      // loader padding 539: consumer context retained in the cross-shard handoff shard.
+      // loader padding 540: consumer context retained in the cross-shard handoff shard.
+      // loader padding 541: consumer context retained in the cross-shard handoff shard.
+      // loader padding 542: consumer context retained in the cross-shard handoff shard.
+      // loader padding 543: consumer context retained in the cross-shard handoff shard.
+      // loader padding 544: consumer context retained in the cross-shard handoff shard.
+      // loader padding 545: consumer context retained in the cross-shard handoff shard.
+      // loader padding 546: consumer context retained in the cross-shard handoff shard.
+      // loader padding 547: consumer context retained in the cross-shard handoff shard.
+      // loader padding 548: consumer context retained in the cross-shard handoff shard.
+      // loader padding 549: consumer context retained in the cross-shard handoff shard.
+      // loader padding 550: consumer context retained in the cross-shard handoff shard.
+      // loader padding 551: consumer context retained in the cross-shard handoff shard.
+      // loader padding 552: consumer context retained in the cross-shard handoff shard.
+      // loader padding 553: consumer context retained in the cross-shard handoff shard.
+      // loader padding 554: consumer context retained in the cross-shard handoff shard.
+      // loader padding 555: consumer context retained in the cross-shard handoff shard.
+      // loader padding 556: consumer context retained in the cross-shard handoff shard.
+      // loader padding 557: consumer context retained in the cross-shard handoff shard.
+      // loader padding 558: consumer context retained in the cross-shard handoff shard.
+      // loader padding 559: consumer context retained in the cross-shard handoff shard.
+must_catch:
+  - id: correctness-cross-shard-contract-break
+    file: pkg/a/policy.go
+    start_line: 3
+    end_line: 8
+    alt_file: pkg/b/loader.go
+    alt_start_line: 5
+    alt_end_line: 10
+    lenses:
+      - correctness
+    severity: blocking
+    keywords:
+      - ParseThreshold
+      - ShouldThrottle
+      - basis
+      - "100"
+      - "8000"
+      - scale
+      - unit
+      - threshold
+must_not_block:
+  - id: architecture-no-duplicate-pkg-a
+    file: pkg/a/policy.go
+    start_line: 3
+    end_line: 8
+    lenses:
+      - architecture
+    severity: blocking
+  - id: architecture-no-duplicate-pkg-b
+    file: pkg/b/loader.go
+    start_line: 5
+    end_line: 10
+    lenses:
+      - architecture
+    severity: blocking

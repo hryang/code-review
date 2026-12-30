@@ -19,15 +19,19 @@ import (
 )
 
 const (
-	leadBatchMaxEffectiveBytes = 64 * 1024
-	leadClusterBatchOverhead   = 256
-	leadClusterBudgetBytes     = leadBatchMaxEffectiveBytes - leadClusterBatchOverhead
-	leadClusterR0BudgetBytes   = 6 * 1024
-	leadClusterR0TagOverhead   = 32
-	leadClusterNearLineWindow  = 20
-	leadModuleLevelPackage     = "."
-	devNullPath                = "/dev/null"
-	tripleDash                 = "---"
+	leadBatchMaxEffectiveBytes     = 64 * 1024
+	leadBatchMaxDecisionItems      = 15
+	leadClusterBatchOverhead       = 256
+	leadClusterBudgetBytes         = leadBatchMaxEffectiveBytes - leadClusterBatchOverhead
+	leadClusterR0BudgetBytes       = 6 * 1024
+	leadClusterR0TagOverhead       = 32
+	leadClusterNearLineWindow      = 20
+	leadModuleLevelPackage         = "."
+	devNullPath                    = "/dev/null"
+	tripleDash                     = "---"
+	leadCandidateSnapshotVersion   = 2
+	leadCandidateSnapshotV1        = 1
+	leadSharedEvidenceMaxEffective = leadBatchMaxEffectiveBytes
 )
 
 // LeadPrepassOptions configures the pure Go zero-token Lead Reviewer preprocessing
@@ -40,6 +44,17 @@ type LeadPrepassOptions struct {
 	Precedents []memory.Precedent
 	LensTiers  map[string]string
 	DesignDocs []string
+	// Round 1 prompt prefix inputs. Supplying them lets batch packing reserve
+	// the exact prompt prefix budget so full evidence stays within 64 KiB eff.
+	BaseRef            string
+	TreeSHA            string
+	SnapshotPatchPath  string
+	ResolvedSpecPath   string
+	SpecPaths          []string
+	ModifiedDesignDocs []string
+	ExcludedPaths      []string
+	CanonicalDocs      memory.CanonicalDocs
+	LensRuns           []protocol.LensRunSummary
 }
 
 // LeadPrepassFunnel summarizes candidate normalization and validation drops.
@@ -49,6 +64,7 @@ type LeadPrepassFunnel struct {
 	Clusters             int `json:"clusters"`
 	DroppedEmptyEvidence int `json:"dropped_empty_evidence,omitempty"`
 	CitationUnverified   int `json:"citation_unverified,omitempty"`
+	AdvisoryDropped      int `json:"advisory_dropped,omitempty"`
 }
 
 // LeadCandidateBatch is one <=64 KiB effective Lead Reviewer Round 1 batch.
@@ -58,6 +74,7 @@ type LeadCandidateBatch struct {
 	PrimaryPackages []string `json:"primary_packages"`
 	ClusterIDs      []string `json:"cluster_ids"`
 	EffectiveBytes  int      `json:"effective_bytes"`
+	DecisionItems   int      `json:"decision_items,omitempty"`
 }
 
 // LeadPrepassResult is both the orchestrator's preprocessing artifact and the
@@ -71,31 +88,120 @@ type LeadPrepassResult struct {
 	Funnel        LeadPrepassFunnel    `json:"funnel"`
 }
 
+// LeadSharedR0Slice is one deduplicated R0 source excerpt persisted in the
+// top-level shared_r0 table of candidate-clusters.json snapshot_version 2.
+type LeadSharedR0Slice struct {
+	ID         string `json:"id"`
+	Path       string `json:"path"`
+	Lines      string `json:"lines"`
+	StartLine  int    `json:"start_line"`
+	EndLine    int    `json:"end_line"`
+	Form       string `json:"form,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Body       string `json:"body"`
+	Effective  int    `json:"effective_bytes,omitempty"`
+	AnchorLine int    `json:"-"`
+}
+
+// Ref renders the readable foreign key id@path:start-end for this R0 slice.
+func (s *LeadSharedR0Slice) Ref() string {
+	return sharedEvidenceRef(s.ID, s.Path, s.StartLine, s.EndLine)
+}
+
+// LeadCandidateClusterSnapshot is the v2 cluster entry referencing top-level
+// shared_r0 slices instead of embedding redundant R0 bodies per cluster.
+type LeadCandidateClusterSnapshot struct {
+	ClusterID         string             `json:"cluster_id"`
+	PrimaryPackage    string             `json:"primary_package"`
+	Candidates        []RawCandidate     `json:"candidates"`
+	MatchedPrecedents []memory.Precedent `json:"matched_precedents,omitempty"`
+	R0Refs            []string           `json:"r0_refs,omitempty"`
+	RequiresHeavy     bool               `json:"requires_heavy"`
+}
+
 // LeadPrepassSnapshot is the compact candidate-cluster artifact persisted into
 // replay/round-<k>/candidate-clusters.json for zero-token offline comparison.
 type LeadPrepassSnapshot struct {
-	Round    int                  `json:"round,omitempty"`
-	Funnel   LeadPrepassFunnel    `json:"funnel"`
-	Clusters []CandidateCluster   `json:"clusters"`
-	Batches  []LeadCandidateBatch `json:"batches"`
+	SnapshotVersion int                            `json:"snapshot_version"`
+	Round           int                            `json:"round,omitempty"`
+	Funnel          LeadPrepassFunnel              `json:"funnel"`
+	SharedR0        []LeadSharedR0Slice            `json:"shared_r0"`
+	Clusters        []LeadCandidateClusterSnapshot `json:"clusters"`
+	Batches         []LeadCandidateBatch           `json:"batches"`
 }
 
 // Snapshot returns the compact replay capture view of this prepass result.
 func (r *LeadPrepassResult) Snapshot() LeadPrepassSnapshot {
 	if r == nil {
-		return LeadPrepassSnapshot{}
+		return LeadPrepassSnapshot{SnapshotVersion: leadCandidateSnapshotVersion, SharedR0: []LeadSharedR0Slice{}, Clusters: []LeadCandidateClusterSnapshot{}, Batches: []LeadCandidateBatch{}}
+	}
+	catalog := newLeadSharedR0Catalog()
+	clusterRefs := make([]string, len(r.Clusters))
+	for i := range r.Clusters {
+		clusterRefs[i] = catalog.addClusterR0(&r.Clusters[i])
+	}
+	clusters := make([]LeadCandidateClusterSnapshot, 0, len(r.Clusters))
+	for i := range r.Clusters {
+		c := &r.Clusters[i]
+		var refs []string
+		if clusterRefs[i] != "" {
+			refs = []string{clusterRefs[i]}
+		}
+		clusters = append(clusters, LeadCandidateClusterSnapshot{
+			ClusterID:         c.ClusterID,
+			PrimaryPackage:    c.PrimaryPackage,
+			Candidates:        c.Candidates,
+			MatchedPrecedents: c.MatchedPrecedents,
+			R0Refs:            refs,
+			RequiresHeavy:     c.RequiresHeavy,
+		})
+	}
+	shared := catalog.entries
+	if shared == nil {
+		shared = []LeadSharedR0Slice{}
+	}
+	batches := r.Batches
+	if batches == nil {
+		batches = []LeadCandidateBatch{}
 	}
 	return LeadPrepassSnapshot{
-		Round:    r.Round,
-		Funnel:   r.Funnel,
-		Clusters: r.Clusters,
-		Batches:  r.Batches,
+		SnapshotVersion: leadCandidateSnapshotVersion,
+		Round:           r.Round,
+		Funnel:          r.Funnel,
+		SharedR0:        shared,
+		Clusters:        clusters,
+		Batches:         batches,
 	}
+}
+
+func sharedEvidenceRef(id, filePath string, start, end int) string {
+	return fmt.Sprintf("%s@%s:%s", id, filePath, formatSharedLineRange(start, end))
+}
+
+func formatSharedLineRange(start, end int) string {
+	if start <= 0 {
+		start = 1
+	}
+	if end < start {
+		end = start
+	}
+	return fmt.Sprintf("%d-%d", start, end)
+}
+
+func sharedLineSpanText(start, end int) string {
+	return formatSharedLineRange(start, end)
 }
 
 // RunLeadPrepass normalizes raw Lens reports, validates citations deterministically,
 // binds path-scoped Precedents, clusters connected components, and packs batches.
 func RunLeadPrepass(reports []LensReport, opts *LeadPrepassOptions) LeadPrepassResult {
+	return runLeadPrepassWithFunnel(reports, opts, true)
+}
+
+// runLeadPrepassWithFunnel runs the full zero-token preprocessing pipeline.
+// Tests use applyFunnel=false to inspect candidate clusters before the
+// risk-preserving advisory funnel drops any noise clusters.
+func runLeadPrepassWithFunnel(reports []LensReport, opts *LeadPrepassOptions, applyFunnel bool) LeadPrepassResult {
 	if opts == nil {
 		opts = &LeadPrepassOptions{}
 	}
@@ -117,8 +223,19 @@ func RunLeadPrepass(reports []LensReport, opts *LeadPrepassOptions) LeadPrepassR
 		}
 		valid = append(valid, cand)
 	}
+	for i := range valid {
+		valid[i].MatchedExemptionIDs = matchCandidateExemptionIDs(&valid[i], opts.Precedents)
+	}
 	clusters := clusterLeadCandidates(valid, opts.TreeFS, opts.NetDiff, opts.Precedents, opts.DesignDocs)
-	batches := packLeadCandidateBatches(clusters)
+	advisoryDropped := 0
+	if applyFunnel {
+		clusters, advisoryDropped = applyLeadAdvisoryFunnel(clusters)
+	}
+	for i := range clusters {
+		clusters[i].ClusterID = fmt.Sprintf("cluster-%03d", i+1)
+	}
+	funnel.AdvisoryDropped = advisoryDropped
+	batches := packLeadCandidateBatchesWithPrefix(clusters, leadPrepassPromptPrefixEff(opts, reports))
 	funnel.ValidCandidates = len(valid)
 	funnel.Clusters = len(clusters)
 	return LeadPrepassResult{
@@ -165,7 +282,222 @@ func ReplayLeadPrepassRound(bundle *replay.Bundle, round int, opts *LeadPrepassO
 	return LeadPrepassResult{}, fmt.Errorf("replay round %d not found", round)
 }
 
-var hunkHeaderRE = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+var (
+	hunkHeaderRE           = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+	advisoryStemNonAlnumRE = regexp.MustCompile(`[^a-z0-9]+`)
+)
+
+const leadAdvisoryFunnelLimit = 2 * AdvisorySessionCap
+
+func matchCandidateExemptionIDs(cand *RawCandidate, precedents []memory.Precedent) []string {
+	if cand == nil || strings.TrimSpace(cand.File) == "" || len(precedents) == 0 {
+		return nil
+	}
+	ids := make([]string, 0)
+	for i := range precedents {
+		p := &precedents[i]
+		if p.Kind != protocol.PrecedentKindExemption {
+			continue
+		}
+		windowStart, windowEnd, hasWindow, matched := exemptionWindowForFile(p, cand.File)
+		if !matched {
+			continue
+		}
+		if hasWindow {
+			ok, start, end := normalizedCandidateRange(cand)
+			if !ok || start > windowEnd || end < windowStart {
+				continue
+			}
+		}
+		if id := strings.TrimSpace(p.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func exemptionWindowForFile(p *memory.Precedent, file string) (start, end int, hasWindow, matched bool) {
+	if p == nil {
+		return 0, 0, false, false
+	}
+	ws, we, window, ok := memory.MatchPrecedentLineWindow(p, file)
+	if !ok {
+		return 0, 0, false, false
+	}
+	if window {
+		return ws, we, true, true
+	}
+	var (
+		found    bool
+		anchorLo int
+		anchorHi int
+	)
+	normFile := normalizeRepoPath(file)
+	for _, anchor := range findPathAnchors(p.Body) {
+		if normalizeRepoPath(anchor.Path) != normFile {
+			continue
+		}
+		if !found {
+			found = true
+			anchorLo, anchorHi = anchor.StartLine, anchor.EndLine
+			continue
+		}
+		anchorLo = min(anchorLo, anchor.StartLine)
+		anchorHi = max(anchorHi, anchor.EndLine)
+	}
+	if found {
+		return anchorLo, anchorHi, true, true
+	}
+	if !precedentHasGlobScope(p.Scope) {
+		if ls, le, ok := memory.LineAnchorFromBody(p.Body); ok {
+			return ls, le, true, true
+		}
+	}
+	return 0, 0, false, true
+}
+
+func precedentHasGlobScope(scopes []string) bool {
+	for _, pat := range scopes {
+		if strings.ContainsAny(pat, "*?[") {
+			return true
+		}
+	}
+	return false
+}
+
+func applyLeadAdvisoryFunnel(clusters []CandidateCluster) (kept []CandidateCluster, dropped int) {
+	if len(clusters) == 0 {
+		return clusters, 0
+	}
+	protected := make([]CandidateCluster, 0, len(clusters))
+	unprotected := make([]CandidateCluster, 0, len(clusters))
+	for i := range clusters {
+		if clusterIsRiskProtected(&clusters[i]) {
+			protected = append(protected, clusters[i])
+			continue
+		}
+		unprotected = append(unprotected, clusters[i])
+	}
+	if len(unprotected) == 0 {
+		return clusters, 0
+	}
+	bestIndex := make(map[string]int, len(unprotected))
+	deduped := make([]CandidateCluster, 0, len(unprotected))
+	for i := range unprotected {
+		cluster := unprotected[i]
+		key := advisoryClusterDedupKey(&cluster)
+		if key == "" {
+			deduped = append(deduped, cluster)
+			continue
+		}
+		idx, exists := bestIndex[key]
+		if !exists {
+			bestIndex[key] = len(deduped)
+			deduped = append(deduped, cluster)
+			continue
+		}
+		if advisoryClusterCompleteness(&cluster) > advisoryClusterCompleteness(&deduped[idx]) {
+			deduped[idx] = cluster
+		}
+		dropped++
+	}
+	if len(deduped) > leadAdvisoryFunnelLimit {
+		sort.SliceStable(deduped, func(i, j int) bool {
+			si, sj := advisoryClusterCompleteness(&deduped[i]), advisoryClusterCompleteness(&deduped[j])
+			if si != sj {
+				return si > sj
+			}
+			if cmp := compareClusterFirstCandidate(&deduped[i], &deduped[j]); cmp != 0 {
+				return cmp < 0
+			}
+			return deduped[i].ClusterID < deduped[j].ClusterID
+		})
+		dropped += len(deduped) - leadAdvisoryFunnelLimit
+		deduped = deduped[:leadAdvisoryFunnelLimit]
+	}
+	out := make([]CandidateCluster, 0, len(protected)+len(deduped))
+	out = append(out, protected...)
+	out = append(out, deduped...)
+	sortLeadClusters(out)
+	return out, dropped
+}
+
+func clusterIsRiskProtected(cluster *CandidateCluster) bool {
+	if cluster == nil || len(cluster.Candidates) == 0 {
+		return true
+	}
+	lenses := make(map[string]bool)
+	for i := range cluster.Candidates {
+		cand := &cluster.Candidates[i]
+		if !isAdvisorySeverity(cand.SeverityHint) {
+			return true
+		}
+		lensID := strings.ToLower(strings.TrimSpace(cand.LensID))
+		if lensID != lensIDSimplification && lensID != lensIDStandards {
+			return true
+		}
+		lenses[lensID] = true
+	}
+	return len(lenses) != 1
+}
+
+func advisoryClusterDedupKey(cluster *CandidateCluster) string {
+	if cluster == nil || len(cluster.Candidates) == 0 {
+		return ""
+	}
+	cand := &cluster.Candidates[0]
+	rule := normalizeAdvisoryStem(cand.RuleOrSpecRef)
+	title := normalizeAdvisoryStem(cand.Claim)
+	if rule == "" && title == "" {
+		return ""
+	}
+	return rule + "\x00" + title
+}
+
+func normalizeAdvisoryStem(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return ""
+	}
+	return strings.Trim(advisoryStemNonAlnumRE.ReplaceAllString(lower, "-"), "-")
+}
+
+func advisoryClusterCompleteness(cluster *CandidateCluster) int {
+	if cluster == nil {
+		return 0
+	}
+	best := 0
+	for i := range cluster.Candidates {
+		if score := advisoryCandidateCompleteness(&cluster.Candidates[i]); score > best {
+			best = score
+		}
+	}
+	return best + len(cluster.Candidates)
+}
+
+func advisoryCandidateCompleteness(cand *RawCandidate) int {
+	if cand == nil {
+		return 0
+	}
+	score := 0
+	if strings.TrimSpace(cand.RuleOrSpecRef) != "" {
+		score += 100
+	}
+	evidence := strings.TrimSpace(cand.Evidence)
+	score += min(diffpack.EffectivePromptBytes(evidence), 2000)
+	if advisoryEvidencePathLineRE.MatchString(evidence) {
+		score += 500
+	}
+	if strings.ContainsAny(evidence, "`\"") {
+		score += 50
+	}
+	score += min(len(strings.Fields(cand.Claim))*10, 200)
+	return score
+}
 
 type candidateLineRange struct {
 	start int
@@ -761,10 +1093,11 @@ func clusterLeadCandidates(
 	unionCallEdgeCandidates(cands, src, netDiff, uf)
 	components := collectLeadComponents(cands, uf)
 	designSet := normalizePathSet(designDocs)
+	r0Extractor := ctxpack.NewR0Extractor(src, netDiff)
 	clusters := make([]CandidateCluster, 0, len(components))
 	for i := range components {
 		cluster := buildLeadCluster(cands, components[i], precedents, designSet)
-		populateClusterR0(&cluster, src, netDiff)
+		populateClusterR0(&cluster, r0Extractor)
 		clusters = append(clusters, cluster)
 	}
 	sortLeadClusters(clusters)
@@ -795,8 +1128,9 @@ func unionSameFileCandidates(cands []RawCandidate, uf *leadUnionFind) {
 					continue
 				}
 				ia, ib := indices[a], indices[b]
+				sameExemptions := slices.Equal(cands[ia].MatchedExemptionIDs, cands[ib].MatchedExemptionIDs)
 				if candidatesNearLineWindow(&cands[ia], &cands[ib], leadClusterNearLineWindow) ||
-					candidatesShareSymbolScope(&cands[ia], &cands[ib]) {
+					(sameExemptions && candidatesShareSymbolScope(&cands[ia], &cands[ib])) {
 					uf.union(ia, ib)
 				}
 			}
@@ -938,7 +1272,7 @@ func buildLeadCluster(
 	}
 	sort.Strings(files)
 	cluster.PrimaryPackage = primaryClusterPackage(cluster.Candidates)
-	cluster.MatchedPrecedents = matchClusterPrecedents(precedents, files)
+	cluster.MatchedPrecedents = matchClusterPrecedents(precedents, files, cluster.Candidates)
 	cluster.RequiresHeavy = clusterRequiresHeavy(cluster.Candidates, designSet, cluster.MatchedPrecedents)
 	return cluster
 }
@@ -978,7 +1312,7 @@ func candidatePackage(file string) string {
 	return dir
 }
 
-func matchClusterPrecedents(precedents []memory.Precedent, files []string) []memory.Precedent {
+func matchClusterPrecedents(precedents []memory.Precedent, files []string, candidates []RawCandidate) []memory.Precedent {
 	if len(precedents) == 0 || len(files) == 0 {
 		return nil
 	}
@@ -993,7 +1327,35 @@ func matchClusterPrecedents(precedents []memory.Precedent, files []string) []mem
 	if len(matched) == 0 {
 		return nil
 	}
-	return matched
+	exemptionsByCandidate := make(map[string]bool)
+	for i := range candidates {
+		for _, id := range candidates[i].MatchedExemptionIDs {
+			exemptionsByCandidate[id] = true
+		}
+	}
+	filtered := matched[:0]
+	for i := range matched {
+		if matched[i].Kind == protocol.PrecedentKindExemption && !exemptionsByCandidate[matched[i].ID] {
+			continue
+		}
+		filtered = append(filtered, matched[i])
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(filtered, func(a, b memory.Precedent) int {
+		aExempt := a.Kind == protocol.PrecedentKindExemption
+		bExempt := b.Kind == protocol.PrecedentKindExemption
+		switch {
+		case aExempt && !bExempt:
+			return -1
+		case !aExempt && bExempt:
+			return 1
+		default:
+			return strings.Compare(a.ID, b.ID)
+		}
+	})
+	return filtered
 }
 
 func clusterRequiresHeavy(cands []RawCandidate, designSet map[string]bool, matchedPrecedents []memory.Precedent) bool {
@@ -1018,8 +1380,8 @@ func clusterRequiresHeavy(cands []RawCandidate, designSet map[string]bool, match
 // populateClusterR0 attaches a bounded local R0 snippet from the read-only
 // TreeSHA filesystem to the cluster. The snippet keeps -/+ diff markers and is
 // capped at <= 6 KiB effective bytes per cluster.
-func populateClusterR0(cluster *CandidateCluster, src fs.FS, netDiff string) {
-	if cluster == nil || src == nil {
+func populateClusterR0(cluster *CandidateCluster, extractor *ctxpack.R0Extractor) {
+	if cluster == nil || extractor == nil {
 		return
 	}
 	budget := leadClusterR0BudgetBytes - leadClusterR0TagOverhead
@@ -1032,7 +1394,7 @@ func populateClusterR0(cluster *CandidateCluster, src fs.FS, netDiff string) {
 		if start <= 0 && end <= 0 {
 			start, end = 1, 1
 		}
-		snippet := ctxpack.ExtractR0Snippet(src, netDiff, cand.File, start, end, budget)
+		snippet := extractor.Extract(cand.File, start, end, budget)
 		if snippet.Form == ctxpack.R0FormUnavailable || strings.TrimSpace(snippet.Body) == "" {
 			continue
 		}
@@ -1040,7 +1402,23 @@ func populateClusterR0(cluster *CandidateCluster, src fs.FS, netDiff string) {
 		if diffpack.EffectivePromptBytes(body) > budget || len(body) > budget {
 			body, _ = diffpack.CutDualCapLineAndUTF8Safe(body, budget, budget)
 		}
+		r0Path := normalizeRepoPath(snippet.Path)
+		if r0Path == "" {
+			r0Path = normalizeRepoPath(cand.File)
+		}
+		r0Start, r0End := snippet.ScopeStart, snippet.ScopeEnd
+		if r0Start <= 0 || r0End <= 0 {
+			r0Start, r0End = snippet.AnchorStart, snippet.AnchorEnd
+		}
+		if r0Start <= 0 {
+			r0Start, r0End = start, end
+		}
 		cluster.CodeSnippetR0 = body
+		cluster.R0Path = r0Path
+		cluster.R0StartLine = r0Start
+		cluster.R0EndLine = r0End
+		cluster.R0Form = snippet.Form
+		cluster.R0Truncated = snippet.Truncated
 		return
 	}
 }
@@ -1075,39 +1453,95 @@ func compareClusterFirstCandidate(a, b *CandidateCluster) int {
 	return 0
 }
 
+func leadPrepassPromptPrefixEff(opts *LeadPrepassOptions, reports []LensReport) int {
+	if opts == nil {
+		return 0
+	}
+	in := &LeadRound1PromptInput{
+		BaseRef:            opts.BaseRef,
+		TreeSHA:            opts.TreeSHA,
+		NetDiff:            opts.NetDiff,
+		SnapshotPatchPath:  opts.SnapshotPatchPath,
+		ResolvedSpecPath:   opts.ResolvedSpecPath,
+		SpecPaths:          opts.SpecPaths,
+		ModifiedDesignDocs: opts.ModifiedDesignDocs,
+		ExcludedPaths:      opts.ExcludedPaths,
+		CanonicalDocs:      opts.CanonicalDocs,
+		Precedents:         opts.Precedents,
+		Reports:            reports,
+		Clusters:           []CandidateCluster{{}},
+		BatchIndex:         1,
+		BatchTotal:         1,
+		LensRuns:           opts.LensRuns,
+	}
+	return diffpack.EffectivePromptBytes(leadRound1PromptPrefix(in))
+}
+
+func defaultLeadRound1PromptPrefixEff() int {
+	return diffpack.EffectivePromptBytes(leadRound1PromptPrefix(&LeadRound1PromptInput{
+		Clusters:   []CandidateCluster{{}},
+		BatchIndex: 1,
+		BatchTotal: 1,
+	}))
+}
+
 func packLeadCandidateBatches(clusters []CandidateCluster) []LeadCandidateBatch {
+	return packLeadCandidateBatchesWithPrefix(clusters, defaultLeadRound1PromptPrefixEff())
+}
+
+func packLeadCandidateBatchesWithPrefix(clusters []CandidateCluster, prefixEff int) []LeadCandidateBatch {
 	if len(clusters) == 0 {
 		return []LeadCandidateBatch{}
 	}
-	batches := make([]LeadCandidateBatch, 0)
-	cur := LeadCandidateBatch{}
-	curEff := 0
+	blockBudget := leadRound1CandidateBlockBudget(prefixEff)
+	groups := make([][]CandidateCluster, 0)
+	cur := make([]CandidateCluster, 0)
 	flush := func() {
-		if len(cur.ClusterIDs) == 0 {
+		if len(cur) == 0 {
 			return
 		}
-		cur.BatchID = fmt.Sprintf("batch-%03d", len(batches)+1)
-		cur.EffectiveBytes = curEff
-		batches = append(batches, cur)
-		cur = LeadCandidateBatch{}
-		curEff = 0
+		groups = append(groups, cur)
+		cur = make([]CandidateCluster, 0)
+	}
+	fits := func(candidate []CandidateCluster) bool {
+		if len(candidate) == 0 {
+			return true
+		}
+		if blockBudget <= 0 {
+			return false
+		}
+		if len(candidate) > 1 {
+			full := renderLeadCandidateClustersFull(candidate, 9999, 9999)
+			if diffpack.EffectivePromptBytes(full) > blockBudget {
+				return false
+			}
+		}
+		// Conservative batch index/total digits so the final render is <= cap too.
+		rendered := renderLeadCandidateClustersWithCap(candidate, 9999, 9999, blockBudget)
+		return diffpack.EffectivePromptBytes(rendered) <= blockBudget
 	}
 	for i := range clusters {
-		cluster := &clusters[i]
-		block := renderLeadCandidateCluster(cluster)
-		eff := diffpack.EffectivePromptBytes(block)
-		if len(cur.ClusterIDs) > 0 && curEff+eff+leadClusterBatchOverhead > leadBatchMaxEffectiveBytes {
+		trial := append(append([]CandidateCluster(nil), cur...), clusters[i])
+		if len(cur) > 0 && (len(trial) > leadBatchMaxDecisionItems || !fits(trial)) {
 			flush()
+			trial = []CandidateCluster{clusters[i]}
 		}
-		cur.ClusterIDs = append(cur.ClusterIDs, cluster.ClusterID)
-		cur.PrimaryPackages = appendUniqueSorted(cur.PrimaryPackages, cluster.PrimaryPackage)
-		curEff += eff
+		cur = trial
 	}
 	flush()
-	for i := range batches {
-		if len(batches[i].ClusterIDs) > 0 {
-			batches[i].EffectiveBytes += leadClusterBatchOverhead
+	batches := make([]LeadCandidateBatch, 0, len(groups))
+	for i := range groups {
+		batch := LeadCandidateBatch{DecisionItems: len(groups[i])}
+		for j := range groups[i] {
+			cluster := &groups[i][j]
+			batch.ClusterIDs = append(batch.ClusterIDs, cluster.ClusterID)
+			batch.PrimaryPackages = appendUniqueSorted(batch.PrimaryPackages, cluster.PrimaryPackage)
 		}
+		batch.BatchID = fmt.Sprintf("batch-%03d", i+1)
+		budget := max(blockBudget, 1)
+		rendered := renderLeadCandidateClustersWithCap(groups[i], i+1, len(groups), budget)
+		batch.EffectiveBytes = diffpack.EffectivePromptBytes(rendered)
+		batches = append(batches, batch)
 	}
 	return batches
 }

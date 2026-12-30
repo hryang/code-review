@@ -65,6 +65,8 @@ func ResolveModelContextWindow(_, model string) int {
 		return contextWindow8K
 	case strings.HasPrefix(normalized, "gemini-"):
 		return contextWindow1M
+	case strings.HasPrefix(normalized, "deepseek-"):
+		return contextWindow128K
 	case strings.HasPrefix(normalized, "claude-"),
 		strings.HasPrefix(normalized, "gpt-4.1"),
 		strings.HasPrefix(normalized, "gpt-5"),

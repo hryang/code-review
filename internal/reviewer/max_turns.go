@@ -10,7 +10,7 @@ const (
 	maxTurnsSpecDocsOnly     = 6
 	maxTurnsSpec             = 12
 	maxTurnsArchComplete     = 2
-	maxTurnsArchIncomplete   = 3
+	maxTurnsArchIncomplete   = 2
 	maxTurnsZeroToolRetry    = 1
 )
 

@@ -39,7 +39,7 @@ func TestSpec21ArchitectureMaxTurnsAndRetryTelemetry(t *testing.T) {
 		}
 	})
 
-	t.Run("multi-shard sends MaxTurns 3 and 1 parallel Read budget", func(t *testing.T) {
+	t.Run("multi-shard sends MaxTurns 2 and 1 parallel Read budget", func(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
 		seedLargeScaleWaveRepo(t, f)
 		sr := newDefaultLeadPassRunnerWithoutArch()
@@ -53,10 +53,10 @@ func TestSpec21ArchitectureMaxTurnsAndRetryTelemetry(t *testing.T) {
 			t.Fatalf("architecture shards=%d, want >=2", len(reqs))
 		}
 		for i := range reqs {
-			if reqs[i].MaxTurns != 3 {
-				t.Errorf("shard %d MaxTurns=%d, want 3", i, reqs[i].MaxTurns)
+			if reqs[i].MaxTurns != 2 {
+				t.Errorf("shard %d MaxTurns=%d, want 2", i, reqs[i].MaxTurns)
 			}
-			if !strings.Contains(reqs[i].Prompt, "at most 1 parallel Read turn (MaxTurns=3)") {
+			if !strings.Contains(reqs[i].Prompt, "at most 1 parallel Read turn (MaxTurns=2)") {
 				t.Errorf("shard %d missing 1 parallel Read budget", i)
 			}
 		}

@@ -36,9 +36,10 @@ const (
 // leadRoute is the fully resolved Runner + Model + telemetry reason for one
 // Lead Reviewer invocation.
 type leadRoute struct {
-	Runner string
-	Model  string
-	Reason string
+	Runner            string
+	Model             string
+	Reason            string
+	CrossLensConflict bool
 }
 
 const (
@@ -121,10 +122,43 @@ func clusterHasHeavyCandidate(cands []RawCandidate) bool {
 	return false
 }
 
-func clusterHasPolarityConflict(cands []RawCandidate) bool {
+func collectCandidatePolarities(cands []RawCandidate) (polarities []candidatePolarity, lensIDs []string, bothPresent bool) {
+	polarities = make([]candidatePolarity, len(cands))
+	lensIDs = make([]string, len(cands))
+	hasKeep := false
+	hasRemove := false
 	for i := range cands {
+		p := candidatePolarityOf(&cands[i])
+		polarities[i] = p
+		lensIDs[i] = config.CanonicalRunnerName(cands[i].LensID)
+		switch p {
+		case polarityKeep:
+			hasKeep = true
+		case polarityRemove:
+			hasRemove = true
+		case polarityNeutral:
+		}
+	}
+	return polarities, lensIDs, hasKeep && hasRemove
+}
+
+func clusterHasPolarityConflict(cands []RawCandidate) bool {
+	if len(cands) < 2 {
+		return false
+	}
+	polarities, lensIDs, bothPresent := collectCandidatePolarities(cands)
+	if !bothPresent {
+		return false
+	}
+	for i := range cands {
+		if polarities[i] == polarityNeutral {
+			continue
+		}
 		for j := i + 1; j < len(cands); j++ {
-			if candidatesCrossLensPolarityConflict(&cands[i], &cands[j]) {
+			if polarities[j] == polarityNeutral || polarities[i] == polarities[j] || lensIDs[i] == lensIDs[j] {
+				continue
+			}
+			if sameConflictTarget(&cands[i], &cands[j]) {
 				return true
 			}
 		}
@@ -190,26 +224,38 @@ func resolveLeadTierRoute(cfg *config.Config, tier, reason string) leadRoute {
 }
 
 func selectRound1LeadRoute(cfg *config.Config, clusters []CandidateCluster, designDocs []string) leadRoute {
-	if route, ok := explicitLeadRoute(cfg); ok {
-		return route
-	}
 	allCands := make([]RawCandidate, 0)
 	for i := range clusters {
 		allCands = append(allCands, clusters[i].Candidates...)
 	}
-	if clusterHasHeavyCandidate(allCands) {
-		return resolveLeadTierRoute(cfg, pricing.TierHeavy, leadTierReasonHeavySourceCandidate)
+	conflict := clusterHasPolarityConflict(allCands)
+	if route, ok := explicitLeadRoute(cfg); ok {
+		route.CrossLensConflict = conflict
+		return route
 	}
-	if clusterHasPolarityConflict(allCands) {
-		return resolveLeadTierRoute(cfg, pricing.TierHeavy, leadTierReasonCrossLensConflict)
+	if clusterHasHeavyCandidate(allCands) {
+		route := resolveLeadTierRoute(cfg, pricing.TierHeavy, leadTierReasonHeavySourceCandidate)
+		route.CrossLensConflict = conflict
+		return route
+	}
+	if conflict {
+		route := resolveLeadTierRoute(cfg, pricing.TierHeavy, leadTierReasonCrossLensConflict)
+		route.CrossLensConflict = true
+		return route
 	}
 	if round1BatchNeedsAuthorityHeavy(clusters, allCands, designDocs) {
-		return resolveLeadTierRoute(cfg, pricing.TierHeavy, leadTierReasonAuthorityOrImmunity)
+		route := resolveLeadTierRoute(cfg, pricing.TierHeavy, leadTierReasonAuthorityOrImmunity)
+		route.CrossLensConflict = conflict
+		return route
 	}
 	if leadPureLightClusterDowngradeEnabled {
-		return resolveLeadTierRoute(cfg, pricing.TierLight, leadTierReasonPureLightCluster)
+		route := resolveLeadTierRoute(cfg, pricing.TierLight, leadTierReasonPureLightCluster)
+		route.CrossLensConflict = conflict
+		return route
 	}
-	return resolveLeadTierRoute(cfg, pricing.TierHeavy, leadTierReasonPureLightCluster)
+	route := resolveLeadTierRoute(cfg, pricing.TierHeavy, leadTierReasonPureLightCluster)
+	route.CrossLensConflict = conflict
+	return route
 }
 
 func round1BatchNeedsAuthorityHeavy(clusters []CandidateCluster, cands []RawCandidate, designDocs []string) bool {

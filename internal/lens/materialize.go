@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 // MaterializeAssets prepares read-only asset directories (ReadOnlyDirs) for a resolved lens.
@@ -65,7 +66,7 @@ func materializeVendoredDir(cacheRoot string, lens *ResolvedLens) (string, error
 		srcRoot = path.Join(vendoredRootDir, lens.ID)
 	}
 	targetDir := filepath.Clean(filepath.Join(cacheRoot, lens.ID))
-	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+	if err := statefs.MkdirAllPath(targetDir, 0o750); err != nil {
 		return "", fmt.Errorf("create vendored asset dir %s: %w", targetDir, err)
 	}
 
@@ -82,7 +83,7 @@ func materializeVendoredDir(cacheRoot string, lens *ResolvedLens) (string, error
 		}
 		dstPath := filepath.Join(targetDir, filepath.FromSlash(rel))
 		if d.IsDir() {
-			return os.MkdirAll(dstPath, 0o750)
+			return statefs.MkdirAllPath(dstPath, 0o750)
 		}
 		data, err := vendoredFS.ReadFile(srcPath)
 		if err != nil {
@@ -105,10 +106,10 @@ func writeIfChanged(dstPath string, data []byte) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read existing asset %s: %w", cleanPath, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(cleanPath), 0o750); err != nil {
+	if err := statefs.MkdirAllPath(filepath.Dir(cleanPath), 0o750); err != nil {
 		return fmt.Errorf("create parent dir for %s: %w", cleanPath, err)
 	}
-	if err := os.WriteFile(cleanPath, data, 0o600); err != nil {
+	if err := statefs.WriteFilePath(cleanPath, data, 0o600); err != nil {
 		return fmt.Errorf("write asset %s: %w", cleanPath, err)
 	}
 	return nil

@@ -19,7 +19,7 @@ func applyTokenBudgetEscalation(state *State, maxTokens int64) {
 	state.EscalationReason = &reason
 	state.NextActionHint = fmt.Sprintf(
 		"Session escalated (%s: %d > %d input tokens); stop automatic replies and ask a human to review or run 'cr resolve %s'.",
-		reason, state.CumulativeInputTokens, maxTokens, state.SessionID,
+		reason, state.BudgetInputTokens(), maxTokens, state.SessionID,
 	)
 	for i := range state.Findings {
 		if state.Findings[i].Severity == protocol.SeverityBlocking && state.Findings[i].Status == protocol.FindingStatusOpen {

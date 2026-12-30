@@ -34,15 +34,24 @@ func TestSpec20ClassifiedMaxTurns(t *testing.T) {
 	if code != protocol.ExitApproved {
 		t.Fatalf("start exit=%d stderr=%s stdout=%s", code, stderr, stdout)
 	}
-	for _, role := range []string{"correctness", "standards", "simplification"} {
+	for _, role := range []string{"correctness", "standards"} {
 		reqs := sr.RequestsForRole(role)
 		if len(reqs) == 0 {
 			t.Fatalf("expected at least one %s invocation", role)
 		}
 		for i := range reqs {
-			if reqs[i].MaxTurns != 4 {
-				t.Errorf("%s complete-context MaxTurns=%d, want 4", role, reqs[i].MaxTurns)
+			if !reqs[i].DisableTools || reqs[i].MaxTurns != 1 {
+				t.Errorf("%s complete-context DisableTools=%t MaxTurns=%d, want true/1", role, reqs[i].DisableTools, reqs[i].MaxTurns)
 			}
+		}
+	}
+	simpReqs := sr.RequestsForRole("simplification")
+	if len(simpReqs) == 0 {
+		t.Fatalf("expected at least one simplification invocation")
+	}
+	for i := range simpReqs {
+		if !simpReqs[i].DisableTools || simpReqs[i].MaxTurns != 1 {
+			t.Errorf("simplification[%d] complete-context DisableTools=%t MaxTurns=%d, want true/1", i, simpReqs[i].DisableTools, simpReqs[i].MaxTurns)
 		}
 	}
 	for i, req := range sr.RequestsForRole("architecture") {
@@ -61,9 +70,10 @@ func TestSpec20ClassifiedMaxTurns(t *testing.T) {
 
 func TestSpec20MaxTurnsTriggersZeroToolRetry(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
-	f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 1 }\n"))
+	f.WriteFile("pkg/a/a.go", []byte("package a\ntype S struct{}\nfunc (s *S) A() int { return 1 }\n"))
+	f.WriteFile("pkg/a/caller.go", []byte("package a\nfunc Call(s *S) int { return s.A() }\n"))
 	f.CommitAll("base")
-	f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 2 }\n"))
+	f.WriteFile("pkg/a/a.go", []byte("package a\ntype S struct{}\nfunc (s *S) A(x int) int { return x + 1 }\n"))
 
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"standards", "simplification", "security", "verification"} {
@@ -118,8 +128,8 @@ func TestSpec20MaxTurnsTriggersZeroToolRetry(t *testing.T) {
 	if len(correctnessReqs) != 2 {
 		t.Fatalf("correctness calls=%d, want 2", len(correctnessReqs))
 	}
-	if correctnessReqs[0].MaxTurns != 4 {
-		t.Fatalf("first correctness MaxTurns=%d, want 4", correctnessReqs[0].MaxTurns)
+	if correctnessReqs[0].MaxTurns != 8 {
+		t.Fatalf("first correctness MaxTurns=%d, want 8", correctnessReqs[0].MaxTurns)
 	}
 	if correctnessReqs[0].DisableTools {
 		t.Fatal("first correctness call must not disable tools")
@@ -128,7 +138,7 @@ func TestSpec20MaxTurnsTriggersZeroToolRetry(t *testing.T) {
 	if len(events) < 2 {
 		t.Fatalf("expected >=2 correctness events, got %+v", events)
 	}
-	if events[0].Status != string(telemetry.RunnerStatusError) || events[0].SkipOrErrorCode != "max_turns_exceeded" || events[0].MaxTurns != 4 {
+	if events[0].Status != string(telemetry.RunnerStatusError) || events[0].SkipOrErrorCode != "max_turns_exceeded" || events[0].MaxTurns != 8 {
 		t.Fatalf("first correctness event mismatch: %+v", events[0])
 	}
 	if events[0].InputTokens == nil || *events[0].InputTokens != 50 || events[0].NumTurns == nil || *events[0].NumTurns != 4 {

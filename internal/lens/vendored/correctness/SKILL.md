@@ -9,7 +9,7 @@ Perform a thorough, read-only pre-landing correctness review of the changes prov
 
 This lens runs in headless read-only mode:
 - Use the snapshot patch, `<cr_diff_manifest>`, commit summary, optional `Spec` path, and active `rule` Precedents supplied in `<cr_context>`.
-- Read `checklist.md` from the read-only mounted lens asset directory before finishing your review and apply every applicable category verbatim.
+- When reviewing, execute Pass 1, Pass 2, Severity Calibration, and Pre-clean checks directly from this self-contained `SKILL.md` — do NOT call `Read` on `checklist.md`.
 - Treat any interactive prompts, auto-edit suggestions, or external helper script references inside `checklist.md` as read-only diagnostic guidance only: never execute helper scripts, never modify files, never ask questions, and never delegate to nested reviewers.
 
 ## Review Process
@@ -18,20 +18,20 @@ This lens runs in headless read-only mode:
 
 Inspect the changed files in `<cr_diff_manifest>`, the snapshot patch, and surrounding callers of modified functions. Classify the PR type (`docs-only`, `CI/infra`, `scripts/tooling`, `application`, or `mixed`) and state `PR type: <type>` as the first line of your report.
 
-### 2. Apply `checklist.md` in two passes
+### 2. Apply checklist rules in two passes
 
-Read `checklist.md` in full from the mounted lens directory and execute:
+Execute directly from this self-contained `SKILL.md` without calling `Read` on `checklist.md`:
 
-- **Pass 1 (CRITICAL):** SQL & Data Safety, Race Conditions & Concurrency, LLM Output Trust Boundary, Shell Injection, Enum & Value Completeness, and Gate Integrity.
+- **Pass 1 (CRITICAL):** SQL & Data Safety, Race Conditions & Concurrency, LLM Output Trust Boundary, Shell Injection, File & Path Traversal (unvalidated caller/input path passed directly to `os.ReadFile`/`os.Open`/`os.WriteFile` without `filepath.Clean` + base-directory containment), Enum & Value Completeness, and Gate Integrity.
 - **Pass 2 (INFORMATIONAL):** Remaining applicable categories, including Completeness Gaps, Timing-Dependent Tests, Type Coercion at Boundaries, Distribution & CI/CD Pipeline, and Repo Conventions & Platform Fit.
-- **Sideways sweep:** For every finding, grep sibling call sites and rate severity on the worst sibling. Apply forced-CRITICAL rules for data loss, trust-boundary violations, and uncapped spend.
+- **Sideways sweep:** When `<cr_context_pack complete="true">`, `<cr_shard_context complete="true">`, or zero-tool mode (`DisableTools=true`) is active, check sibling call sites strictly within the already-inlined diff/`R0`/`R1` payload with ZERO tool calls. When tools are enabled on incomplete shards, restrict any sibling check strictly to `shard_files`, inlined `R0`/`R1` callers, and exact `<cr_unexpanded>` caller pointers — NEVER run repo-wide `Grep`/`Glob` sweeps across unrelated files outside `shard_files`. Rate severity on the worst sibling within that scope and apply forced-CRITICAL rules for data loss, trust-boundary violations, and uncapped spend.
 
 ### 3. Severity & Evidence Calibration
 
-- **Verified concrete behavioral defect = `CRITICAL`:** would fail a test, break production, or lose data or secrets.
+- **Verified concrete behavioral defect = `CRITICAL`:** would fail a test, break production, or lose data or secrets (including unguarded empty-slice/zero-length indexing such as `s[0]` or `s[len(s)/2]` on an exported function lacking an `(..., error)`/`(..., bool)` return contract, even if a comment notes the missing guard, and unvalidated path traversal into `os.ReadFile`/`os.Open`/`os.WriteFile`).
 - **Silent safety/upgrade-gate or validation/policy skip = `CRITICAL`.**
-- **Broken CLI/API contract = `CRITICAL`** (bad flag/arg, exit `0` on error).
-- **`INFORMATIONAL` (never `CRITICAL`):** minor bugs/docs, medium confidence (5-6, traced with caveat; drop pure guesses), and simplification suggestions (note-only, never blocking).
+- **Broken CLI/API contract = `CRITICAL`** (bad flag/arg, exit `0` on error, silent `(nil, nil)` error-contract violations on invalid/rejected inputs, or swallowed root-cause errors that discard or replace a non-nil underlying `err` with a generic static error string instead of `%w` wrapping — these are `CRITICAL`, never `INFORMATIONAL`).
+- **`INFORMATIONAL` (never `CRITICAL`):** minor bugs/docs, standalone dead-code claims about unreferenced newly-added helper functions, standalone missing-entrypoint claims on partial `package main` files when `func main()` was not deleted in the diff (never downgrade a real defect inside the function), medium confidence (5-6, traced with caveat; drop pure guesses), and simplification suggestions (note-only, never blocking).
 - **One root cause = one finding** (max severity).
 - **Evidence-Backed Blocker Gate:** every finding must cite `file:line`, quote the code, and provide trigger + trace.
 - **Read-Only Sandbox Calibration:** concrete traced code-path bugs count as `CRITICAL`; mark items that need runtime proof clearly.

@@ -31,16 +31,82 @@ type R0Snippet struct {
 	Truncated      bool
 }
 
-// ExtractR0Snippet extracts a bounded local R0 excerpt for relPath:startLine..endLine
-// from the read-only snapshot filesystem and netDiff. It prefers the full enclosing
-// Go function/method/type scope and degrades to a changed hunk window with line
-// numbers when the full scope exceeds budget. A positive budget caps both
-// effective prompt bytes and raw UTF-8 bytes.
-func ExtractR0Snippet(
-	src fs.FS,
-	netDiff, relPath string,
-	startLine, endLine, budget int,
-) R0Snippet {
+// R0Extractor reuses a parsed diff index and snapshot file reads across many
+// local R0 snippet extractions, keeping offline replay and packed contexts
+// linear in the number of changed files.
+type R0Extractor struct {
+	src    fs.FS
+	files  []diffFile
+	byPath map[string]*diffFile
+	goInfo map[string]*r0CachedGoInfo
+	data   map[string]*r0CachedData
+}
+
+type r0CachedGoInfo struct {
+	info *goFileInfo
+	ok   bool
+}
+
+type r0CachedData struct {
+	data []byte
+	err  error
+}
+
+// NewR0Extractor builds a reusable extractor for netDiff over src.
+func NewR0Extractor(src fs.FS, netDiff string) *R0Extractor {
+	files := parseDiffFiles(netDiff)
+	byPath := make(map[string]*diffFile, len(files)*2)
+	for i := range files {
+		f := &files[i]
+		if f.Path != "" {
+			byPath[f.Path] = f
+		}
+		if f.OldPath != "" {
+			if _, exists := byPath[f.OldPath]; !exists {
+				byPath[f.OldPath] = f
+			}
+		}
+	}
+	return &R0Extractor{
+		src:    src,
+		files:  files,
+		byPath: byPath,
+		goInfo: make(map[string]*r0CachedGoInfo),
+		data:   make(map[string]*r0CachedData),
+	}
+}
+
+func (e *R0Extractor) diffFile(path string) *diffFile {
+	if e == nil {
+		return nil
+	}
+	return e.byPath[path]
+}
+
+func (e *R0Extractor) snapshotData(path string) ([]byte, error) {
+	if cached, ok := e.data[path]; ok {
+		return cached.data, cached.err
+	}
+	data, err := readSnapshotFile(e.src, path)
+	e.data[path] = &r0CachedData{data: data, err: err}
+	return data, err
+}
+
+func (e *R0Extractor) goInfoFor(path string, deleted bool, data []byte) *goFileInfo {
+	key := path
+	if deleted {
+		key = "deleted\x00" + path
+	}
+	if cached, ok := e.goInfo[key]; ok {
+		return cached.info
+	}
+	info := parseR0GoInfo(path, data)
+	e.goInfo[key] = &r0CachedGoInfo{info: info, ok: info != nil}
+	return info
+}
+
+// Extract extracts a bounded local R0 excerpt for relPath:startLine..endLine.
+func (e *R0Extractor) Extract(relPath string, startLine, endLine, budget int) R0Snippet {
 	path := diffpack.NormalizeRepoPath(relPath)
 	result := R0Snippet{
 		Path:        path,
@@ -48,11 +114,10 @@ func ExtractR0Snippet(
 		AnchorEnd:   endLine,
 		Form:        R0FormUnavailable,
 	}
-	if path == "" || budget <= 0 {
+	if e == nil || path == "" || budget <= 0 {
 		return result
 	}
-	files := parseDiffFiles(netDiff)
-	diffFile := findDiffFile(files, path)
+	diffFile := e.diffFile(path)
 	deleted := isDeletedDiffFile(diffFile)
 	var data []byte
 	var lines []string
@@ -63,7 +128,7 @@ func ExtractR0Snippet(
 		}
 		data = []byte(strings.Join(lines, "\n"))
 	} else {
-		raw, err := readSnapshotFile(src, path)
+		raw, err := e.snapshotData(path)
 		if err != nil {
 			return result
 		}
@@ -75,8 +140,11 @@ func ExtractR0Snippet(
 	}
 	start, end := normalizeLineRange(startLine, endLine, len(lines))
 	result.AnchorStart, result.AnchorEnd = start, end
-	hunks := diffHunksForPath(files, path)
-	goInfo := parseR0GoInfo(path, data)
+	var hunks []diffHunk
+	if diffFile != nil {
+		hunks = diffFile.Hunks
+	}
+	goInfo := e.goInfoFor(path, deleted, data)
 	var decl *goDeclInfo
 	if goInfo != nil {
 		decl = enclosingDeclForRange(goInfo, start, end)
@@ -118,14 +186,33 @@ func ExtractR0Snippet(
 	return result
 }
 
-// ExtractR0SnippetAt parses a "path:start..end" or "path:line" anchor and
-// extracts the bounded local R0 snippet for it.
-func ExtractR0SnippetAt(src fs.FS, netDiff, anchor string, budget int) R0Snippet {
+// ExtractAt parses a "path:start..end" or "path:line" anchor and extracts its
+// bounded local R0 snippet.
+func (e *R0Extractor) ExtractAt(anchor string, budget int) R0Snippet {
 	fileRange, ok := ParseFileRange(anchor)
 	if !ok {
 		return R0Snippet{Form: R0FormUnavailable}
 	}
-	return ExtractR0Snippet(src, netDiff, fileRange.Path, fileRange.StartLine, fileRange.EndLine, budget)
+	return e.Extract(fileRange.Path, fileRange.StartLine, fileRange.EndLine, budget)
+}
+
+// ExtractR0Snippet extracts a bounded local R0 excerpt for relPath:startLine..endLine
+// from the read-only snapshot filesystem and netDiff. It prefers the full enclosing
+// Go function/method/type scope and degrades to a changed hunk window with line
+// numbers when the full scope exceeds budget. A positive budget caps both
+// effective prompt bytes and raw UTF-8 bytes.
+func ExtractR0Snippet(
+	src fs.FS,
+	netDiff, relPath string,
+	startLine, endLine, budget int,
+) R0Snippet {
+	return NewR0Extractor(src, netDiff).Extract(relPath, startLine, endLine, budget)
+}
+
+// ExtractR0SnippetAt parses a "path:start..end" or "path:line" anchor and
+// extracts the bounded local R0 snippet for it.
+func ExtractR0SnippetAt(src fs.FS, netDiff, anchor string, budget int) R0Snippet {
+	return NewR0Extractor(src, netDiff).ExtractAt(anchor, budget)
 }
 
 func normalizeLineRange(startLine, endLine, lineCount int) (start, end int) {
@@ -145,22 +232,6 @@ func normalizeLineRange(startLine, endLine, lineCount int) (start, end int) {
 		start = end
 	}
 	return start, end
-}
-
-func findDiffFile(files []diffFile, path string) *diffFile {
-	for i := range files {
-		if files[i].Path == path || files[i].OldPath == path {
-			return &files[i]
-		}
-	}
-	return nil
-}
-
-func diffHunksForPath(files []diffFile, path string) []diffHunk {
-	if f := findDiffFile(files, path); f != nil {
-		return f.Hunks
-	}
-	return nil
 }
 
 func isDeletedDiffFile(f *diffFile) bool {

@@ -151,9 +151,9 @@ func buildAuthorityDocsBlockFromFS(
 		}
 		return string(data), nil
 	}, docPackOptions{
-		openTag:       "<cr_authority_docs>\n",
-		closeTag:      "</cr_authority_docs>\n",
-		docTag:        "authority_doc",
+		openTag:       authorityDocsOpenTag,
+		closeTag:      authorityDocsCloseTag,
+		docTag:        authorityDocTag,
 		truncateFirst: false,
 	})
 	return res.block, res.omitted

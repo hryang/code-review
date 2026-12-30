@@ -10,6 +10,7 @@ import (
 
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/runner"
 	"github.com/hryang/code-review/internal/testutil"
 )
 
@@ -267,5 +268,76 @@ func TestReplyRoundSpecRerunFailsClosedOnSnapshotOpenError(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("warnings missing wrapped snapshot open failure: %+v", res.Warnings)
+	}
+}
+
+func TestReplyRoundSpecRerunTimeoutUsesUnifiedZeroToolRetry(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("docs/spec.md", []byte("# Spec\n\n## Clause\nOld clause.\n"))
+	f.WriteFile("foo.go", []byte("package foo\n\nfunc Answer() int {\n\treturn 1\n}\n"))
+	f.CommitAll("add spec and foo")
+	treeSHA := strings.TrimSpace(f.RunGit("rev-parse", "HEAD^{tree}"))
+
+	cfg := config.Default()
+	sr := testutil.NewScriptedRunner()
+	specCalls := 0
+	sr.OnRoleFunc(lensIDSpec, func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
+		specCalls++
+		if specCalls == 1 {
+			return protocol.RunResult{Tokens: protocol.TokenUsage{InputTokens: 60, OutputTokens: 5}}, runner.ErrTimeout
+		}
+		if req.DisableTools != true || req.Effort != protocol.ReasoningEffortNone || req.MaxTurns != 1 {
+			t.Errorf("spec rerun timeout retry DisableTools=%t Effort=%q MaxTurns=%d, want true/none/1", req.DisableTools, req.Effort, req.MaxTurns)
+		}
+		if !strings.Contains(req.Prompt, "<cr_zero_tool_retry_override>") {
+			t.Errorf("spec rerun timeout retry missing zero-tool override")
+		}
+		return protocol.RunResult{Output: "## spec\nRecovered report.\n", Tokens: protocol.TokenUsage{InputTokens: 30, OutputTokens: 4}}, nil
+	})
+	sr.OnRole(leadRoleName, testutil.ScriptedResponse{Result: protocol.RunResult{
+		JSON: []byte(`{"finding_updates":[],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
+	}})
+	orch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir:       f.HomeDir,
+		CRHome:        f.CRHome,
+		Config:        &cfg,
+		RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
+		CacheRoot:     filepath.Join(t.TempDir(), "cache"),
+	})
+	delta := "diff --git a/docs/spec.md b/docs/spec.md\n--- a/docs/spec.md\n+++ b/docs/spec.md\n@@ -1,4 +1,4 @@\n # Spec\n \n ## Clause\n-Old clause.\n+New clause.\n"
+	res, err := orch.ReplyRound(t.Context(), protocol.ReplyRoundRequest{
+		RepoRoot:          f.RepoDir,
+		SessionID:         "sess_spec_rerun_timeout_retry",
+		Round:             2,
+		BaseRef:           "HEAD",
+		TreeSHA:           treeSHA,
+		NetDiff:           delta,
+		DeltaDiff:         delta,
+		ResolvedSpecPath:  "docs/spec.md",
+		ResolvedSpecPaths: []string{"docs/spec.md"},
+		SpecRerunPaths:    []string{"docs/spec.md"},
+		SpecDeltaDiff:     delta,
+		NoExecVerify:      true,
+	})
+	if err != nil {
+		t.Fatalf("ReplyRound error: %v", err)
+	}
+	if specCalls != 2 {
+		t.Fatalf("spec rerun calls=%d, want 2 (one unified timeout retry)", specCalls)
+	}
+	if !strings.Contains(res.SpecRerunReport, "Recovered report.") {
+		t.Fatalf("SpecRerunReport = %q, want recovered retry report", res.SpecRerunReport)
+	}
+	foundTimeout := false
+	for _, w := range res.Warnings {
+		if w.Lens == lensIDSpec && w.Code == protocol.WarningLensTimeout {
+			foundTimeout = true
+		}
+	}
+	if !foundTimeout {
+		t.Fatalf("warnings missing lens_timeout after timeout retry: %+v", res.Warnings)
+	}
+	if res.TotalInputTokens != 90 || res.TotalOutputTokens != 9 {
+		t.Fatalf("tokens = (%d,%d), want first attempt + retry + lead totals (90,9)", res.TotalInputTokens, res.TotalOutputTokens)
 	}
 }

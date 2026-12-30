@@ -33,8 +33,8 @@ func TestSpec20CtxpackTelemetryFields(t *testing.T) {
 		t.Fatal("expected correctness runner event")
 	}
 	ev := events[0]
-	if ev.MaxTurns != 4 {
-		t.Errorf("max_turns=%d, want 4", ev.MaxTurns)
+	if ev.MaxTurns != 1 {
+		t.Errorf("max_turns=%d, want 1 (complete-context zero-tool lock)", ev.MaxTurns)
 	}
 	if ev.CtxpackComplete == nil || !*ev.CtxpackComplete {
 		t.Errorf("ctxpack_complete=%v, want true", ev.CtxpackComplete)
@@ -78,8 +78,8 @@ func TestSpec20SpecDocsInlineMaxTurnsAndOmission(t *testing.T) {
 			t.Fatalf("spec calls=%d, want 1", len(specReqs))
 		}
 		req := specReqs[0]
-		if req.MaxTurns != 4 {
-			t.Errorf("spec MaxTurns=%d, want 4", req.MaxTurns)
+		if !req.DisableTools || req.MaxTurns != 1 {
+			t.Errorf("spec DisableTools=%t MaxTurns=%d, want true/1", req.DisableTools, req.MaxTurns)
 		}
 		for _, want := range []string{`<cr_spec_docs complete="true">`, "SENTINEL_SPEC_CONTENT", "return 2", "\u4e0a\u4e0b\u6587\u5df2\u5b8c\u6574"} {
 			if !strings.Contains(req.Prompt, want) {

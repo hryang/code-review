@@ -295,29 +295,64 @@ const (
 	WarningHighTokenAmplification     = "high_token_amplification" //nolint:gosec // G101: warning code identifier, not a credential
 )
 
+// Standard Review Lens skip reason codes emitted in lens_runs[].skip_reason
+// and runner_invocation.skip_or_error_code.
+const (
+	SkipReasonDisabled               = "disabled"
+	SkipReasonPathFilter             = "path_filter"
+	SkipReasonNoCodeChanges          = "no_code_changes"
+	SkipReasonNoArchitecturalSignals = "no_architectural_signals"
+	SkipReasonNoDocumentedStandards  = "no_documented_standards"
+	SkipReasonNoExecVerify           = "no_exec_verify"
+	SkipReasonNoVerificationExecutor = "no_verification_executor"
+)
+
+// ValidLensSkipReason reports whether reason is a recognized Review Lens skip reason code.
+func ValidLensSkipReason(reason string) bool {
+	switch reason {
+	case SkipReasonDisabled,
+		SkipReasonPathFilter,
+		SkipReasonNoCodeChanges,
+		SkipReasonNoArchitecturalSignals,
+		SkipReasonNoDocumentedStandards,
+		SkipReasonNoExecVerify,
+		SkipReasonNoVerificationExecutor:
+		return true
+	default:
+		return false
+	}
+}
+
 // EscalationReasonTokenBudgetExceeded identifies an Escalation caused by hitting session.max_input_tokens.
 const EscalationReasonTokenBudgetExceeded = "token_budget_exceeded" //nolint:gosec // G101: escalation reason identifier, not a credential
 
+// EscalationReasonEmpiricalVerificationStalled identifies an Escalation caused
+// by repeated unresolved empirical verification failures.
+const EscalationReasonEmpiricalVerificationStalled = "empirical_verification_stalled"
+
 // SessionEnvelope is the JSON response emitted by cr start, cr reply, cr status, and cr resolve --json.
 type SessionEnvelope struct {
-	SchemaVersion         int                  `json:"schema_version"`
-	SessionID             string               `json:"session_id"`
-	SessionStatus         SessionStatus        `json:"session_status"`
-	ExitCode              int                  `json:"exit_code"`
-	Round                 int                  `json:"round"`
-	BaseRef               string               `json:"base_ref"`
-	TreeSHA               string               `json:"tree_sha"`
-	EmptyDiff             bool                 `json:"empty_diff"`
-	ResolvedSpecPath      string               `json:"resolved_spec_path"`
-	ResolvedSpecPaths     []string             `json:"resolved_spec_paths,omitempty"`
-	Counts                Counts               `json:"counts"`
-	EscalationReason      *string              `json:"escalation_reason"`
-	Findings              []Finding            `json:"findings"`
-	SuppressedByPrecedent []SuppressedFinding  `json:"suppressed_by_precedent"`
-	CandidatePrecedents   []CandidatePrecedent `json:"candidate_precedents"`
-	LensRuns              []LensRunSummary     `json:"lens_runs"`
-	Warnings              []Warning            `json:"warnings"`
-	NextActionHint        string               `json:"next_action_hint"`
+	SchemaVersion                  int                  `json:"schema_version"`
+	SessionID                      string               `json:"session_id"`
+	SessionStatus                  SessionStatus        `json:"session_status"`
+	ExitCode                       int                  `json:"exit_code"`
+	Round                          int                  `json:"round"`
+	BaseRef                        string               `json:"base_ref"`
+	TreeSHA                        string               `json:"tree_sha"`
+	EmptyDiff                      bool                 `json:"empty_diff"`
+	ResolvedSpecPath               string               `json:"resolved_spec_path"`
+	ResolvedSpecPaths              []string             `json:"resolved_spec_paths,omitempty"`
+	Counts                         Counts               `json:"counts"`
+	EscalationReason               *string              `json:"escalation_reason"`
+	PendingEmpiricalFailure        bool                 `json:"pending_empirical_failure,omitempty"`
+	EmpiricalFailureTargets        []string             `json:"empirical_failure_targets,omitempty"`
+	PendingEmpiricalFailureStrikes int                  `json:"pending_empirical_failure_strikes,omitempty"`
+	Findings                       []Finding            `json:"findings"`
+	SuppressedByPrecedent          []SuppressedFinding  `json:"suppressed_by_precedent"`
+	CandidatePrecedents            []CandidatePrecedent `json:"candidate_precedents"`
+	LensRuns                       []LensRunSummary     `json:"lens_runs"`
+	Warnings                       []Warning            `json:"warnings"`
+	NextActionHint                 string               `json:"next_action_hint"`
 }
 
 // Counts summarizes Finding counts inside a Review Session.
@@ -445,20 +480,102 @@ type CompatibilityWarning struct {
 
 // StatsEnvelope is the JSON response emitted by cr stats --json.
 type StatsEnvelope struct {
-	SchemaVersion int              `json:"schema_version"`
-	Window        StatsWindow      `json:"window"`
-	Warnings      []Warning        `json:"warnings"`
-	Sessions      StatsSessions    `json:"sessions"`
-	Latency       StatsLatency     `json:"latency"`
-	Lenses        []LensStats      `json:"lenses"`
-	Precedents    []PrecedentStats `json:"precedents"`
+	SchemaVersion int                      `json:"schema_version"`
+	Window        StatsWindow              `json:"window"`
+	Warnings      []Warning                `json:"warnings"`
+	Sessions      StatsSessions            `json:"sessions"`
+	Latency       StatsLatency             `json:"latency"`
+	Lenses        []LensStats              `json:"lenses"`
+	Precedents    []PrecedentStats         `json:"precedents"`
+	Session       *StatsSessionDiagnostics `json:"session,omitempty"`
 }
 
 // StatsWindow reflects the filter parameters applied to a stats report.
 type StatsWindow struct {
-	Since string `json:"since"`
-	Lens  string `json:"lens"`
-	Last  int    `json:"last"`
+	Since   string `json:"since"`
+	Lens    string `json:"lens"`
+	Last    int    `json:"last"`
+	Session string `json:"session,omitempty"`
+	Top     int    `json:"top,omitempty"`
+}
+
+// StatsSessionDiagnostics is the single-session profiling view emitted when
+// cr stats runs with --session <id>.
+type StatsSessionDiagnostics struct {
+	SessionID     string               `json:"session_id"`
+	WorktreeID    string               `json:"worktree_id,omitempty"`
+	Outcome       *StatsSessionOutcome `json:"outcome,omitempty"`
+	ExecutedCalls int                  `json:"executed_calls"`
+	SkippedCalls  int                  `json:"skipped_calls"`
+	Billing       StatsTokenBilling    `json:"billing"`
+	CtxpackGroups []StatsCtxpackGroup  `json:"ctxpack_groups"`
+	TopCalls      []StatsTopCall       `json:"top_calls"`
+}
+
+// StatsSessionOutcome summarizes the terminal outcome for a profiled session.
+type StatsSessionOutcome struct {
+	FinalStatus     SessionStatus `json:"final_status,omitempty"`
+	TotalRounds     int           `json:"total_rounds"`
+	TotalDurationMs int64         `json:"total_duration_ms"`
+	EndedAt         string        `json:"ended_at,omitempty"`
+}
+
+// StatsBillingBucket carries one token billing bucket's volume and computed cost.
+type StatsBillingBucket struct {
+	Tokens  int64   `json:"tokens"`
+	CostUSD float64 `json:"cost_usd"`
+}
+
+// StatsTokenBilling exposes the four token billing buckets plus visible-output
+// versus hidden-thinking ratio diagnostics.
+type StatsTokenBilling struct {
+	UncachedInput              StatsBillingBucket `json:"uncached_input"`
+	CacheWrite                 StatsBillingBucket `json:"cache_write"`
+	CachedInput                StatsBillingBucket `json:"cached_input"`
+	Output                     StatsBillingBucket `json:"output"`
+	CostUSD                    float64            `json:"cost_usd"`
+	CostAccuracy               CostAccuracy       `json:"cost_accuracy,omitempty"`
+	VisibleOutputBytes         int64              `json:"visible_output_bytes"`
+	OutputTokensPerVisibleByte float64            `json:"output_tokens_per_visible_byte"`
+	EstimatedVisibleTokens     int64              `json:"estimated_visible_tokens"`
+	EstimatedThinkingTokens    int64              `json:"estimated_thinking_tokens"`
+	EstimatedThinkingRatio     float64            `json:"estimated_thinking_ratio"`
+}
+
+// StatsCtxpackGroup aggregates calls by their ctxpack_complete state.
+type StatsCtxpackGroup struct {
+	CtxpackComplete     string  `json:"ctxpack_complete"`
+	Calls               int     `json:"calls"`
+	CostUSD             float64 `json:"cost_usd"`
+	InputTokens         int64   `json:"input_tokens"`
+	UncachedInputTokens int64   `json:"uncached_input_tokens"`
+	CacheWriteTokens    int64   `json:"cache_write_tokens"`
+	CachedTokens        int64   `json:"cached_tokens"`
+	OutputTokens        int64   `json:"output_tokens"`
+	VisibleOutputBytes  int64   `json:"visible_output_bytes"`
+}
+
+// StatsTopCall captures one of the most expensive Runner invocations in a session.
+type StatsTopCall struct {
+	Timestamp           string       `json:"ts"`
+	Round               int          `json:"round"`
+	Role                string       `json:"role"`
+	Runner              string       `json:"runner"`
+	Model               string       `json:"model"`
+	Status              string       `json:"status"`
+	CostUSD             float64      `json:"cost_usd"`
+	CostAccuracy        CostAccuracy `json:"cost_accuracy,omitempty"`
+	DurationMs          int64        `json:"duration_ms"`
+	PromptBytes         int64        `json:"prompt_bytes"`
+	OutputBytes         int64        `json:"output_bytes"`
+	InputTokens         int64        `json:"input_tokens"`
+	UncachedInputTokens int64        `json:"uncached_input_tokens"`
+	CacheWriteTokens    int64        `json:"cache_write_tokens"`
+	CachedTokens        int64        `json:"cached_tokens"`
+	OutputTokens        int64        `json:"output_tokens"`
+	CtxpackComplete     *bool        `json:"ctxpack_complete,omitempty"`
+	NumTurns            *int         `json:"num_turns,omitempty"`
+	MaxTurns            *int         `json:"max_turns,omitempty"`
 }
 
 // StatsSessions summarizes Review Session outcomes and convergence rounds.
@@ -687,6 +804,7 @@ type Round1Result struct {
 	ResolvedSpecPaths   []string
 	ResumeToken         string
 	TotalInputTokens    int64
+	TotalOutputTokens   int64
 	ContextCompileMs    int64
 	BudgetExceeded      bool
 	BudgetExceededCause string
@@ -694,41 +812,52 @@ type Round1Result struct {
 
 // ReplyRoundRequest carries inputs for stateless Round 2..N Lead Reviewer evaluation.
 type ReplyRoundRequest struct {
-	RepoRoot            string
-	SessionID           string
-	Round               int
-	BaseRef             string
-	TreeSHA             string
-	NetDiff             string
-	DeltaDiff           string
-	PatchPath           string
-	ResolvedSpecPath    string
-	ResolvedSpecPaths   []string
-	SpecRerunPaths      []string
-	SpecDeltaDiff       string
-	SpecRerunReport     string
-	Findings            []Finding
-	Responses           []FindingResponse
-	ResumeToken         string
-	IsFinalCheck        bool
-	NoExecVerify        bool
-	TestVerifyDiff      string
-	FindingTestTouched  map[string]bool
-	EmpiricalTestReport string
-	PriorInputTokens    int64
-	MaxInputTokens      int64
+	RepoRoot                   string
+	SessionID                  string
+	Round                      int
+	BaseRef                    string
+	TreeSHA                    string
+	NetDiff                    string
+	DeltaDiff                  string
+	PatchPath                  string
+	ResolvedSpecPath           string
+	ResolvedSpecPaths          []string
+	SpecRerunPaths             []string
+	SpecDeltaDiff              string
+	SpecRerunReport            string
+	Findings                   []Finding
+	Responses                  []FindingResponse
+	ResumeToken                string
+	IsFinalCheck               bool
+	NoExecVerify               bool
+	TestVerifyDiff             string
+	FindingTestTouched         map[string]bool
+	EmpiricalTestReport        string
+	ForceEmpiricalVerification bool
+	VerificationOnly           bool
+	EmpiricalFailureTargets    []string
+	PriorInputTokens           int64
+	MaxInputTokens             int64
 }
 
 // ReplyRoundResult carries incremental Round 2..N review results.
 type ReplyRoundResult struct {
-	Output              LeadRound2Output
-	LensRuns            []LensRunSummary
-	Warnings            []Warning
-	SpecRerunReport     string
-	ResumeToken         string
-	TotalInputTokens    int64
-	BudgetExceeded      bool
-	BudgetExceededCause string
+	Output                         LeadRound2Output
+	LensRuns                       []LensRunSummary
+	Warnings                       []Warning
+	SpecRerunReport                string
+	ResumeToken                    string
+	TotalInputTokens               int64
+	TotalOutputTokens              int64
+	BudgetExceeded                 bool
+	BudgetExceededCause            string
+	EmpiricalVerificationPerformed bool
+	EmpiricalVerificationPassed    bool
+	EmpiricalFailure               bool
+	EmpiricalFailureTargets        []string
+	PassedScopes                   []string
+	FailedScopes                   []string
+	UnattributedFailure            bool
 }
 
 // ReviewOrchestrator coordinates Review Lens execution and Lead Reviewer arbitration

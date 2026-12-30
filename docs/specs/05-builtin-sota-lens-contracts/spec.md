@@ -2,6 +2,8 @@
 
 **Status:** ready-for-agent
 
+> **Refined by [Spec 22](../22-reasoning-tiering-compiled-packing-and-evidence-normalization/spec.md)：** 内置 `simplification` 与伴生 `ponytail` 快照进一步删除读 `Spec`/`Out of Scope`、工具读伴生文件及跨文件调用方排查条款，并新增导出符号/外部调用指针防死代码误报护栏；`standards` 收口为成文规范与 `rule` **Precedent** 合规审计（零规范仓在 `simplification` 启用时以 `no_documented_standards` 跳过）；`simplification` 四类 `resolved_source` 分流 `DisableTools`/`EffortNone`，`standards`/`simplification`/`spec`/`architecture` 等内部 `ReasoningEffort` 按 Spec 22 三级认识论调度表执行。
+
 ## Problem Statement
 
 在将开源社区顶尖的交互式 `SKILL.md` 纳入 `cr` 多轮评审引擎时，若直接“剥离外壳后裸扔代码仓库目录”，会引发三类系统性失效：

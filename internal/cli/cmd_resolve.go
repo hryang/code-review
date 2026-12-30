@@ -143,7 +143,7 @@ func executeNonInteractiveResolve(
 	}
 
 	findingID := opts.findingID
-	if findingID == "" && !isSessionLevelTokenBudgetEscalation(state) {
+	if findingID == "" && !isSessionLevelTokenBudgetEscalation(state) && !session.IsSessionLevelEmpiricalEscalation(state) {
 		findingID, err = selectSingleEscalatedID(state)
 		if err != nil {
 			return session.ResolveResult{}, err

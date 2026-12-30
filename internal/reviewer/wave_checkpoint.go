@@ -21,8 +21,9 @@ const (
 	waveCheckpointDirName   = "wave_checkpoint"
 	waveCheckpointManifestF = "manifest.json"
 	// promptSchemaVersion invalidates cached wave reports whenever the Review
-	// Lens prompt contract changes (bumped for Spec 21 prompt layering).
-	promptSchemaVersion = 2
+	// Lens prompt contract changes (bumped to 4 for Spec 22 standards
+	// pre-inlined <cr_authority_docs> and Complete=true zero-tool locking).
+	promptSchemaVersion = 4
 )
 
 type waveCheckpointManifest struct {

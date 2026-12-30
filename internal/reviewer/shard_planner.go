@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/hryang/code-review/internal/ctxpack"
 	"github.com/hryang/code-review/internal/depgraph"
 	"github.com/hryang/code-review/internal/diffpack"
+	"github.com/hryang/code-review/internal/lens"
 )
 
 const shardDocHeadLimit = 8 * 1024
@@ -58,19 +60,447 @@ type shardUnit struct {
 }
 
 // PlanShards partitions changed files into tier-isolated, dependency-ordered
-// Review Shards bounded by cfg.ShardMaxDiffBytes (effective bytes) and cfg.ShardMaxFiles.
+// Review Shards using the default static lens model profile and single-pass
+// compile-time packing over the read-only workspace.
 func PlanShards(repoRoot, netDiff string, changedFiles []string, cfg config.SessionConfig) []ReviewShard { //nolint:gocritic // value param matches concise planner API
+	return planShardsWithProfile(os.DirFS(filepath.Clean(repoRoot)), repoRoot, netDiff, changedFiles, cfg, SharedPackingProfile(nil, cfg))
+}
+
+// PlanShardsForLenses builds the single shared static shard tree for all
+// enabled non-global Review Lenses, using the minimum PackingProfile among them
+// and single-pass compile-time ctxpack confirmation over src.
+func PlanShardsForLenses(
+	src fs.FS,
+	repoRoot, netDiff string,
+	changedFiles []string,
+	cfg config.SessionConfig, //nolint:gocritic // value param matches concise planner API
+	lensesList []lens.ResolvedLens,
+) []ReviewShard {
+	return planShardsWithProfile(src, repoRoot, netDiff, changedFiles, cfg, SharedPackingProfile(lensesList, cfg))
+}
+
+func planShardsWithProfile(
+	src fs.FS,
+	repoRoot, netDiff string,
+	changedFiles []string,
+	cfg config.SessionConfig, //nolint:gocritic // value param matches concise planner API
+	profile PackingProfile,
+) []ReviewShard {
+	shards, _ := planShardsWithProfileStats(src, repoRoot, netDiff, changedFiles, cfg, profile)
+	return shards
+}
+
+// shardPlanStats captures deterministic planner counters for offline complexity
+// assertions (single-pass compile reuse and linear compile call count).
+type shardPlanStats struct {
+	ctxpack.CompileStats
+
+	ChangedFiles     int
+	Units            int
+	Shards           int
+	CompileCalls     int
+	CompileCacheHits int
+}
+
+func planShardsWithProfileStats(
+	src fs.FS,
+	repoRoot, netDiff string,
+	changedFiles []string,
+	cfg config.SessionConfig, //nolint:gocritic // value param matches concise planner API
+	profile PackingProfile,
+) ([]ReviewShard, shardPlanStats) {
 	orderedPaths, patchByPath := collectShardPaths(netDiff, changedFiles)
 	if len(orderedPaths) == 0 {
-		return nil
+		return nil, shardPlanStats{}
 	}
-
 	units := buildShardUnits(repoRoot, orderedPaths, patchByPath)
 	sortShardUnits(repoRoot, units)
+	limits := shardPackLimitsFromProfile(profile, cfg)
+	compiler := shardCompiler{src: src, limits: limits, compiler: ctxpack.NewCompiler(src)}
+	shards := compiler.packUnits(units)
+	for i := range shards {
+		shards[i].Index = i + 1
+	}
+	stats := shardPlanStats{
+		ChangedFiles:     len(orderedPaths),
+		Units:            len(units),
+		Shards:           len(shards),
+		CompileCalls:     compiler.compileCalls,
+		CompileCacheHits: compiler.compileCacheHits,
+	}
+	if compiler.compiler != nil {
+		stats.CompileStats = compiler.compiler.Stats()
+	}
+	return shards, stats
+}
 
-	maxBytes := max(1, cfg.ShardMaxDiffBytes)
-	maxFiles := max(1, cfg.ShardMaxFiles)
-	return packShardUnits(units, maxBytes, maxFiles)
+type shardPackLimits struct {
+	SoftBytes int
+	HardBytes int
+	MaxFiles  int
+}
+
+func shardPackLimitsFromProfile(profile PackingProfile, cfg config.SessionConfig) shardPackLimits { //nolint:gocritic // value param matches concise session API
+	hard := max(1, profile.HardBytes)
+	soft := max(1, min(profile.SoftBytes, hard))
+	maxFiles := max(1, profile.SoftFiles)
+	if cfg.ShardMaxFiles > 0 && cfg.ShardMaxFiles < maxFiles {
+		maxFiles = cfg.ShardMaxFiles
+	}
+	return shardPackLimits{SoftBytes: soft, HardBytes: hard, MaxFiles: maxFiles}
+}
+
+type shardCompiler struct {
+	src              fs.FS
+	limits           shardPackLimits
+	cache            map[string]ctxpack.Pack
+	compiler         *ctxpack.Compiler
+	compileCalls     int
+	compileCacheHits int
+}
+
+func (c *shardCompiler) packUnits(units []shardUnit) []ReviewShard {
+	ordered := c.groupUnitsByCompleteness(units)
+	var out []ReviewShard
+	var cur []shardUnit
+	curTier := -1
+	flush := func() {
+		if len(cur) == 0 {
+			return
+		}
+		out = append(out, c.finalizeUnits(cur)...)
+		cur = nil
+		curTier = -1
+	}
+
+	for i := range ordered {
+		u := ordered[i]
+		if c.unitNeedsSplit(u) {
+			flush()
+			out = append(out, c.splitAndPackUnit(u)...)
+			continue
+		}
+		if len(cur) == 0 {
+			cur = []shardUnit{u}
+			curTier = u.tier
+			continue
+		}
+		if u.tier != curTier || c.wouldExceedHardOrFiles(cur, u) {
+			flush()
+			cur = []shardUnit{u}
+			curTier = u.tier
+			continue
+		}
+		merged := append(slices.Clone(cur), u)
+		mergedPack, ok := c.confirmMerge(cur, u, merged)
+		if !ok {
+			flush()
+			cur = []shardUnit{u}
+			curTier = u.tier
+			continue
+		}
+		cur = merged
+		if diffpack.EffectivePromptBytes(mergedPack.Body) >= c.limits.SoftBytes {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+// groupUnitsByCompleteness orders Complete=true units before Complete=false
+// units within each contiguous (tier, dir) run while preserving cross-directory
+// dependency order, so alternating complete/incomplete stems in the same
+// package merge cleanly into fewer shards without downgrading completeness.
+func (c *shardCompiler) groupUnitsByCompleteness(units []shardUnit) []shardUnit {
+	if len(units) <= 1 {
+		return units
+	}
+	out := slices.Clone(units)
+	for start := 0; start < len(out); {
+		end := start + 1
+		for end < len(out) && out[end].tier == out[start].tier && out[end].dir == out[start].dir {
+			end++
+		}
+		if end-start > 1 {
+			completeByKey := make(map[string]bool, end-start)
+			for i := start; i < end; i++ {
+				completeByKey[out[i].key] = c.unitIsComplete(out[i])
+			}
+			slices.SortStableFunc(out[start:end], func(a, b shardUnit) int {
+				ca, cb := completeByKey[a.key], completeByKey[b.key]
+				if ca != cb {
+					if ca {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(a.key, b.key)
+			})
+		}
+		start = end
+	}
+	return out
+}
+
+func (c *shardCompiler) unitIsComplete(u shardUnit) bool {
+	if !completeCapable(u.files) || len(u.files) > c.limits.MaxFiles || u.effBytes > c.limits.HardBytes {
+		return false
+	}
+	return c.compileUnits([]shardUnit{u}).Complete
+}
+
+func (c *shardCompiler) splitAndPackUnit(u shardUnit) []ReviewShard {
+	left, right, ok := splitUnitByByteWeight(u)
+	if !ok {
+		return c.finalizeUnits([]shardUnit{u})
+	}
+	out := c.packUnits([]shardUnit{left})
+	return append(out, c.packUnits([]shardUnit{right})...)
+}
+
+func (c *shardCompiler) unitNeedsSplit(u shardUnit) bool {
+	if len(u.files) <= 1 {
+		return false
+	}
+	return len(u.files) > c.limits.MaxFiles || u.effBytes > c.limits.HardBytes
+}
+
+func (c *shardCompiler) wouldExceedHardOrFiles(cur []shardUnit, next shardUnit) bool {
+	return len(flattenShardUnits(cur))+len(next.files) > c.limits.MaxFiles ||
+		shardLowerBound(cur)+next.effBytes > c.limits.HardBytes
+}
+
+func shardLowerBound(units []shardUnit) int {
+	total := 0
+	for i := range units {
+		total += units[i].effBytes
+	}
+	return total
+}
+
+func (c *shardCompiler) confirmMerge(cur []shardUnit, next shardUnit, merged []shardUnit) (ctxpack.Pack, bool) {
+	pack := c.compileUnits(merged)
+	if pack.NeedsSplit || diffpack.EffectivePromptBytes(pack.Body) > c.limits.HardBytes {
+		return pack, false
+	}
+	if pack.Complete {
+		return pack, true
+	}
+	if completeCapable(flattenShardFiles(cur)) && c.compileUnits(cur).Complete {
+		return pack, false
+	}
+	if completeCapable(next.files) && c.compileUnits([]shardUnit{next}).Complete {
+		return pack, false
+	}
+	return pack, true
+}
+
+func (c *shardCompiler) finalizeUnits(units []shardUnit) []ReviewShard {
+	if len(units) == 0 {
+		return nil
+	}
+	shard := reviewShardFromUnits(units)
+	pack := c.compileShard(shard.Patch)
+	if pack.NeedsSplit || diffpack.EffectivePromptBytes(pack.Body) > c.limits.HardBytes {
+		if left, right, ok := splitUnitsByByteWeight(units); ok {
+			out := c.finalizeUnits(left)
+			return append(out, c.finalizeUnits(right)...)
+		}
+		pack.NeedsSplit = false
+	}
+	shard.Pack = &pack
+	return []ReviewShard{shard}
+}
+
+func completeCapable(files []shardFile) bool {
+	for i := range files {
+		p := diffpack.NormalizeRepoPath(files[i].path)
+		if diffpack.IsLockfilePath(p) {
+			return false
+		}
+		if strings.HasSuffix(strings.ToLower(p), ".go") {
+			continue
+		}
+		if !isSelfContainedPath(p) {
+			return false
+		}
+	}
+	return len(files) > 0
+}
+
+func (c *shardCompiler) compileUnits(units []shardUnit) ctxpack.Pack {
+	return c.compileShard(unitsPatch(units))
+}
+
+func (c *shardCompiler) compileShard(patch string) ctxpack.Pack {
+	if cached, ok := c.cache[patch]; ok {
+		c.compileCacheHits++
+		return cached
+	}
+	if c.compiler == nil {
+		c.compiler = ctxpack.NewCompiler(c.src)
+	}
+	pack := c.compiler.Compile(patch, c.limits.HardBytes)
+	c.compileCalls++
+	if c.cache == nil {
+		c.cache = make(map[string]ctxpack.Pack)
+	}
+	c.cache[patch] = pack
+	return pack
+}
+
+func reviewShardFromUnits(units []shardUnit) ReviewShard {
+	files := flattenShardUnits(units)
+	shard := ReviewShard{
+		Tier:    units[0].tier,
+		Files:   files,
+		PureDoc: units[0].tier == 0 || units[0].tier == 3,
+	}
+	var patch strings.Builder
+	for i := range units {
+		for j := range units[i].files {
+			shard.EffBytes += units[i].files[j].effBytes
+			patch.WriteString(units[i].files[j].patch)
+		}
+	}
+	shard.Patch = patch.String()
+	return shard
+}
+
+func flattenShardFiles(units []shardUnit) []shardFile {
+	total := 0
+	for i := range units {
+		total += len(units[i].files)
+	}
+	files := make([]shardFile, 0, total)
+	for i := range units {
+		files = append(files, units[i].files...)
+	}
+	return files
+}
+
+func flattenShardUnits(units []shardUnit) []string {
+	total := 0
+	for i := range units {
+		total += len(units[i].files)
+	}
+	files := make([]string, 0, total)
+	for i := range units {
+		for j := range units[i].files {
+			files = append(files, units[i].files[j].path)
+		}
+	}
+	return files
+}
+
+func unitsPatch(units []shardUnit) string {
+	var b strings.Builder
+	for i := range units {
+		for j := range units[i].files {
+			b.WriteString(units[i].files[j].patch)
+		}
+	}
+	return b.String()
+}
+
+func splitUnitsByByteWeight(units []shardUnit) (left, right []shardUnit, ok bool) {
+	if len(units) == 0 {
+		return nil, nil, false
+	}
+	if len(units) == 1 {
+		l, r, splitOK := splitUnitByByteWeight(units[0])
+		if !splitOK {
+			return nil, nil, false
+		}
+		return []shardUnit{l}, []shardUnit{r}, true
+	}
+	weights := make([]int, len(units))
+	for i := range units {
+		weights[i] = units[i].effBytes
+	}
+	splitIdx := byteWeightBoundary(weights)
+	if splitIdx <= 0 || splitIdx >= len(units) {
+		return nil, nil, false
+	}
+	return slices.Clone(units[:splitIdx]), slices.Clone(units[splitIdx:]), true
+}
+
+func splitUnitByByteWeight(u shardUnit) (left, right shardUnit, ok bool) {
+	if len(u.files) < 2 {
+		return shardUnit{}, shardUnit{}, false
+	}
+	weights := make([]int, len(u.files))
+	for i := range u.files {
+		weights[i] = u.files[i].effBytes
+	}
+	splitIdx := byteWeightBoundary(weights)
+	if splitIdx <= 0 || splitIdx >= len(u.files) {
+		return shardUnit{}, shardUnit{}, false
+	}
+	left = u
+	left.files = slices.Clone(u.files[:splitIdx])
+	left.effBytes = sumShardFileWeight(left.files)
+	right = u
+	right.files = slices.Clone(u.files[splitIdx:])
+	right.effBytes = sumShardFileWeight(right.files)
+	return left, right, true
+}
+
+// byteWeightBoundary chooses the split boundary between weights that best
+// balances cumulative byte weight (ties prefer the earlier boundary). It
+// always returns a valid interior boundary when at least two items exist.
+func byteWeightBoundary(weights []int) int {
+	if len(weights) < 2 {
+		return 0
+	}
+	total := 0
+	for _, w := range weights {
+		total += w
+	}
+	if total <= 0 {
+		return len(weights) / 2
+	}
+	bestIdx := 1
+	bestDiff := total
+	cum := 0
+	for i := range len(weights) - 1 {
+		cum += weights[i]
+		diff := absIntValue(cum*2 - total)
+		if diff < bestDiff {
+			bestDiff = diff
+			bestIdx = i + 1
+		}
+	}
+	return bestIdx
+}
+
+func absIntValue(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func sumShardFileWeight(files []shardFile) int {
+	total := 0
+	for i := range files {
+		total += files[i].effBytes
+	}
+	return total
+}
+
+func isSelfContainedPath(relPath string) bool {
+	norm := diffpack.NormalizeRepoPath(relPath)
+	if norm == "" || diffpack.IsLockfilePath(norm) || diffpack.IsManifestPath(norm) {
+		return diffpack.IsManifestPath(norm)
+	}
+	switch strings.ToLower(path.Ext(norm)) {
+	case ".md", ".txt", ".rst", ".yaml", ".yml", ".json", ".toml":
+		return true
+	default:
+		return false
+	}
 }
 
 func collectShardPaths(netDiff string, changedFiles []string) (orderedPaths []string, patchByPath map[string]string) {
@@ -202,43 +632,6 @@ func isDeletedFilePatch(patch string) bool {
 		}
 	}
 	return false
-}
-
-func packShardUnits(units []shardUnit, maxBytes, maxFiles int) []ReviewShard {
-	var shards []ReviewShard
-	var cur ReviewShard
-	var curPatch strings.Builder
-	curTier := -1
-
-	flush := func() {
-		if len(cur.Files) == 0 {
-			return
-		}
-		cur.Index = len(shards) + 1
-		cur.Patch = curPatch.String()
-		cur.PureDoc = cur.Tier == 0 || cur.Tier == 3
-		shards = append(shards, cur)
-		cur = ReviewShard{}
-		curPatch.Reset()
-	}
-
-	for i := range units {
-		u := &units[i]
-		tierChange := len(cur.Files) > 0 && u.tier != curTier
-		wouldExceed := len(cur.Files) > 0 && (len(cur.Files)+len(u.files) > maxFiles || cur.EffBytes+u.effBytes > maxBytes)
-		if tierChange || wouldExceed {
-			flush()
-		}
-		curTier = u.tier
-		cur.Tier = u.tier
-		for j := range u.files {
-			cur.Files = append(cur.Files, u.files[j].path)
-			curPatch.WriteString(u.files[j].patch)
-			cur.EffBytes += u.files[j].effBytes
-		}
-	}
-	flush()
-	return shards
 }
 
 func classifyShardTier(repoRoot, relPath, patch string) int {

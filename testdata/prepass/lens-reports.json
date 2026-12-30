@@ -1,0 +1,1134 @@
+{
+  "schema_version": 1,
+  "report_count": 161,
+  "description": "Sanitized compact 161-report Round 1 corpus derived from an offline replay capture; zero session IDs, repo-state paths, or local machine paths.",
+  "reports": [
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "spec",
+      "source": "vendored",
+      "report": "## Spec\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [blocking] CODING_STANDARDS.md:14-14 | New falsification gate not synced to declared SSOT protocol doc | Evidence: CODING_STANDARDS.md:14 declares docs/agents/architecture-falsification.md the unique source of truth, but the new paired state-chain gate and interactive-discussion triggers were added only to AGENTS.md and CODING_STANDARDS.md; the protocol doc and its vendore | Rule: CODING_STANDARDS.md §1.4 SSOT declaration; AGENTS.md:35 verbatim-mirror invariant | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] AGENTS.md:7-11 | 新门禁在 AGENTS.md 与 CODING_STANDARDS.md 两处重复抄写且措辞已漂移 | Evidence: Advisory consistency issue in AGENTS.md. AGENTS.md:7 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] AGENTS.md:11-11 | 门禁 3 的定量算账适用范围与协议 P3 的“零无推导魔数”范围不一致 | Evidence: Advisory consistency issue in AGENTS.md. AGENTS.md:11 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] GLOSSARY.md:23-29 | New canonical terms not mirrored in CODING_STANDARDS mandatory term list | Evidence: Advisory consistency issue in GLOSSARY.md. GLOSSARY.md:23 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] GLOSSARY.md:27-29 | `Review Shard` definition states only module cohesion, omitting mandatory tier and size partitioning boundaries | Evidence: Advisory consistency issue in GLOSSARY.md. GLOSSARY.md:27 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] docs/architecture-blueprint.md:52-54 | Runner Pool 拓扑图遗漏已实现的 `claude` Runner | Evidence: Advisory consistency issue in docs/architecture-blueprint.md. docs/architecture-blueprint.md:52 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [blocking] docs/specs/14-cr-home-session-and-worktree-retention/spec.md:80-81 | Spec 14 fabricates manifest.json timestamp and status fields | Evidence: Spec 14 orphan-GC steps 2–3 treat wave_checkpoint/manifest.json as a session status ledger with updated_at and ESCALATED/corruption semantics. Canonical schema has only fingerprint fields and retention.go Stats the file for ModTime, so the prescribed primary t | Rule: CODING_STANDARDS.md §1.3 canonical cross-module schema; docs/protocol-and-config-schema.md:53 | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [blocking] docs/specs/16-doc-aware-architecture-scheduling-and-cjk-budget/spec.md:3-5 | Spec 16 stays ready-for-agent while prescribing retired mechanisms | Evidence: Spec 16 remains Status: ready-for-agent, yet its own line 5 and ADR-0009/Spec 18 retire batch_coverage.json, defer_arch_to_holistic, holistic_final, spec_pinned and the serial batch state machine. Lines 57, 67, 85-98 and 129 still prescribe those retired mecha | Rule: ADR-0009; Spec 18; docs/specs/16-doc-aware-architecture-scheduling-and-cjk-budget/spec.md:5 | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [blocking] docs/specs/17-qoder-cli-runner-support/spec.md:44-44 | Spec 17 still mandates stateful --resume Lead Reviewer | Evidence: User Story 9 requires qoder to act as stateful Lead Reviewer, persist session_id and resume via --resume. ADR-0009 makes Lead Reviewer stateless (Ephemeral:true, ResumeToken:\"\"), so the normative body contradicts the active ADR and its own evolution note. docs | Rule: ADR-0009; AGENTS.md receipt coherence | Boundary: -\n- [blocking] docs/specs/18-wave-sharded-execution-and-token-latency-optimization/spec.md:124-124 | Spec 18 Out of Scope bans context pack now adopted by ADR-0011/Spec 20 | Evidence: Spec 18 line 124 (added in this diff; line 3 still declares Status: ready-for-agent with no supersession note) forbids pre-packaged Evidence Pack for regular lenses, directly conflicting with canonical ADR-0011 and Spec 20's deterministic shard context pack. A | Rule: ADR-0003 canonical-doc authority; canonical docs/adr/0011 precedence over Spec | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] docs/architecture-blueprint.md:202-202 | ADR 目录清单上限停留在 `0010`，遗漏本 diff 引用的 `ADR-0011` | Evidence: Advisory consistency issue in docs/architecture-blueprint.md. docs/architecture-blueprint.md:202 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] docs/architecture-blueprint.md:145-146 | `wave_checkpoint/` 注释「单一 TreeSHA 绑定检查点」低估失效指纹，与权威协议文档冲突 | Evidence: Advisory consistency issue in docs/architecture-blueprint.md. docs/architecture-blueprint.md:145 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] docs/protocol-and-config-schema.md:81-90 | Self-referential “mutually exclusive” config comments inside `models.*` | Evidence: Advisory consistency issue in docs/protocol-and-config-schema.md. docs/protocol-and-config-schema.md:81 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] docs/adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md:3-3 | Supersedes 链接指向已删除 ADR-0002，形成悬空链接与审计断链 | Evidence: Advisory consistency issue in docs/adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md. docs/adr/0009-wave-sharded-lenses-and-stateless-ledger-lead-reviewer.md:3 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] docs/token-and-cost-optimization.md:117-117 | `writeInlinedShardTurnBudget` 指向的 `internal/reviewer/context.go` 并非该符号所在文件 | Evidence: Advisory consistency issue in docs/token-and-cost-optimization.md. docs/token-and-cost-optimization.md:117 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] docs/token-and-cost-optimization.md:3-3 | 文档定位声明与当前仓库文档状态自相矛盾 | Evidence: Advisory consistency issue in docs/token-and-cost-optimization.md. docs/token-and-cost-optimization.md:3 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [advisory] docs/specs/14-cr-home-session-and-worktree-retention/spec.md:80-81 | `wave_checkpoint/manifest.json` is misclassified as a session status ledger with `ESCALATED`/corruption semantics | Evidence: Advisory consistency issue in docs/specs/14-cr-home-session-and-worktree-retention/spec.md. docs/specs/14-cr-home-session-and-worktree-retention/spec.md:80 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [blocking] internal/config/config.go:514-521 | validateHeavyModelContextWindows ignores explicit tier: light override | Evidence: validateHeavyModelContextWindows checks id != LensIDArchitecture && !EqualsFold(tier, \"heavy\"), so an architecture lens configured with tier: light is still validated as heavy. LensTier/routeLensModel resolve it to models.light; Config.Validate rejects the con | Rule: docs/protocol-and-config-schema.md:110; docs/specs/19-claude-runner-heavy-light-tiers-and-cost-telemetry/spec.md:56-60 | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [blocking] internal/ctxpack/go_r1.go:527-533 | receiverTypeFromText splits generic receiver type on whitespace | Evidence: receiverTypeFromText returns the last strings.Fields element of the raw receiver. For func (m *Map[K, V]) Foo() it returns V], producing symbol (V]).Foo that never merges with declSymbol's receiver-qualified key. internal/ctxpack/go_r1.go:527-533; ev-125. | Rule: Symbol formatting/keying for deleted methods | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [blocking] internal/reviewer/orchestrator.go:408-415 | Reply model escalation ignores skipped or env-unavailable verification | Evidence: selectReplyLeadModel escalates only when replyVerify != nil && replyVerify.HardFailure. maybeRunReplyVerification never normalizes ReplyVerifyEnvUnavailable or ReplyVerifySkipped into HardFailure, so non-green verification falls through to light-tier carbon-me | Rule: ADR-0009 Round 2..N heavy only when sandbox run all green | Boundary: -\n- [blocking] internal/reviewer/orchestrator.go:410-412 | Delta routing analysis reads working tree instead of round TreeSHA | Evidence: deltaTouchesTier0 and deltaHasArchSignals call classifyShardTier(repoRoot, ...) and AnalyzeArchitecture(repoRoot, ...), ignoring req.TreeSHA. Under a dirty or advancing working tree, tier/architecture classification can differ from the round snapshot, violatin | Rule: ADR-0011 P2 src reads round TreeSHA | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\n- [blocking] internal/verify/executor.go:169-179 | Sandbox-unavailable baseline notice is silently dropped | Evidence: When seatbelt is unavailable, runBaselineInDir builds ReplyVerificationOutcome{Status: EnvUnavailable, EnvUnavailable: true} with empty Layers and calls FormatReplyVerificationBlock, which returns empty string when len(Layers)==0. buildVerificationPrompt then  | Rule: documented helper contract in reply_runner.go:1820-1823 | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "standards",
+      "source": "vendored",
+      "report": "## Standards\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "architecture",
+      "source": "vendored",
+      "report": "## Architecture\n\n- [blocking] internal/diffpack/diffpack.go:425-427 | Design-doc marker promotion overrides runtime/skill doc T1 tier | Evidence: SplitUnifiedDiff promotes any non-exempt doc with HasDesignDocMarkers to TierT0DesignOrManifest, omitting !IsRuntimeDocAsset(cur.Path). A changed skills/.../SKILL.md containing schema/invariant markers flips from T1 production to T0, consumes inline budget and | Rule: diffpack.go:368-374 classification contract / ADR-0010 | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "architecture",
+      "source": "vendored",
+      "report": "## Architecture\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "architecture",
+      "source": "vendored",
+      "report": "## Architecture\n\n- [blocking] internal/ctxpack/compile.go:507-519 | omitScopes drop still emits hunk pointers and R0 telemetry | Evidence: When degradeSelection sets sel.omitScopes, render skips all scope blocks, yet collectUnexpanded still emits 'shown as hunk ±40 lines' pointers and usage() counts dropped scope bytes in R0Bytes. A shard pack over budget therefore claims absent scope content and | Rule: docs/adr/0011 (R0 folding truthfulness; telemetry must reflect inlined bytes) | Boundary: -\n- [blocking] internal/ctxpack/compile.go:344-351 | baseSymbol strips receivers, colliding same-named methods in a file | Evidence: baseSymbol strips the '(Recv).' prefix, so (*A).Run and (*B).Run in one file share key path::Run. buildCandidates cross-matches contract changes to both scopes and mergeUpgradeUnit keeps only the first scope/change, silently dropping the second method from upg | Rule: docs/adr/0011 (upgrade allocation completeness; distinct declaration identity) | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "architecture",
+      "source": "vendored",
+      "report": "## Architecture\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "architecture",
+      "source": "vendored",
+      "report": "## Architecture\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "architecture",
+      "source": "vendored",
+      "report": "## Architecture\n\n- [blocking] internal/reviewer/orchestrator.go:777-781 | Spec lens marked complete after lockfile or deletion stripping | Evidence: prepareRound1 discards excludedLockfiles and hasDeleted from buildInlineShardDiff and then sets SpecDiffComplete=true when the size fits. inlineShardStateForPrompt requires excludedLockfiles==0 && !hasDeleted, so a spec prompt can claim completeness while dele | Rule: Spec 20 completeness invariant / maxTurnsStaticComplete | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "architecture",
+      "source": "vendored",
+      "report": "## Architecture\n\n- [blocking] internal/reviewer/zero_tool_retry.go:61-80 | Architecture timeout retry does not disable tools or cap turns | Evidence: executeArchZeroToolRetry leaves retryMaxTurns 0 and disableTools false, unlike the max-turns retry which sets retryMaxTurns: maxTurnsZeroToolRetry and disableTools: true. An architecture timeout retry sends MaxTurns: 0 and DisableTools: false despite a prompt  | Rule: Forced zero-tool retry contract; Spec 20 | Boundary: -\n- [blocking] internal/reviewer/wave_checkpoint.go:32-127 | Wave checkpoint cache hit drops lens warning metadata | Evidence: cachedWaveTask persists only Report and Summary; load reconstructs lensExecResult with warning unset. A max-turns zero-tool retry stores Status ok with a WarningLensMaxTurns warning, but on cache hit that warning disappears. internal/reviewer/wave_checkpoint.g | Rule: Completeness gaps / warning propagation | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "architecture",
+      "source": "vendored",
+      "report": "## Architecture\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "architecture",
+      "source": "vendored",
+      "report": "## Architecture\n\n- [blocking] internal/session/retention.go:497-513 | Orphan GC never validates wave_checkpoint manifest JSON | Evidence: inspectOrphanWorktree only Stats wave_checkpoint/manifest.json and the directory, never ReadFile/json.Unmarshal. A corrupt or unreadable manifest leaves protected false, so a past-grace orphan worktree is deleted despite Spec 14 requiring protection and forens | Rule: docs/specs/14-cr-home-session-and-worktree-retention/spec.md:80-81 | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/protocol/types.go:628-629 | Non-Claude runners silently ignore RunRequest.MaxTurns and DisableTools | Evidence: RunRequest adds runner-agnostic MaxTurns/DisableTools, and Spec 20 requires classified turn caps plus zero-tool retry, but only ClaudeRunner translates them. AgyRunner and CodexRunner build args without either field and cannot emit ErrMaxTurns, so selecting ag | Rule: Spec 20 classified turn caps and zero-tool retry (docs/specs/20-shard-context-pack-and-turn-caps/spec.md:132,150) | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/runner/qoder.go:223-231 | Qoder single-line assistant envelope drops nested message text | Evidence: parseQoderOutput handles a single JSON envelope via populateFromQoderEnvelope, which reads only top-level Result/Response/Text/Content/Output/StructuredOutput. A one-line assistant envelope with message.content[] returns nil error and empty Output. internal/ru | Rule: runner JSON output contract | Boundary: -\n- [blocking] internal/runner/qoder.go:99-120 | Qoder runner drops classified max-turn cap | Evidence: buildQoderArgs never maps a request's turn cap to --max-turns or any other limit, so qoder lens runs with a nonzero classified cap execute unbounded until the runner timeout instead of honoring Spec 20 turn caps. internal/runner/qoder.go:99-120 ends args with  | Rule: docs/specs/20-shard-context-pack-and-turn-caps/spec.md classified turn caps / max-turns runner contract | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/lens/resolve.go:119-122 | Synthesized lens gets empty model when non-default runner lacks model | Evidence: fallbackLensModelRouting only substitutes a default model when the runner equals config.DefaultRunner. If models.light/heavy.runner is codex and model is unset, it returns an empty model; ResolveAll stores that empty Model on ResolvedLens and validation resolv | Rule: previous model-resolution contract via config.DefaultModelForRunner | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/ctxpack/go_ast.go:150-155 | Grouped type declarations collapse to the first TypeSpec | Evidence: For a grouped `type (...)` block, every TypeSpec is assigned the enclosing GenDecl start/end lines, so findContainingDecl keeps the first equal-span declaration. An edit inside a later type is attributed to the first type, corrupting symbol, fields, and caller | Rule: Go AST scope attribution / ctxpack R0 symbol contract | Boundary: -\n- [blocking] internal/ctxpack/go_ast.go:141-141 | Generated summary inlines unbounded var/const initializers | Evidence: VAR/CONST GenDecls set Signature to printNode(fset, d), which prints all initializer expressions, and buildGeneratedSummary concatenates every Signature without a cap. A generated .pb.go with a large var table emits an unbounded summary that can blow the shard | Rule: ctxpack shard budget invariant (generated-file summary) | Boundary: -\n- [blocking] internal/ctxpack/go_r0.go:147-163 | Deletions at end of rendered range are silently dropped | Evidence: renderMarkedRange stores deletions at deletedAt[cursor] but iterates only n=start..end, so a deletion after the last new line is never emitted. For a 1-line new file with hunk `@@ -1,2 +1 @@` and `-line2`, the deletion is omitted; pure-deletion hunks also plac | Rule: ctxpack R0 full-body/hunk-window rendering correctness | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/ctxpack/go_r1.go:146-152 | Exported method dedup collapses same-named methods on other receivers | Evidence: deletedFileContractChanges dedups by seen[decl.Name], deletedContractChanges skips if newExported[sym.Name], and deletedExportedSymbols keys seen by sym.Name even though symbols are receiver-qualified. Deleting (A).Close while (B).Close remains is suppressed,  | Rule: Contract-change collection completeness | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/reviewer/arch_shards.go:297-303 | Split hunk loses @@ header on third and later continuation chunks | Evidence: continuationPrefix becomes fileHeader + lastHunkHeaderLine(cut). After the first cut rest starts mid-hunk, so the next cut has no '@@ ' line, lastHunkHeaderLine returns empty, and continuationPrefix becomes fileHeader alone. Third and later chunks then emit ra | Rule: Unified diff shard validity (Spec 18 wave-sharded execution; diffpack patch parser) | Boundary: -\n- [blocking] internal/reviewer/arch_shards.go:165-232 | Oversized single-file shard bypasses repacking and is truncated | Evidence: packArchShardsGreedy lets one file exceed caps when the shard is empty, and buildArchShardContextsForModel repacks only when len(rawShards) > maxShards. A 120KB file with a 50KB cap yields 2 shards against maxShards 3, so repack is skipped and PackArchitecture | Rule: Architecture shard coverage / prompt cap | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/reviewer/architecture.go:118-118 | Extensionless narrative docs bypass non-source filter in import summary | Evidence: ExtractPackageImportSummary switched from IsNonDesignDocPath to IsDocPath; IsDocPath requires a doc extension, so extensionless narrative docs (LICENSE, COPYING, CHANGELOG) pass the tier filter and path.Dir(\"LICENSE\")==\".\" is passed to depgraph.SummarizeArchit | Rule: Doc-aware architecture scheduling invariant (internal/reviewer/architecture_test.go:463-478) | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/reviewer/circuit_breaker.go:64-71 | Circuit breaker rejects split marker-promoted design doc chunk | Evidence: SplitUnifiedDiff promotes docs by per-slice markers; when repackArchShardsToCap cuts a promoted doc into chunks, later chunks lack the marker lines. Breaker 2 calls SplitUnifiedDiff on the chunk, reclassifies it as TierT1Production/boilerplate and aborts Start | Rule: Gate integrity / diffpack tier contract | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/reviewer/orchestrator.go:1009-1019 | Failed lens runs drop consumed tokens from MaxInputTokens accounting | Evidence: executeLenses only adds res.inputTokens for successful results; executeSkillLens, executeNativeCmdLens and executeVerificationLens return recordLensFailure with inputTokens 0 even though res.Tokens/outcome.Tokens are in scope. A lens that consumes tokens then  | Rule: MaxInputTokens budget accounting invariant; Spec 18 | Boundary: -\n- [blocking] internal/reviewer/orchestrator.go:913-925 | globalLensSkipReason bypasses path filter for spec lens | Evidence: globalLensSkipReason handles lensIDSpec only with l.ID == lensIDSpec && !specFound and no longer falls through to ShouldActivate. With paths configured and always false, a spec lens is scheduled even when changed files do not match its paths. internal/reviewer | Rule: Review Lens path-activation contract | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/reviewer/pricing.go:43-46 | Legacy token usage drops uncached input tokens when cache is present | Evidence: finalizeInvocationTokens defaults uncached only when uncached, cacheWrite and cached are all zero. A runner reporting InputTokens 1000 plus CachedInputTokens 400 without UncachedInputTokens leaves uncached=0, so 600 uncached tokens are never priced. internal/r | Rule: legacy runner compatibility at internal/reviewer/pricing.go:24-25 | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\n- [blocking] internal/verify/executor.go:188-217 | Missing test runners are ignored when baseline layers exist | Evidence: runBaselineInDir obtains missingRunners from buildReplyTestLayers but never folds it into anyEnvUnavail/envReason. With Go tests plus an unavailable pytest, layers is nonzero and the outcome reports status passed and env_unavailable false, masking the unrun Py | Rule: Gate integrity baseline evidence contract | Boundary: -\n- [blocking] internal/reviewer/wave_checkpoint.go:104-127 | Wave checkpoint fingerprint omits companion-skill inputs | Evidence: taskFingerprint hashes lens ID, Runner, Model, ResolvedSource, SkillContent, ShardFiles, NetDiff and specPaths, but not task.lens.CompanionSkills although companion principles are embedded in the prompt. A companion-skill change outside TreeSHA reproduces the  | Rule: cache-key completeness / ADR-0011 determinism | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "correctness",
+      "source": "vendored",
+      "report": "## Correctness\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/protocol/types.go:604-605 | `ReasoningEffortNone` is a \"reserved for future\" enum value with no producer | Evidence: Advisory consistency issue in internal/protocol/types.go. internal/protocol/types.go:604 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/runner/exec.go:77-84 | Qoder binary resolution duplicated in doctor | Evidence: Advisory consistency issue in internal/runner/exec.go. internal/runner/exec.go:77 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/runner/exec.go:87-112 | Three identical LookPath wrappers in `ResolveBinary` | Evidence: Advisory consistency issue in internal/runner/exec.go. internal/runner/exec.go:87 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/runner/codex.go:132-136 | Redundant empty-effort branch | Evidence: Advisory consistency issue in internal/runner/codex.go. internal/runner/codex.go:132 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/runner/codex.go:126-127 | `ReasoningEffortNone` silently mapped to `\"low\"` | Evidence: Advisory consistency issue in internal/runner/codex.go. internal/runner/codex.go:126 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/runner/maxturns_test.go:18-24 | Repeated fake-CLI env setup across subtests | Evidence: Advisory consistency issue in internal/runner/maxturns_test.go. internal/runner/maxturns_test.go:18 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/runner/maxturns_test.go:79-99 | Classify error test re-builds the same runner boilerplate inline | Evidence: Advisory consistency issue in internal/runner/maxturns_test.go. internal/runner/maxturns_test.go:79 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/config/config.go:642-667 | Duplicated runner/model explicit-state reconciliation across three merge paths | Evidence: Advisory consistency issue in internal/config/config.go. internal/config/config.go:642 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/config/config.go:427-454 | `applyModelRouting` repeated on all three `Load` return paths | Evidence: Advisory consistency issue in internal/config/config.go. internal/config/config.go:427 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/config/config.go:509-519 | Heavy-tier detection re-implements `LensTier` and diverges from routing | Evidence: Advisory consistency issue in internal/config/config.go. internal/config/config.go:509 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/config/config.go:524-530 | Heavy context-window error check duplicated in `lens/resolve.go` | Evidence: Advisory consistency issue in internal/config/config.go. internal/config/config.go:524 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\n- [advisory] internal/config/config.go:733-742 | Redundant second `ConfigModelExplicit` write in `routeLensModel` | Evidence: Advisory consistency issue in internal/config/config.go. internal/config/config.go:733 compact advisory evidence retained for funnel regression coverage. | Rule: - | Boundary: -\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    },
+    {
+      "schema_version": 1,
+      "round": 1,
+      "lens_id": "simplification",
+      "source": "vendored",
+      "report": "## Simplification\n\nNo issues found.\n"
+    }
+  ]
+}

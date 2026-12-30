@@ -55,7 +55,7 @@
       "last_session_id": "sess_20261223_01",
       "holistic_final_done": false,
       "files": {
-        "internal/statefs/statefs.go": {
+        "internal/statefs/<source-file>": {
           "base_blob": "<40-char-sha-or-empty>",
           "approved_blob": "<40-char-sha-or-empty>"
         }
@@ -86,7 +86,7 @@
   1. **构建不可拆分内聚单元（Cohesive Unit）**：按目录与文件名词干将源码文件与同目录配套测试文件绑定（例如 `foo.go` + `foo_test.go`、`foo.ts` + `foo.test.ts`/`foo.spec.ts`、`foo.py` + `test_foo.py`、`foo.rs` 单元），严禁把实现与配套单测拆进不同批次。
   2. **三层拓扑定序**：
      - **Tier 0（规范与规格基线）**：`GLOSSARY.md`、`CODING_STANDARDS.md`、`AGENTS.md`、`docs/adr/**`、`docs/specs/**` 等文档单元先行；
-     - **Tier 1..K-1（源码包依赖 DAG）**：新增**无数量截断**的轻量级仓内导入扫描器（**不得**直接复用 `internal/reviewer/architecture.go` 带 `archMaxImportPackageDirs = 20` 截断的 `ExtractPackageImportSummary`，覆盖 Go `import`、TS/JS 相对/别名 `import`、Python 相对导入、Rust `crate::`），对环依赖执行 Tarjan SCC 缩点后，在缩点 DAG 上执行 **Kahn 自底向上拓扑剥离**（每轮仅从**未决出度 `remaining_out_degree == 0`** 的就绪依赖叶节点出队；仅在同一就绪队列内部以 `(in_degree DESC, dir ASC)` 作为决胜排序，严禁跨未就绪节点直接按 `in_degree DESC` 排序），确保对任意非环依赖边 `A -> B` 恒满足 `batch_index(B) <= batch_index(A)`；无语言导入解析能力的包按目录深度与路径字典序稳定排序；
+     - **Tier 1..K-1（源码包依赖 DAG）**：新增**无数量截断**的轻量级仓内导入扫描器（**不得**直接复用 `internal/reviewer` 包中带 `archMaxImportPackageDirs = 20` 截断的 `ExtractPackageImportSummary`，覆盖 Go `import`、TS/JS 相对/别名 `import`、Python 相对导入、Rust `crate::`），对环依赖执行 Tarjan SCC 缩点后，在缩点 DAG 上执行 **Kahn 自底向上拓扑剥离**（每轮仅从**未决出度 `remaining_out_degree == 0`** 的就绪依赖叶节点出队；仅在同一就绪队列内部以 `(in_degree DESC, dir ASC)` 作为决胜排序，严禁跨未就绪节点直接按 `in_degree DESC` 排序），确保对任意非环依赖边 `A -> B` 恒满足 `batch_index(B) <= batch_index(A)`；无语言导入解析能力的包按目录深度与路径字典序稳定排序；
      - **Tier K（顶层入口与工程配置）**：`cmd/**`、`internal/cli/**` 以及仓库根目录构建/CI/配置文件（`Makefile`、`go.mod`、`go.sum`、`.golangci.yml`、`.github/workflows/**` 等），保证任意变更文件 100% 落入某一批次。
   3. **贪心装箱**：按拓扑序将内聚单元依次装入当前批次，直到加入下一单元会超出 `batch_max_files` 或 `batch_max_lines`（单个不可拆分单元自身超限时独占一批，不卡死循环）。
 
@@ -123,7 +123,7 @@
       "phase": "package_batch",
       "batch_index": 2,
       "total_batches_estimated": 5,
-      "batch_files": ["internal/doctor/doctor.go", "internal/doctor/doctor_test.go"],
+      "batch_files": ["internal/doctor/<source-file>", "internal/doctor/<test-file>"],
       "approved_files": 18,
       "total_changed_files": 86,
       "remaining_files": 68,
@@ -143,7 +143,7 @@
        - **按整批累计区间 `batch_start_blob[f] -> current_blob(f)` 判定与核验**（严禁仅看最后一次 `cr reply` 的单轮 `Round Delta Diff`）：若所有此类文件在 `batch_start_blob[f] -> current_blob(f)` 上的累计增删总行数 `<= batch_spillover_inline_max_lines`，将这段完整跨批 Diff 通过专属 `<spillover_diff>`（`ReplyRoundRequest.SpilloverDiff` / `SpilloverPatchPath`）交给当轮 **Lead Reviewer**；同步更新 `BuildLeadRound2Prompt` Rule 5 允许对 `<spillover_diff>` 变更行出具问题，并让 `applyDeltaNewFindings` 在 **`deltaDiff ∪ spilloverDiff`** 的行号并集上执行 `Delta Scope Lock` 校验（严禁被 `GuardrailDeltaScopeLockFiltered` 静默丢弃），确认无回归后才将 `A(f)` 前移为 `current_blob(f)`（零额外补审批次）；
        - 若累计总行数超过 `batch_spillover_inline_max_lines`，保持这些文件的 `A(f)` 不变，使其仅凭增量 `A(f) -> current_blob(f)` 自动重入待审队列；
      - 对本批开始前**尚未审到**（`batch_start_blob[f] != A(f)`）的外部文件：保持 `A(f)` 不动，留待其所属批次完整审理（绝不因顺手碰过几行就提前盖章）。
-     - **旁路 `heavy_rewrite_ratio` 全量扫尾**：分批模式下**显式禁用** [reply.go](../../../internal/session/reply.go) 中的 `maybeRunHeavyRewriteSweep`（避免跨批累计修复行触发 `IsFinalCheck: true` 关闭 `Delta Scope Lock` 而泄漏未审批次发现或误置 `FinalCheckDone = true`）；重度改写统一由 `batch_spillover_inline_max_lines` + `holistic_final` 闭环保障。
+     - **旁路 `heavy_rewrite_ratio` 全量扫尾**：分批模式下**显式禁用** [internal/session](../../../internal/session) 的 `reply` 逻辑中的 `maybeRunHeavyRewriteSweep`（避免跨批累计修复行触发 `IsFinalCheck: true` 关闭 `Delta Scope Lock` 而泄漏未审批次发现或误置 `FinalCheckDone = true`）；重度改写统一由 `batch_spillover_inline_max_lines` + `holistic_final` 闭环保障。
   3. **自动续批、双账本原子检查点与全局收敛**：
      - 每清零一个批次（`blocking_open == 0 && blocking_escalated == 0`），立即按顺序原子落盘 `batch_coverage.json`（含更新后的游标与 `prior_digest_items`）**以及** `session.json`（中间检查点显式固定为 `session_status: "ACTIVE"`、`exit_code: 10`、`pending_advance: true`，并写入重置后的 `ResumeToken`、`rounds_without_batch_advance = 0` 与最新 `batch_start_blob`），保留历史 `advisory`（ID 递增不复用），随后再自动推进至下一待审批次（若 `remaining_files == 0` 且 `holistic_final_done == false` 则自动进入 `holistic_final`；**仅在 `holistic_final` 通过并置 `holistic_final_done = true` 后**，才将状态切换为 `APPROVED / exit 0` 并双写检查点）。
      - **`Start` 失败保留检查点**：一旦当前会话已成功落盘 `>= 1` 个批次检查点，`session.Start` 出错退出时**严禁** `RemoveAll(sessRel)` 删除会话目录，确保 `session.json` 与 `batch_coverage.json` 始终一致可续。

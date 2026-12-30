@@ -617,3 +617,24 @@ func TestInspectOrphanWorktreeCountsFreshWaveCheckpointAsActive(t *testing.T) {
 		t.Fatalf("fresh wave_checkpoint must protect orphan worktree from 7d GC")
 	}
 }
+
+func TestNewSessionIDSharedSequenceAcrossWorktrees(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	rr := openTestStateRoot(t, f)
+	t0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+
+	siblingDir := "worktrees/otherwt/sessions/sess_20261222_07"
+	if err := rr.MkdirAll(siblingDir, 0o700); err != nil {
+		t.Fatalf("mkdir sibling session dir: %v", err)
+	}
+	if err := rr.WriteFileAtomic(siblingDir+"/session.json", []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write sibling session: %v", err)
+	}
+	id, err := NewSessionID(rr, t0)
+	if err != nil {
+		t.Fatalf("NewSessionID across worktrees: %v", err)
+	}
+	if id != "sess_20261222_08" {
+		t.Fatalf("NewSessionID across worktrees = %q, want sess_20261222_08", id)
+	}
+}

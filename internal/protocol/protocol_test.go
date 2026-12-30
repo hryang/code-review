@@ -21,6 +21,26 @@ func TestExitCodes(t *testing.T) {
 	}
 }
 
+func TestLensSkipReasonEnum(t *testing.T) {
+	valid := []string{
+		SkipReasonDisabled,
+		SkipReasonPathFilter,
+		SkipReasonNoCodeChanges,
+		SkipReasonNoArchitecturalSignals,
+		SkipReasonNoDocumentedStandards,
+		SkipReasonNoExecVerify,
+		SkipReasonNoVerificationExecutor,
+	}
+	for _, reason := range valid {
+		if !ValidLensSkipReason(reason) {
+			t.Errorf("ValidLensSkipReason(%q) = false, want true", reason)
+		}
+	}
+	if ValidLensSkipReason("unknown_skip") || ValidLensSkipReason("") {
+		t.Errorf("unexpectedly accepted invalid lens skip reason")
+	}
+}
+
 func TestEnumValidation(t *testing.T) {
 	validSessionStatuses := []SessionStatus{
 		SessionStatusActive,

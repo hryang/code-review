@@ -53,6 +53,12 @@ func applyPromptTelemetry(payload *telemetry.RunnerInvocationPayload, prompt str
 	if n, ok := promptLedgerBytes(prompt); ok {
 		payload.PromptLedgerBytes = intPtrValue(n)
 	}
+	if n, ok := promptSharedEvidenceBytes(prompt); ok {
+		payload.PromptSharedEvidenceBytes = intPtrValue(n)
+	}
+	if n, ok := promptVerificationPacketsBytes(prompt); ok {
+		payload.PromptVerificationPacketsBytes = intPtrValue(n)
+	}
 	if n, ok := promptPayloadBytes(prompt); ok {
 		payload.PromptPayloadBytes = intPtrValue(n)
 	}
@@ -62,6 +68,14 @@ func promptLedgerBytes(prompt string) (int, bool) {
 	return promptBlockBytes(prompt, "findings_ledger")
 }
 
+func promptSharedEvidenceBytes(prompt string) (int, bool) {
+	return promptBlockBytes(prompt, "shared_evidence")
+}
+
+func promptVerificationPacketsBytes(prompt string) (int, bool) {
+	return promptBlockBytes(prompt, "verification_packets")
+}
+
 func promptPayloadBytes(prompt string) (int, bool) {
 	groups := [][]string{
 		{"cr_arch_shard_payload"},
@@ -69,7 +83,7 @@ func promptPayloadBytes(prompt string) (int, bool) {
 		{"cr_shard_context"},
 		{"cr_spec_docs", "cr_diff"},
 		{"candidate_clusters", "lens_reports", "net_diff"},
-		{"verification_packet", "delta_diff", "net_diff"},
+		{"verification_packets", "delta_diff", "net_diff"},
 	}
 	for _, tags := range groups {
 		total := 0

@@ -31,7 +31,7 @@ Phase 1 完成并经过本机端到端实机冒烟验证后，在研发、排查
 ## Implementation Decisions
 
 - **`cr doctor [--probe-runners] [--json]` 契约（纯只读）**：
-  - 响应顶层回显解析后的 `cr_home`（如 `/Users/me/.cr`）与 `repo_state_dir`（如 `/Users/me/.cr/repos/code-review-8f3a1c2b`，若不在 Git 仓库内可为空并记 `git` 告警/错误）。
+  - 响应顶层回显解析后的 `cr_home`（如 `~/.cr`）与 `repo_state_dir`（如 `<CR_HOME>/repos/<repo-slug>-<hash8>`，若不在 Git 仓库内可为空并记 `git` 告警/错误）。
   - 依次检查 6 个固定 `category`：
     1. `git`：`git` 二进制可用性、当前目录位于有效 Git 工作区，以及 `git rev-parse --git-common-dir` 解析成功（用于定位仓外状态键）；
     2. `config`：按 `cr --config <path>` > `CR_CONFIG` > `<CR_HOME>/config.yaml` > 默认值加载并校验全部枚举/超时字段（显式指定的 `--config` 文件缺失或 YAML 语法错误记为 `error`）；
@@ -53,12 +53,12 @@ Phase 1 完成并经过本机端到端实机冒烟验证后，在研发、排查
   - 退出码规则：`report.Passed == true` → `0`；`report.Passed == false` → `10`（`ExitChangesRequested`）；参数/目录/YAML/IO/未知 Runner 错误 → `1`。
 
 - **Runner `stdout` 结构化错误摘要提取**：
-  - `internal/runner/codex.go`：非零退出且 `stderr` 空白时，扫描 JSONL `stdout` 提取最后一条 `type: "error"` 或 `type: "turn.failed"` 的 `message` / `error.message`。
-  - `internal/runner/agy.go`：非零退出且 `stderr` 空白时，优先从 `stream-json` `event: "result"` 的 `result.error` 提取，其次匹配 `AGY_ERROR:` 行或单对象 envelope 的 `error` 字段。
+  - `internal/runner` 的 `codex` 适配：非零退出且 `stderr` 空白时，扫描 JSONL `stdout` 提取最后一条 `type: "error"` 或 `type: "turn.failed"` 的 `message` / `error.message`。
+  - `internal/runner` 的 `agy` 适配：非零退出且 `stderr` 空白时，优先从 `stream-json` `event: "result"` 的 `result.error` 提取，其次匹配 `AGY_ERROR:` 行或单对象 envelope 的 `error` 字段。
   - 统一经由净化函数压缩换行与空白并截断至 `<= 512` 字节，拼入 `ErrNonZeroExit` 错误链，确保不含大段 Diff 或敏感 Prompt 回显。
 
 - **`<cr_execution_override>` 封底约束**：
-  - 在 `internal/reviewer/context.go` 的 `BuildLensPrompt` 末尾（`</cr_lens_instructions>` 之后）追加简短固定封底块 `<cr_execution_override>`，显式禁止调用 `ask_question` / `AskUserQuestion`、禁止调用 `invoke_subagent` / `define_subagent` / `run_workflow`、禁止修改被审仓库文件，并重申当前为只读单进程无头审查；当自定义 `command` 与 `skill` 组合时在 `<cr_context>` 附带 `skill_dir` 与 `companion_dirs`。
+  - 在 `internal/reviewer` 的 `BuildLensPrompt` 末尾（`</cr_lens_instructions>` 之后）追加简短固定封底块 `<cr_execution_override>`，显式禁止调用 `ask_question` / `AskUserQuestion`、禁止调用 `invoke_subagent` / `define_subagent` / `run_workflow`、禁止修改被审仓库文件，并重申当前为只读单进程无头审查；当自定义 `command` 与 `skill` 组合时在 `<cr_context>` 附带 `skill_dir` 与 `companion_dirs`。
 
 ## Testing Decisions
 

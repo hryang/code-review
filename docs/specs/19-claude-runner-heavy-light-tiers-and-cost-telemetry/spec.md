@@ -90,7 +90,7 @@
     - **`codex`**：`EffortNone` → `-c model_reasoning_effort="low"`；`EffortMedium` → `-c model_reasoning_effort="medium"`；`EffortHigh` → `-c model_reasoning_effort="high"`。
     - **`qoder`**：无独立开关，内部无感忽略。
 
-- **`ClaudeRunner` 无头执行与隔离沙箱契约（`internal/runner/claude.go`）**：
+- **`ClaudeRunner` 无头执行与隔离沙箱契约（`internal/runner` 的 `claude` 适配）**：
   - **基础参数（绝不使用 `-w` 与 `-m`）**：通过 `execSpec.Dir = req.WorkDir` 设定工作目录；固定传入 `--strict-mcp-config`、`--disable-slash-commands`、`--no-chrome`、`--permission-prompts none`、`--output-format json`、`-p`；模型通过 `--model <model>` 传递；完整 Prompt（前导 `/` 加 `"Prompt:\n"` 防护）`100%` 经 `stdin` 传递。
   - **并发限流**：当 `runners.claude.max_concurrency > 0`（默认 `5`）时，在 `ClaudeRunner` 内通过带缓冲信号量限制并发子进程数。
   - **端点与密钥隔离（`runners.claude`）**：支持加载 `settings`（展开 `~/`）；若配置 `api_key_env`，运行期从宿主机环境变量 `os.Getenv(api_key_env)` 读取并注入子进程 `ANTHROPIC_AUTH_TOKEN`（绝不写入日志或报错信息）；叠加 `env` 键值（`cr doctor` 对匹配 `(?i)(key|token|secret|password)` 的键名发出 `StatusWarn` 提醒改用 `api_key_env`）；`bare: true` 时附加 `--bare`。

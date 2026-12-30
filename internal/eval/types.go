@@ -78,12 +78,16 @@ type PrecedentSpec struct {
 
 // Anchor defines a structural and semantic assertion over Findings.
 type Anchor struct {
-	ID        string                   `json:"id,omitempty"         yaml:"id,omitempty"`
-	File      string                   `json:"file"                 yaml:"file"`
-	StartLine int                      `json:"start_line,omitempty" yaml:"start_line,omitempty"`
-	EndLine   int                      `json:"end_line,omitempty"   yaml:"end_line,omitempty"`
-	Keywords  []string                 `json:"keywords,omitempty"   yaml:"keywords,omitempty"`
-	Severity  protocol.FindingSeverity `json:"severity,omitempty"   yaml:"severity,omitempty"`
+	ID           string                   `json:"id,omitempty"             yaml:"id,omitempty"`
+	File         string                   `json:"file"                     yaml:"file"`
+	StartLine    int                      `json:"start_line,omitempty"     yaml:"start_line,omitempty"`
+	EndLine      int                      `json:"end_line,omitempty"       yaml:"end_line,omitempty"`
+	AltFile      string                   `json:"alt_file,omitempty"       yaml:"alt_file,omitempty"`
+	AltStartLine int                      `json:"alt_start_line,omitempty" yaml:"alt_start_line,omitempty"`
+	AltEndLine   int                      `json:"alt_end_line,omitempty"   yaml:"alt_end_line,omitempty"`
+	Keywords     []string                 `json:"keywords,omitempty"       yaml:"keywords,omitempty"`
+	Lenses       []string                 `json:"lenses,omitempty"         yaml:"lenses,omitempty"`
+	Severity     protocol.FindingSeverity `json:"severity,omitempty"       yaml:"severity,omitempty"`
 }
 
 // VerificationSpec is the YAML/JSON-tagged mirror of protocol.VerificationEvidence.
@@ -184,6 +188,7 @@ type Case struct {
 	Subset                 Subset                 `json:"subset"                             yaml:"subset"`
 	Description            string                 `json:"description,omitempty"              yaml:"description,omitempty"`
 	RequiresExecProbe      bool                   `json:"requires_exec_probe,omitempty"      yaml:"requires_exec_probe,omitempty"`
+	NoExecVerify           bool                   `json:"no_exec_verify,omitempty"           yaml:"no_exec_verify,omitempty"`
 	SpecPath               string                 `json:"spec_path,omitempty"                yaml:"spec_path,omitempty"`
 	BaseFiles              []FileSpec             `json:"base_files,omitempty"               yaml:"base_files,omitempty"`
 	CanonicalDocs          []FileSpec             `json:"canonical_docs,omitempty"           yaml:"canonical_docs,omitempty"`
@@ -246,14 +251,16 @@ type CaseResult struct {
 
 // BaselineComparison compares cr scores against an external single-round baseline tool.
 type BaselineComparison struct {
-	BaselineName              string  `json:"baseline_name"`
-	TotalCases                int     `json:"total_cases"`
-	CRRecall                  float64 `json:"cr_recall"`
-	BaselineRecall            float64 `json:"baseline_recall"`
-	RecallDelta               float64 `json:"recall_delta"`
-	CRCleanZeroBlocking       float64 `json:"cr_clean_zero_blocking"`
-	BaselineCleanZeroBlocking float64 `json:"baseline_clean_zero_blocking"`
-	ParityPassed              bool    `json:"parity_passed"`
+	BaselineName              string   `json:"baseline_name"`
+	TotalCases                int      `json:"total_cases"`
+	CRRecall                  float64  `json:"cr_recall"`
+	BaselineRecall            float64  `json:"baseline_recall"`
+	RecallDelta               float64  `json:"recall_delta"`
+	CRCleanZeroBlocking       float64  `json:"cr_clean_zero_blocking"`
+	BaselineCleanZeroBlocking float64  `json:"baseline_clean_zero_blocking"`
+	RegressedCases            []string `json:"regressed_cases"`
+	NewlyPassedCases          []string `json:"newly_passed_cases"`
+	ParityPassed              bool     `json:"parity_passed"`
 }
 
 // Thresholds defines the Phase 1/2 redline pass gates matching Spec 04 and Spec 08.
@@ -284,6 +291,16 @@ func DefaultThresholds() Thresholds {
 	}
 }
 
+// CaseGateBreakdown records why one failed Case failed and which aggregated
+// gate metrics are affected when that Case is excluded from the acceptance
+// attribution calculation.
+type CaseGateBreakdown struct {
+	CaseID              string   `json:"case_id"`
+	Subset              Subset   `json:"subset"`
+	FailureReasons      []string `json:"failure_reasons"`
+	AffectedGateMetrics []string `json:"affected_gate_metrics"`
+}
+
 // SuiteReport summarizes aggregated scores, threshold checks, and per-case outcomes.
 type SuiteReport struct {
 	SchemaVersion                int                 `json:"schema_version"`
@@ -311,5 +328,11 @@ type SuiteReport struct {
 	Baseline                     *BaselineComparison `json:"baseline,omitempty"`
 	Results                      []CaseResult        `json:"results"`
 	GateFailures                 []string            `json:"gate_failures,omitempty"`
+	AllowedKnownFailures         []string            `json:"allowed_known_failures"`
+	AllowedBoundaryFailures      []string            `json:"allowed_boundary_failures"`
+	UnexpectedFailures           []string            `json:"unexpected_failures"`
+	AcceptancePassed             bool                `json:"acceptance_passed"`
+	AcceptanceGateFailures       []string            `json:"acceptance_gate_failures"`
+	CaseGateBreakdown            []CaseGateBreakdown `json:"case_gate_breakdown"`
 	Passed                       bool                `json:"passed"`
 }

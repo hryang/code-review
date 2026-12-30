@@ -72,9 +72,8 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 	if state.SessionStatus != protocol.SessionStatusEscalated {
 		return ResolveResult{}, fmt.Errorf("session %s is %s; resolve requires ESCALATED session", state.SessionID, state.SessionStatus)
 	}
-	if strings.TrimSpace(opts.FindingID) == "" && state.EscalationReason != nil &&
-		*state.EscalationReason == protocol.EscalationReasonTokenBudgetExceeded {
-		return resolveSessionLevelTokenBudget(ctx, &senv, state, nowFn)
+	if res, handled, sessionErr := maybeResolveSessionLevel(ctx, &senv, state, opts, nowFn); handled {
+		return res, sessionErr
 	}
 
 	finding, err := findEscalatedFinding(state, opts.FindingID)
@@ -88,7 +87,7 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 		return ResolveResult{}, err
 	}
 
-	finalizeResolveState(state)
+	finalizeResolveState(state, senv.cfg.Session.StalledFixLimit)
 	state.UpdatedAt = now
 
 	var retired []string
@@ -117,11 +116,91 @@ func Resolve(ctx context.Context, opts *ResolveOptions) (ResolveResult, error) {
 	}, nil
 }
 
+func maybeResolveSessionLevel(
+	ctx context.Context,
+	senv *lockedSessionEnv,
+	state *State,
+	opts *ResolveOptions,
+	nowFn func() time.Time,
+) (ResolveResult, bool, error) {
+	if strings.TrimSpace(opts.FindingID) != "" {
+		return ResolveResult{}, false, nil
+	}
+	if state.EscalationReason != nil && *state.EscalationReason == protocol.EscalationReasonTokenBudgetExceeded {
+		res, err := resolveSessionLevelTokenBudget(ctx, senv, state, nowFn)
+		return res, true, err
+	}
+	if IsSessionLevelEmpiricalEscalation(state) {
+		res, err := resolveSessionLevelEmpiricalFailure(senv, state, opts, nowFn)
+		return res, true, err
+	}
+	return ResolveResult{}, false, nil
+}
+
+// IsSessionLevelEmpiricalEscalation reports whether the session is in the
+// session-level empirical-verification escalation state without a Finding-level
+// escalation.
+func IsSessionLevelEmpiricalEscalation(state *State) bool {
+	if state == nil {
+		return false
+	}
+	if state.EscalationReason != nil && *state.EscalationReason == protocol.EscalationReasonEmpiricalVerificationStalled {
+		return true
+	}
+	if !state.PendingEmpiricalFailure {
+		return false
+	}
+	for i := range state.Findings {
+		if state.Findings[i].Status == protocol.FindingStatusEscalated {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveSessionLevelEmpiricalFailure(
+	senv *lockedSessionEnv,
+	state *State,
+	opts *ResolveOptions,
+	nowFn func() time.Time,
+) (ResolveResult, error) {
+	now := nowFn().UTC()
+	note := strings.TrimSpace(opts.Note)
+	switch opts.Action {
+	case protocol.ResolveActionUphold:
+		state.PendingEmpiricalFailureStrikes = 0
+		state.EscalationReason = nil
+	case protocol.ResolveActionOverrule, protocol.ResolveActionExempt:
+		if note == "" {
+			return ResolveResult{}, fmt.Errorf("--note is required to %s a pending empirical verification failure", opts.Action)
+		}
+		state.PendingEmpiricalFailure = false
+		state.EmpiricalFailureTargets = nil
+		state.PendingEmpiricalFailureStrikes = 0
+		state.EscalationReason = nil
+	default:
+		return ResolveResult{}, fmt.Errorf("invalid resolve action %q (must be uphold, overrule, or exempt)", opts.Action)
+	}
+	finalizeResolveState(state, senv.cfg.Session.StalledFixLimit)
+	state.UpdatedAt = now
+	if err := Save(senv.stateRoot, state); err != nil {
+		return ResolveResult{}, err
+	}
+	senv.rec.RecordRoundLifecycle(state.SessionID, state.Round, &telemetry.RoundLifecyclePayload{
+		Phase:             telemetry.PhaseResolve,
+		ResolvedSpecFound: state.ResolvedSpecPath != "",
+	})
+	if state.SessionStatus == protocol.SessionStatusApproved {
+		senv.rec.RecordOutcome(BuildOutcome(state, now))
+	}
+	return ResolveResult{Envelope: ToEnvelope(state)}, nil
+}
+
 func resolveSessionLevelTokenBudget(_ context.Context, senv *lockedSessionEnv, state *State, nowFn func() time.Time) (ResolveResult, error) {
 	now := nowFn().UTC()
-	state.CumulativeInputTokens = 0
+	state.TokenBudgetResetInputs = state.CumulativeInputTokens
 	state.EscalationReason = nil
-	finalizeResolveState(state)
+	finalizeResolveState(state, senv.cfg.Session.StalledFixLimit)
 	state.UpdatedAt = now
 	if err := Save(senv.stateRoot, state); err != nil {
 		return ResolveResult{}, err
@@ -266,9 +345,18 @@ func draftEscalationCandidate(
 	return nil, nil
 }
 
-func finalizeResolveState(state *State) {
+func finalizeResolveState(state *State, stalledFixLimit int) {
 	counts := ComputeCounts(state.Findings)
 	switch {
+	case state.PendingEmpiricalFailure && stalledFixLimit > 0 && state.PendingEmpiricalFailureStrikes >= stalledFixLimit:
+		state.SessionStatus = protocol.SessionStatusEscalated
+		state.ExitCode = protocol.ExitEscalated
+		reason := protocol.EscalationReasonEmpiricalVerificationStalled
+		state.EscalationReason = &reason
+		state.NextActionHint = fmt.Sprintf(
+			"Session escalated (%s); fix failing tests or run 'cr resolve %s --action uphold|overrule|exempt'.",
+			reason, state.SessionID,
+		)
 	case counts.BlockingEscalated > 0:
 		state.SessionStatus = protocol.SessionStatusEscalated
 		state.ExitCode = protocol.ExitEscalated
@@ -288,6 +376,11 @@ func finalizeResolveState(state *State) {
 			"Human ruling recorded; fix %d open blocking Finding(s) and continue via 'cr reply %s --input <payload>'.",
 			counts.BlockingOpen, state.SessionID,
 		)
+	case state.PendingEmpiricalFailure:
+		state.SessionStatus = protocol.SessionStatusActive
+		state.ExitCode = protocol.ExitChangesRequested
+		state.EscalationReason = nil
+		state.NextActionHint = empiricalPendingNextActionHint(state)
 	default:
 		state.SessionStatus = protocol.SessionStatusApproved
 		state.ExitCode = protocol.ExitApproved

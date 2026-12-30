@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/hryang/code-review/internal/procgroup"
+	"github.com/hryang/code-review/internal/statefs"
 )
 
 const (
@@ -163,20 +164,20 @@ func Capture(ctx context.Context, opts CaptureOptions) (Snapshot, error) {
 func preparePrivateIndexPath(sessionDir string) (indexPath string, cleanup func(), err error) {
 	if sessionDir != "" {
 		cleanDir := filepath.Clean(sessionDir)
-		if mkErr := os.MkdirAll(cleanDir, 0o750); mkErr != nil {
+		if mkErr := statefs.MkdirAllPath(cleanDir, 0o750); mkErr != nil {
 			return "", nil, fmt.Errorf("create session dir %s: %w", cleanDir, mkErr)
 		}
 		p := filepath.Join(cleanDir, "tmp.index")
-		_ = os.Remove(p)
-		return p, func() { _ = os.Remove(p) }, nil
+		_ = statefs.RemovePath(p)
+		return p, func() { _ = statefs.RemovePath(p) }, nil
 	}
 
-	tmpDir, err := os.MkdirTemp("", "cr-snapshot-*")
+	tmpDir, err := statefs.TempDir("cr-snapshot-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp snapshot dir: %w", err)
 	}
 	p := filepath.Join(tmpDir, "tmp.index")
-	return p, func() { _ = os.RemoveAll(tmpDir) }, nil
+	return p, func() { _ = statefs.RemoveTempDir(tmpDir) }, nil
 }
 
 // seedPrivateIndex initializes tmp.index from a read-only copy of the real index
@@ -239,13 +240,12 @@ func copyRealIndexReadOnly(ctx context.Context, root, destIndexPath string) (boo
 		return false, fmt.Errorf("read real git index %s: %w", realIndexPath, err)
 	}
 	cleanDest := filepath.Clean(destIndexPath)
-	if err := os.WriteFile(cleanDest, data, 0o600); err != nil {
-		return false, fmt.Errorf("write private index copy %s: %w", destIndexPath, err)
-	}
 	// Preserve the real index mtime so Git's built-in racy-git safeguard still
 	// detects same-tick, same-size modifications made after the real index was written.
 	modTime := realInfo.ModTime()
-	_ = os.Chtimes(cleanDest, modTime, modTime)
+	if err := statefs.WriteFileWithModTimePath(cleanDest, data, 0o600, modTime); err != nil {
+		return false, fmt.Errorf("write private index copy %s: %w", destIndexPath, err)
+	}
 	return true, nil
 }
 

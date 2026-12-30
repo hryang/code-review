@@ -67,7 +67,7 @@ func buildGuideEnvelope() guideEnvelope {
 			{Name: "learn", Usage: "cr learn [flags] | cr learn list|accept|reject|rm [args]", Summary: "Mine merged PR discussions into candidate drafts, or list, accept, reject, and remove staged Precedents under CR_HOME."},
 			{Name: "precedent", Usage: "cr precedent list|accept|reject|rm [args]", Summary: "Hidden compatibility alias for `cr learn` lifecycle subcommands."},
 			{Name: "lens", Usage: "cr lens list [--json]", Summary: "List configured Review Lenses, resolved sources, and compatibility warnings."},
-			{Name: "stats", Usage: "cr stats [--since <dur>] [--lens <id>] [--last <n>] [--json]", Summary: "Summarize local Review Session telemetry and attribution metrics."},
+			{Name: "stats", Usage: "cr stats [--since <dur>] [--lens <id>] [--last <n>] [--session <id>] [--top <n>] [--json]", Summary: "Summarize local Review Session telemetry and attribution metrics."},
 		},
 		WorkflowLoop: []string{
 			"1. Run `cr guide --json` (or `cr guide`) when starting to align with the installed binary contract.",

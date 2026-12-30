@@ -13,6 +13,7 @@ import (
 
 	"github.com/hryang/code-review/internal/eval"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/reviewer"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/upgrade"
 )
@@ -31,18 +32,22 @@ const (
 
 // Dependencies bundles injectable runtime dependencies for CLI execution and testing.
 type Dependencies struct {
-	WorkDir           string
-	HomeDir           string
-	CRHome            string
-	ConfigPath        string
-	Runner            protocol.Runner
-	RunnerFactory     func(name string) (protocol.Runner, error)
-	EvalRunnerFactory eval.RunnerFactory
-	Orchestrator      protocol.ReviewOrchestrator
-	Version           string
-	ConfigureUpgrade  func(opts *upgrade.Options)
-	NoTelemetry       bool
-	Now               func() time.Time
+	WorkDir            string
+	HomeDir            string
+	CRHome             string
+	ConfigPath         string
+	Runner             protocol.Runner
+	RunnerFactory      func(name string) (protocol.Runner, error)
+	EvalRunnerFactory  eval.RunnerFactory
+	VerificationRunner reviewer.VerificationExecutor
+	// SandboxProbe overrides nested kernel sandbox detection in tests.
+	// Supported: func() bool, func() (bool, string), func() verify.SandboxProbeResult.
+	SandboxProbe     any
+	Orchestrator     protocol.ReviewOrchestrator
+	Version          string
+	ConfigureUpgrade func(opts *upgrade.Options)
+	NoTelemetry      bool
+	Now              func() time.Time
 }
 
 // DefaultDependencies returns runtime Dependencies populated from the host process environment.

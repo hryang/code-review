@@ -83,7 +83,9 @@ func TestLeadPrepassPopulatesBoundedR0AndRound1PromptOmitsNetDiff(t *testing.T) 
 		t.Fatalf("Round 1 Lead prompt must not contain <net_diff>:\n%s", prompt)
 	}
 	for _, want := range []string{
-		"<r0_snippet>",
+		"<shared_evidence>",
+		"<r0_slice ",
+		"r0_refs=",
 		"func AlphaBug() int {",
 		"- \tvalue := 1",
 		"+ \tvalue := 2",
@@ -107,7 +109,7 @@ func round2TestRequest() *protocol.ReplyRoundRequest {
 		NetDiff:   "net diff should not be inlined",
 		DeltaDiff: "diff --git a/pkg/a/a.go b/pkg/a/a.go\n--- a/pkg/a/a.go\n+++ b/pkg/a/a.go\n@@ -4,2 +4,2 @@\n-\tvalue := 1\n+\tALPHA_FIX_MARKER\n \treturn value\n" +
 			"diff --git a/pkg/a/a_test.go b/pkg/a/a_test.go\n--- a/pkg/a/a_test.go\n+++ b/pkg/a/a_test.go\n@@ -1,2 +1,2 @@\n-old test\n+ALPHA_TEST_HUNK\n" +
-			"diff --git a/pkg/caller/caller.go b/pkg/caller/caller.go\n--- a/pkg/caller/caller.go\n+++ b/pkg/caller/caller.go\n@@ -3,1 +3,1 @@\n-old caller\n+ALPHA_REFERENCE_HUNK pkg/a/a.go\n" +
+			"diff --git a/pkg/caller/caller.go b/pkg/caller/caller.go\n--- a/pkg/caller/caller.go\n+++ b/pkg/caller/caller.go\n@@ -3,1 +3,1 @@\n-old caller\n+ALPHA_REFERENCE_HUNK AlphaBug()\n" +
 			"diff --git a/pkg/other/unowned.go b/pkg/other/unowned.go\n--- a/pkg/other/unowned.go\n+++ b/pkg/other/unowned.go\n@@ -1,1 +1,1 @@\n-old other\n+UNOWNED_DELTA_MARKER\n",
 		Findings: []protocol.Finding{
 			{
@@ -181,21 +183,18 @@ func TestLeadRound2VerificationPacketsDeltaAndToolPolicy(t *testing.T) {
 		"previous round note",
 		"AUTHOR_RESPONSE_MARKER",
 		"AUTHOR_VERIFY_OUTPUT_MARKER",
-		"ALPHA_FIX_MARKER",
-		"ALPHA_TEST_HUNK",
-		"ALPHA_REFERENCE_HUNK",
 		`tests_touched="true"`,
-		"ALPHA_EMPIRICAL_OUTPUT_MARKER",
+		`delta_refs="d_1@pkg/a/a.go:4-5,d_2@pkg/a/a_test.go:1-2,d_3@pkg/caller/caller.go:3-3"`,
+		`empirical_ref="emp_1"`,
 	} {
 		if !strings.Contains(packet, want) {
 			t.Errorf("verification packet missing %q:\n%s", want, packet)
 		}
 	}
-	if strings.Contains(packet, "OTHER_EMPIRICAL_LAYER_MARKER") {
-		t.Errorf("verification packet leaked unrelated empirical layer:\n%s", packet)
-	}
-	if strings.Contains(packet, "UNOWNED_DELTA_MARKER") {
-		t.Errorf("unowned delta must not be attached to F-001 packet:\n%s", packet)
+	for _, forbidden := range []string{"ALPHA_FIX_MARKER", "ALPHA_TEST_HUNK", "ALPHA_REFERENCE_HUNK", "ALPHA_EMPIRICAL_OUTPUT_MARKER", "OTHER_EMPIRICAL_LAYER_MARKER", "UNOWNED_DELTA_MARKER"} {
+		if strings.Contains(packet, forbidden) {
+			t.Errorf("verification packet must reference shared evidence instead of embedding %q:\n%s", forbidden, packet)
+		}
 	}
 	if strings.Contains(packet, "F-002") || strings.Contains(packet, "Advisory should not get a packet") {
 		t.Errorf("verification packet leaked advisory finding:\n%s", packet)
@@ -203,17 +202,26 @@ func TestLeadRound2VerificationPacketsDeltaAndToolPolicy(t *testing.T) {
 	if strings.Contains(prompt, "F-002") || strings.Contains(prompt, "Advisory should not get a packet") {
 		t.Errorf("prompt leaked advisory finding:\n%s", prompt)
 	}
+	shared := extractPromptBlock(t, prompt, "shared_evidence")
+	for _, want := range []string{"ALPHA_FIX_MARKER", "ALPHA_TEST_HUNK", "ALPHA_REFERENCE_HUNK", "UNOWNED_DELTA_MARKER", "ALPHA_EMPIRICAL_OUTPUT_MARKER", "OTHER_EMPIRICAL_LAYER_MARKER"} {
+		if got := strings.Count(shared, want); got != 1 {
+			t.Errorf("shared_evidence marker %q count = %d, want 1\n%s", want, got, shared)
+		}
+	}
+	if got := strings.Count(prompt, "ALPHA_FIX_MARKER"); got != 1 {
+		t.Errorf("prompt ALPHA_FIX_MARKER count = %d, want 1", got)
+	}
 	unowned := extractPromptBlock(t, prompt, "unowned_delta_summary")
-	if !strings.Contains(unowned, `truncated="false"`) || !strings.Contains(unowned, "pkg/other/unowned.go") || !strings.Contains(unowned, "UNOWNED_DELTA_MARKER") {
+	if !strings.Contains(unowned, `truncated="false"`) || !strings.Contains(unowned, "pkg/other/unowned.go") || !strings.Contains(unowned, "d_4@pkg/other/unowned.go:1-1") {
 		t.Fatalf("unowned delta summary incomplete:\n%s", unowned)
 	}
 }
 
 func TestLeadRound2OversizedUnownedDeltaEnablesToolsAndTruncates(t *testing.T) {
 	var patch strings.Builder
-	patch.WriteString("diff --git a/pkg/other/huge.go b/pkg/other/huge.go\n--- a/pkg/other/huge.go\n+++ b/pkg/other/huge.go\n@@ -1,1 +1,400 @@\n")
-	for i := range 400 {
-		_, _ = fmt.Fprintf(&patch, "+UNOWNED_TRUNCATION_LINE_%04d with enough padding text to exceed sixteen kibibytes\n", i)
+	patch.WriteString("diff --git a/pkg/other/huge.go b/pkg/other/huge.go\n--- a/pkg/other/huge.go\n+++ b/pkg/other/huge.go\n@@ -1,1 +1,1400 @@\n")
+	for i := range 1400 {
+		_, _ = fmt.Fprintf(&patch, "+UNOWNED_TRUNCATION_LINE_%04d with enough padding text to exceed sixty-four kibibytes comfortably\n", i)
 	}
 	req := round2TestRequest()
 	req.DeltaDiff = patch.String()
@@ -228,6 +236,8 @@ func TestLeadRound2OversizedUnownedDeltaEnablesToolsAndTruncates(t *testing.T) {
 		"at most 1 parallel Read turn",
 		`<unowned_delta_summary truncated="true"`,
 		"pkg/other/huge.go",
+		"<delta_pointer",
+		"unexpanded",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("truncated unowned prompt missing %q:\n%s", want, prompt)
@@ -344,7 +354,7 @@ func extractPromptBlock(t *testing.T, prompt, tag string) string {
 
 func TestLeadRound2EmpiricalOnlyTruncationEnablesTools(t *testing.T) {
 	req := round2TestRequest()
-	payload := strings.Repeat("ALPHA_EMPIRICAL_LINE with padding to exceed sixteen kibibytes quickly\n", 400)
+	payload := strings.Repeat("ALPHA_EMPIRICAL_LINE with padding to exceed sixty-four kibibytes comfortably\n", 1400)
 	req.EmpiricalTestReport = "<cr_empirical_test_run status=\"passed\" hard_failure=\"false\" env_unavailable=\"false\">\n" +
 		"[layer=go-test exit=0 env_unavailable=false duration_ms=12] $ go test ./pkg/a\n" +
 		"pkg/a/a.go ALPHA_EMPIRICAL_MARKER\n" + payload +
@@ -353,7 +363,7 @@ func TestLeadRound2EmpiricalOnlyTruncationEnablesTools(t *testing.T) {
 	if !plan.Truncated || !plan.EnableTools {
 		t.Fatalf("empirical-only truncation must mark truncated and enable tools: enable=%t truncated=%t", plan.EnableTools, plan.Truncated)
 	}
-	for _, want := range []string{"DisableTools=false", "MaxTurns=0", "empirical output truncated"} {
+	for _, want := range []string{"DisableTools=false", "MaxTurns=4", "empirical output truncated"} {
 		if !strings.Contains(plan.Prompt, want) {
 			t.Errorf("empirical-truncated prompt missing %q", want)
 		}
@@ -370,17 +380,18 @@ func TestLeadRound2IncludesCompleteEmpiricalReportAlongsidePackets(t *testing.T)
 		t.Fatalf("small complete empirical report must disable tools: enable=%t truncated=%t", plan.EnableTools, plan.Truncated)
 	}
 	packet := extractPromptBlock(t, plan.Prompt, "verification_packet")
-	if strings.Contains(packet, "OTHER_EMPIRICAL_LAYER_MARKER") {
-		t.Fatalf("verification packet leaked unrelated empirical layer:\n%s", packet)
+	if strings.Contains(packet, "OTHER_EMPIRICAL_LAYER_MARKER") || strings.Contains(packet, "ALPHA_EMPIRICAL_OUTPUT_MARKER") {
+		t.Fatalf("verification packet must reference shared empirical evidence instead of embedding it:\n%s", packet)
 	}
-	if !strings.Contains(plan.Prompt, "OTHER_EMPIRICAL_LAYER_MARKER") {
-		t.Fatalf("complete empirical report must still be included alongside packets:\n%s", plan.Prompt)
+	shared := extractPromptBlock(t, plan.Prompt, "shared_evidence")
+	if !strings.Contains(shared, "OTHER_EMPIRICAL_LAYER_MARKER") || !strings.Contains(shared, "ALPHA_EMPIRICAL_OUTPUT_MARKER") {
+		t.Fatalf("shared_evidence missing empirical output:\n%s", shared)
 	}
 	if got := strings.Count(plan.Prompt, "OTHER_EMPIRICAL_LAYER_MARKER"); got != 1 {
 		t.Fatalf("unrelated empirical layer occurrences = %d, want 1", got)
 	}
-	if got := strings.Count(plan.Prompt, "ALPHA_EMPIRICAL_OUTPUT_MARKER"); got != 2 {
-		t.Fatalf("matching empirical layer occurrences = %d, want packet + full report = 2", got)
+	if got := strings.Count(plan.Prompt, "ALPHA_EMPIRICAL_OUTPUT_MARKER"); got != 1 {
+		t.Fatalf("matching empirical layer occurrences = %d, want 1", got)
 	}
 }
 

@@ -86,7 +86,7 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 	if !report.Passed {
 		t.Fatalf("expected offline suite PASS, got gate_failures=%v results=%+v", report.GateFailures, report.Results)
 	}
-	if report.TotalCases != 21 || report.PassedCases != 21 || report.FailedCases != 0 {
+	if report.TotalCases != 23 || report.PassedCases != 23 || report.FailedCases != 0 {
 		t.Fatalf("unexpected counts: total=%d passed=%d failed=%d", report.TotalCases, report.PassedCases, report.FailedCases)
 	}
 	if report.Recall != 1.0 || report.ExecProbeRecall != 1.0 || report.CleanZeroBlocking != 1.0 ||
@@ -110,7 +110,7 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
 		t.Fatalf("unmarshal report JSON failed: %v", err)
 	}
-	if !decoded.Passed || decoded.TotalCases != 21 {
+	if !decoded.Passed || decoded.TotalCases != 23 {
 		t.Fatalf("decoded JSON mismatch: %+v", decoded)
 	}
 }

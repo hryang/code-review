@@ -189,7 +189,7 @@ func TestBuildLeadPromptsIncludeHighValueAdvisoryQualityBar(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(round2, "<cr_empirical_test_run status=\"passed\">") {
+	if !strings.Contains(round2, `<cr_empirical_test_run id="emp_1" status="passed"`) {
 		t.Errorf("round2 prompt missing <cr_empirical_test_run> block:\n%s", round2)
 	}
 }

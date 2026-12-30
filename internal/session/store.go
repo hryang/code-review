@@ -26,38 +26,43 @@ var ErrSessionNotFound = errors.New("review session not found")
 
 // State is the full persisted Review Session ledger stored in session.json.
 type State struct {
-	SchemaVersion           int                           `json:"schema_version"`
-	SessionID               string                        `json:"session_id"`
-	SessionStatus           protocol.SessionStatus        `json:"session_status"`
-	ExitCode                int                           `json:"exit_code"`
-	Round                   int                           `json:"round"`
-	BaseRef                 string                        `json:"base_ref"`
-	BaseTreeSHA             string                        `json:"base_tree_sha"`
-	TreeSHA                 string                        `json:"tree_sha"`
-	RoundTreeSHAs           []string                      `json:"round_tree_shas"`
-	Round1NetLines          int                           `json:"round1_net_lines"`
-	Round1Files             []string                      `json:"round1_files,omitempty"`
-	FilesChangedAfterRound1 []string                      `json:"files_changed_after_round1,omitempty"`
-	CumulativeDeltaLines    int                           `json:"cumulative_delta_lines"`
-	FinalCheckDone          bool                          `json:"final_check_done"`
-	EmptyDiff               bool                          `json:"empty_diff"`
-	ResolvedSpecPath        string                        `json:"resolved_spec_path"`
-	ResolvedSpecPaths       []string                      `json:"resolved_spec_paths,omitempty"`
-	NoExecVerify            bool                          `json:"no_exec_verify"`
-	ResumeToken             string                        `json:"resume_token"`
-	RunnerConversations     []string                      `json:"runner_conversations,omitempty"`
-	EscalationReason        *string                       `json:"escalation_reason"`
-	Findings                []protocol.Finding            `json:"findings"`
-	SuppressedByPrecedent   []protocol.SuppressedFinding  `json:"suppressed_by_precedent"`
-	CandidatePrecedents     []protocol.CandidatePrecedent `json:"candidate_precedents"`
-	LensRuns                []protocol.LensRunSummary     `json:"lens_runs"`
-	Warnings                []protocol.Warning            `json:"warnings"`
-	SkippedFiles            []snapshot.SkippedFile        `json:"skipped_files"`
-	NextFindingSeq          int                           `json:"next_finding_seq"`
-	NextActionHint          string                        `json:"next_action_hint"`
-	CumulativeInputTokens   int64                         `json:"cumulative_input_tokens,omitempty"`
-	CreatedAt               time.Time                     `json:"created_at"`
-	UpdatedAt               time.Time                     `json:"updated_at"`
+	SchemaVersion                  int                           `json:"schema_version"`
+	SessionID                      string                        `json:"session_id"`
+	SessionStatus                  protocol.SessionStatus        `json:"session_status"`
+	ExitCode                       int                           `json:"exit_code"`
+	Round                          int                           `json:"round"`
+	BaseRef                        string                        `json:"base_ref"`
+	BaseTreeSHA                    string                        `json:"base_tree_sha"`
+	TreeSHA                        string                        `json:"tree_sha"`
+	RoundTreeSHAs                  []string                      `json:"round_tree_shas"`
+	Round1NetLines                 int                           `json:"round1_net_lines"`
+	Round1Files                    []string                      `json:"round1_files,omitempty"`
+	FilesChangedAfterRound1        []string                      `json:"files_changed_after_round1,omitempty"`
+	CumulativeDeltaLines           int                           `json:"cumulative_delta_lines"`
+	FinalCheckDone                 bool                          `json:"final_check_done"`
+	EmptyDiff                      bool                          `json:"empty_diff"`
+	ResolvedSpecPath               string                        `json:"resolved_spec_path"`
+	ResolvedSpecPaths              []string                      `json:"resolved_spec_paths,omitempty"`
+	NoExecVerify                   bool                          `json:"no_exec_verify"`
+	ResumeToken                    string                        `json:"resume_token"`
+	RunnerConversations            []string                      `json:"runner_conversations,omitempty"`
+	EscalationReason               *string                       `json:"escalation_reason"`
+	PendingEmpiricalFailure        bool                          `json:"pending_empirical_failure"`
+	EmpiricalFailureTargets        []string                      `json:"empirical_failure_targets,omitempty"`
+	PendingEmpiricalFailureStrikes int                           `json:"pending_empirical_failure_strikes,omitempty"`
+	Findings                       []protocol.Finding            `json:"findings"`
+	SuppressedByPrecedent          []protocol.SuppressedFinding  `json:"suppressed_by_precedent"`
+	CandidatePrecedents            []protocol.CandidatePrecedent `json:"candidate_precedents"`
+	LensRuns                       []protocol.LensRunSummary     `json:"lens_runs"`
+	Warnings                       []protocol.Warning            `json:"warnings"`
+	SkippedFiles                   []snapshot.SkippedFile        `json:"skipped_files"`
+	NextFindingSeq                 int                           `json:"next_finding_seq"`
+	NextActionHint                 string                        `json:"next_action_hint"`
+	CumulativeInputTokens          int64                         `json:"cumulative_input_tokens,omitempty"`
+	CumulativeOutputTokens         int64                         `json:"cumulative_output_tokens,omitempty"`
+	TokenBudgetResetInputs         int64                         `json:"token_budget_reset_input_tokens,omitempty"`
+	CreatedAt                      time.Time                     `json:"created_at"`
+	UpdatedAt                      time.Time                     `json:"updated_at"`
 }
 
 // Rel returns the RepoStateDir-relative path for the given session ID.
@@ -71,17 +76,46 @@ func Dir(root *statefs.RepoRoot, sessionID string) string {
 }
 
 // NewSessionID generates a sequential session ID in the form sess_YYYYMMDD_NN.
+// The sequence is shared across all worktrees of the repository so the same
+// session ID can never collide in the repository-level telemetry ledgers.
 func NewSessionID(root *statefs.RepoRoot, now time.Time) (string, error) {
 	if root == nil {
 		return "", errors.New("statefs repo root is required")
 	}
 	prefix := fmt.Sprintf("sess_%s_", now.UTC().Format("20060102"))
-	sessionsRel := root.WorktreeRel(sessionsDirName)
-	entries, err := root.ReadDir(sessionsRel)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("read sessions dir %s: %w", sessionsRel, err)
+	maxSeq, err := maxSessionSequenceInDir(root, root.WorktreeRel(sessionsDirName), prefix)
+	if err != nil {
+		return "", err
 	}
+	worktreesRel := "worktrees"
+	entries, err := root.ReadDir(worktreesRel)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("read worktrees dir %s: %w", worktreesRel, err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		sessionsRel := path.Join(worktreesRel, entry.Name(), sessionsDirName)
+		seq, seqErr := maxSessionSequenceInDir(root, sessionsRel, prefix)
+		if seqErr != nil {
+			return "", seqErr
+		}
+		if seq > maxSeq {
+			maxSeq = seq
+		}
+	}
+	return fmt.Sprintf("%s%02d", prefix, maxSeq+1), nil
+}
 
+func maxSessionSequenceInDir(root *statefs.RepoRoot, sessionsRel, prefix string) (int, error) {
+	entries, err := root.ReadDir(sessionsRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read sessions dir %s: %w", sessionsRel, err)
+	}
 	maxSeq := 0
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -91,13 +125,12 @@ func NewSessionID(root *statefs.RepoRoot, now time.Time) (string, error) {
 		if !strings.HasPrefix(name, prefix) {
 			continue
 		}
-		suffix := strings.TrimPrefix(name, prefix)
-		seq, parseErr := strconv.Atoi(suffix)
+		seq, parseErr := strconv.Atoi(strings.TrimPrefix(name, prefix))
 		if parseErr == nil && seq > maxSeq {
 			maxSeq = seq
 		}
 	}
-	return fmt.Sprintf("%s%02d", prefix, maxSeq+1), nil
+	return maxSeq, nil
 }
 
 // Save atomically persists state to worktrees/<wt-hash8>/sessions/<session-id>/session.json.
@@ -291,24 +324,27 @@ func ToEnvelope(state *State) protocol.SessionEnvelope {
 	}
 
 	return protocol.SessionEnvelope{
-		SchemaVersion:         state.SchemaVersion,
-		SessionID:             state.SessionID,
-		SessionStatus:         state.SessionStatus,
-		ExitCode:              state.ExitCode,
-		Round:                 state.Round,
-		BaseRef:               state.BaseRef,
-		TreeSHA:               state.TreeSHA,
-		EmptyDiff:             state.EmptyDiff,
-		ResolvedSpecPath:      state.ResolvedSpecPath,
-		ResolvedSpecPaths:     EffectiveResolvedSpecPaths(state.ResolvedSpecPath, state.ResolvedSpecPaths),
-		Counts:                ComputeCounts(findings),
-		EscalationReason:      state.EscalationReason,
-		Findings:              findings,
-		SuppressedByPrecedent: suppressed,
-		CandidatePrecedents:   candidates,
-		LensRuns:              lensRuns,
-		Warnings:              warnings,
-		NextActionHint:        state.NextActionHint,
+		SchemaVersion:                  state.SchemaVersion,
+		SessionID:                      state.SessionID,
+		SessionStatus:                  state.SessionStatus,
+		ExitCode:                       state.ExitCode,
+		Round:                          state.Round,
+		BaseRef:                        state.BaseRef,
+		TreeSHA:                        state.TreeSHA,
+		EmptyDiff:                      state.EmptyDiff,
+		ResolvedSpecPath:               state.ResolvedSpecPath,
+		ResolvedSpecPaths:              EffectiveResolvedSpecPaths(state.ResolvedSpecPath, state.ResolvedSpecPaths),
+		Counts:                         ComputeCounts(findings),
+		EscalationReason:               state.EscalationReason,
+		PendingEmpiricalFailure:        state.PendingEmpiricalFailure,
+		EmpiricalFailureTargets:        slices.Clone(state.EmpiricalFailureTargets),
+		PendingEmpiricalFailureStrikes: state.PendingEmpiricalFailureStrikes,
+		Findings:                       findings,
+		SuppressedByPrecedent:          suppressed,
+		CandidatePrecedents:            candidates,
+		LensRuns:                       lensRuns,
+		Warnings:                       warnings,
+		NextActionHint:                 state.NextActionHint,
 	}
 }
 
@@ -356,6 +392,16 @@ func isNewerState(candidate, current *State) bool {
 		return false
 	}
 	return candidate.SessionID > current.SessionID
+}
+
+// BudgetInputTokens returns the input token consumption since the last
+// session-level token budget uphold reset, while CumulativeInputTokens keeps
+// the full-session total used for outcomes.jsonl ledger equality.
+func (s *State) BudgetInputTokens() int64 {
+	if s == nil {
+		return 0
+	}
+	return max(0, s.CumulativeInputTokens-s.TokenBudgetResetInputs)
 }
 
 // RecordResumeToken sets the active ResumeToken and appends it to RunnerConversations if new.

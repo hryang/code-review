@@ -36,14 +36,19 @@ func TestNormalizeLeadOutputsPruneAnchoredSuppressedFindingsOnly(t *testing.T) {
 		},
 	}
 	normalizeRound1Output(&out1, precedents)
-	if len(out1.NewFindings) != 3 {
-		t.Fatalf("Round1 normalized findings = %+v, want 3 retained findings", out1.NewFindings)
+	if len(out1.NewFindings) != 2 {
+		t.Fatalf("Round1 normalized findings = %+v, want 2 retained findings (issue-atomic removal)", out1.NewFindings)
 	}
 	if out1.NewFindings[0].StartLine != 40 || out1.NewFindings[0].Lenses[0] != "standards" {
 		t.Fatalf("unanchored/other-line standards finding should remain: %+v", out1.NewFindings[0])
 	}
-	if out1.NewFindings[1].Lenses[0] != "correctness" || out1.NewFindings[2].Lenses[0] != "correctness" || len(out1.NewFindings[2].Lenses) != 1 {
-		t.Fatalf("non-suppressed or remaining lenses should be preserved: %+v", out1.NewFindings)
+	if out1.NewFindings[1].Lenses[0] != "correctness" || out1.NewFindings[1].StartLine != 10 {
+		t.Fatalf("non-suppressed correctness finding should be preserved: %+v", out1.NewFindings)
+	}
+	for i := range out1.NewFindings {
+		if out1.NewFindings[i].Title == "merged finding" || out1.NewFindings[i].Title == "path traversal" {
+			t.Fatalf("merged multi-lens finding matching exemption must be removed atomically: %+v", out1.NewFindings)
+		}
 	}
 
 	out2 := protocol.LeadRound2Output{
