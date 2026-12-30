@@ -272,14 +272,14 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 			"new_findings": []map[string]any{
 				{
 					"lenses": []string{"correctness"}, "severity": "blocking", "file": "pkg/b/loader.go",
-					"start_line": 5, "end_line": 9, "title": "ParseFlag contract inverted breaks IsEnabled",
-					"summary": "return semantics inverted", "evidence": "pkg/b/loader.go:7 calls ParseFlag",
+					"start_line": 5, "end_line": 10, "title": "ParseThreshold basis points break ShouldThrottle",
+					"summary": "unit changed from percent (0..100) to basis points (8000)", "evidence": "pkg/b/loader.go:7 calls ParseThreshold(80)",
 					"rule_or_spec_ref": "", "requires_verification": false, "verification_level": "none",
 				},
 				{
 					"lenses": []string{"architecture"}, "severity": "blocking", "file": "pkg/a/policy.go",
-					"start_line": 4, "end_line": 7, "title": "Duplicate architecture blocking for 1-hop return change",
-					"summary": "local one-hop implementation detail", "evidence": "pkg/a/policy.go:6 return v != \"on\"",
+					"start_line": 3, "end_line": 8, "title": "Duplicate architecture blocking for 1-hop unit change",
+					"summary": "local one-hop implementation detail", "evidence": "pkg/a/policy.go:6 return pct * 100",
 					"rule_or_spec_ref": "", "requires_verification": false, "verification_level": "none",
 				},
 			},
@@ -302,6 +302,35 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 	dupReport := eval.ScoreSuite([]eval.CaseResult{duplicate}, nil, eval.DefaultThresholds())
 	if dupReport.Passed || dupReport.CleanZeroBlocking == 1.0 {
 		t.Fatalf("duplicate architecture blocking must fail clean gate: %+v", dupReport)
+	}
+
+	// Alternate caller anchor (pkg/b/loader.go) also satisfies Stage D correctness handoff.
+	altFactory := func(_ *eval.Case, _ string) protocol.Runner {
+		sr := testutil.NewScriptedRunner()
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"}})
+		}
+		payload := map[string]any{
+			"new_findings": []map[string]any{
+				{
+					"lenses": []string{"correctness"}, "severity": "blocking", "file": "pkg/b/loader.go",
+					"start_line": 5, "end_line": 10, "title": "ParseThreshold basis points break ShouldThrottle",
+					"summary": "ShouldThrottle compares 0..100 against 8000", "evidence": "pkg/b/loader.go:7 calls ParseThreshold(80)",
+					"rule_or_spec_ref": "", "requires_verification": false, "verification_level": "none",
+				},
+			},
+			"suppressed_by_precedent": []any{},
+		}
+		raw, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			panic(marshalErr)
+		}
+		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: raw}})
+		return sr
+	}
+	altRes := eval.RunCase(t.Context(), &archProbe, altFactory)
+	if !altRes.Passed {
+		t.Fatalf("alt_file caller correctness finding should pass Stage D probe: reasons=%v", altRes.FailureReasons)
 	}
 }
 

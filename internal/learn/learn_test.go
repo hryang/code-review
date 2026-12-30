@@ -478,3 +478,18 @@ func TestLearnRunPassesEphemeralFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildDistillPromptMapsExemptionsToJudgmentRule(t *testing.T) {
+	prompt, err := BuildDistillPrompt([]PRRecord{{Number: 214, Title: "SQL exemption"}}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildDistillPrompt: %v", err)
+	}
+	for _, want := range []string{
+		`any scoped review exemption (kind="exemption"`,
+		`For kind="exemption", state the agreed scoped exception clearly`,
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("distill prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}

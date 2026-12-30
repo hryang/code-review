@@ -7,7 +7,7 @@ description: "Empirical adversarial verification review (derived from backnotpro
 
 Try to break the change inside the disposable, network-isolated temporary snapshot worktree. A finding survives only when a real run proves it. Report the findings; do not apply fixes to the user's real repository.
 
-This lens runs in headless mode inside an isolated temporary worktree copy. Read the companion `principle-prove-it-works/SKILL.md` in the read-only mounted lens asset directory and enforce its anti-proxy rules. Do not ask questions and do not delegate to nested reviewers.
+This lens runs in headless mode inside an isolated temporary worktree copy. Enforce the companion `principle-prove-it-works` anti-proxy rules already inlined in the companion principles section below (do NOT call `Read` to re-read `principle-prove-it-works/SKILL.md` when already inlined). Do not ask questions and do not delegate to nested reviewers.
 
 ## Frame
 

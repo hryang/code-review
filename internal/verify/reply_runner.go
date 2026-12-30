@@ -125,7 +125,7 @@ func isCommentOnlyTestLine(normPath, content string) bool {
 		return true
 	}
 	switch strings.ToLower(path.Ext(normPath)) {
-	case ".py", ".rb", ".sh", ".bash", ".zsh":
+	case extPython, ".rb", ".sh", ".bash", ".zsh":
 		return strings.HasPrefix(trimmed, "#")
 	default:
 		// Do not treat "#" as a comment here because Rust attributes (#[test]) start with "#".

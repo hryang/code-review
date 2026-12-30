@@ -254,7 +254,7 @@ func BuildProjectTrustBoundary(repoRoot string, docs *memory.CanonicalDocs) stri
 	}
 
 	lower := strings.ToLower(corpus.String())
-	hasCmdDir := dirExists(filepath.Join(root, "cmd"))
+	hasCmdDir := len(docSources) > 0 && dirExists(filepath.Join(root, "cmd"))
 
 	isCLI := hasCmdDir || containsAny(lower, "cli", "command-line", "command line", "subcommand", "terminal")
 	isWeb := containsAny(lower, "http server", "web service", "web server", "rest api", "graphql", "grpc", "multi-tenant", "public endpoint", "listenandserve")
@@ -686,6 +686,7 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 		writeStringList(b, "linter_configs", ctx.LinterConfigs)
 		b.WriteString("rule: Repository canonical docs and active Precedents override generic baselines. Skip style/formatting issues enforced by the listed linter_configs.\n")
 		writePrecedentsSection(b, ctx.MatchedPrecedents, "")
+		writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, true, true)
 
 	case lensIDArchitecture:
 		signals := ctx.Architecture.Signals
@@ -712,11 +713,13 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 		if len(ctx.Architecture.UnchangedADRs) > 0 {
 			b.WriteString("rule: Unchanged ADR trade-off immunity: an unchanged ADR that explicitly chooses a trade-off within its stated envelope is binding authority; do NOT report inherent downsides of that declared trade-off as findings.\n")
 		}
+		writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, true, true)
 
 	case "correctness":
 		writeCommitLogSection(b, ctx.CommitLog)
 		writePrecedentsSection(b, ctx.MatchedPrecedents, protocol.PrecedentKindRule)
-		b.WriteString("note: Companion checklist.md (when present) is mounted read-only via --add-dir.\n")
+		writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, false, true)
+		b.WriteString("note: Companion checklist.md (when present) is mounted read-only via --add-dir; when <cr_context_pack complete=\"true\"> or <cr_shard_context complete=\"true\"> is present, apply SKILL.md directly without calling Read on checklist.md.\n")
 
 	case "simplification":
 		writeStringList(b, "focus_ranges", ctx.DiffManifest.FocusRanges)
@@ -734,6 +737,7 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 		writeStringList(b, "sensitive_files", sensitiveFiles)
 		writeDepHighlights(b, &ctx.DiffManifest)
 		writePrecedentsSection(b, ctx.MatchedPrecedents, protocol.PrecedentKindExemption)
+		writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, true, false)
 		b.WriteString("rule: Report blocking findings only with a concrete Untrusted Source -> unescaped -> Sensitive Sink reachable dataflow or hardcoded secret.\n")
 		b.WriteString("note: Security references/ directory (when present) is mounted read-only via --add-dir.\n")
 
@@ -743,13 +747,33 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 			writeStringList(b, "spec_paths", ctx.SpecPaths)
 		}
 		writePrecedentsSection(b, ctx.MatchedPrecedents, protocol.PrecedentKindRule)
+		writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, false, true)
 
 	default:
 		writeStringList(b, "canonical_docs", ctx.CanonicalDocs.All())
 		writeCommitLogSection(b, ctx.CommitLog)
 		writePrecedentsSection(b, ctx.MatchedPrecedents, "")
+		writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, true, true)
 	}
 	b.WriteString("</cr_knowledge_pack>\n")
+}
+
+func hasPrecedentOfKind(precedents []memory.Precedent, kind protocol.PrecedentKind) bool {
+	for i := range precedents {
+		if precedents[i].Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func writePrecedentGuidanceRules(b *strings.Builder, precedents []memory.Precedent, emitExemption, emitRule bool) {
+	if emitExemption && hasPrecedentOfKind(precedents, protocol.PrecedentKindExemption) {
+		b.WriteString("rule: Exemption auditability: active kind=exemption precedents are arbitrated and logged by Lead Reviewer — do NOT silently omit a candidate solely because an exemption precedent matches; still emit the candidate bullet (citing Rule: Precedent <id>) so Lead Reviewer can verify scope/body alignment and record suppressed_by_precedent.\n")
+	}
+	if emitRule && hasPrecedentOfKind(precedents, protocol.PrecedentKindRule) {
+		b.WriteString("rule: Rule precedent operational scope: enforce a kind=rule precedent ONLY on functions/types that directly perform the regulated operation (e.g., batch/memory caps on batch accumulators or writers taking item collections, never on stateless SQL/string formatters; process-group flags on command-spawn sites). Never raise speculative rule-precedent findings on unrelated helpers merely sharing the directory glob.\n")
+	}
 }
 
 // WriteCompanionPrinciples renders mandatory companion principle SKILL.md bodies
@@ -1343,7 +1367,8 @@ func writeArchitectureOutputContract(b *strings.Builder) {
 	b.WriteString("\n[ARCHITECTURE OUTPUT CONTRACT — STAGE D CROSS-BOUNDARY COMPACT]\n")
 	b.WriteString("- Report exactly one root cause per finding; NEVER combine multiple issues into a single (A)(B) compound entry.\n")
 	b.WriteString("- Keep each title <= 80 characters, each falsification chain <= 3 steps (Trigger -> State Trace -> Broken Invariant), and each fix direction <= 2 sentences.\n")
-	b.WriteString("- Stage D scope: report only (1) dependency topology across >= 2 packages, (2) T0 design/spec <-> T1 implementation contract mismatches, and (3) cross-round persistent state lifecycle evolution.\n")
+	b.WriteString("- Stage D scope: report only (1) dependency topology across >= 2 packages (package import-graph defects: cycles, layer inversions, forbidden cross-layer imports — NEVER T1 <-> T1 1-hop function return-value, boolean, or unit/scale mismatches across an unchanged valid import direction when no T0 doc/ADR/spec or persistent state schema is violated; P4 swallowed root-cause errors that discard an underlying error without wrapping remain valid P4 architectural defects), (2) T0 design/spec <-> T1 implementation contract mismatches, and (3) cross-round persistent state lifecycle evolution.\n")
+	b.WriteString("- For a localized T1 <-> T1 1-hop caller/callee mismatch across a valid unchanged import edge, output `No architectural issues found.` (owned by `correctness` via whole-repo R1; P4 swallowed root-cause errors remain valid P4 architectural defects).\n")
 	b.WriteString("- Every finding MUST declare the module or document boundary crossed (for example `Boundary: <module or doc boundary>`); a finding with no crossed boundary is outside architecture scope.\n")
 	b.WriteString("- Localized implementation-level defects are owned by `correctness` (with whole-repo R1); do NOT report them here and do NOT emit handoff placeholders.\n")
 	b.WriteString("- Report non-dominated architectural trade-offs in a separate `trade-off escalation` channel with pros/cons; NEVER mark them blocking.\n")

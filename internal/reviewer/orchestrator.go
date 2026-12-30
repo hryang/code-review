@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/ctxpack"
 	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/memory"
@@ -54,6 +55,7 @@ type VerificationRequest struct {
 	BaseRef        string
 	TreeSHA        string
 	NetDiff        string
+	ContextPack    string
 	PatchPath      string
 	ChangedFiles   []string
 	SpecPaths      []string
@@ -1762,6 +1764,18 @@ func (o *Orchestrator) executeVerificationLens(
 		}
 	}
 
+	const maxVerifyContextPackBytes = 48 * 1024
+	contextPack := ""
+	switch {
+	case len(prep.shards) == 1 && prep.shards[0].Pack != nil && len(prep.shards[0].Pack.Body) <= maxVerifyContextPackBytes:
+		contextPack = prep.shards[0].Pack.Body
+	case req.NetDiff != "" && len(req.NetDiff) <= maxVerifyContextPackBytes && prep.repoCtx.SnapshotFS != nil:
+		pack := ctxpack.Compile(prep.repoCtx.SnapshotFS, req.NetDiff, maxVerifyContextPackBytes)
+		if len(pack.Body) <= maxVerifyContextPackBytes {
+			contextPack = pack.Body
+		}
+	}
+
 	start := o.now()
 	outcome, runErr := o.verificationRunner.RunVerification(ctx, &VerificationRequest{
 		RepoRoot:       prep.repoRoot,
@@ -1769,6 +1783,7 @@ func (o *Orchestrator) executeVerificationLens(
 		BaseRef:        req.BaseRef,
 		TreeSHA:        req.TreeSHA,
 		NetDiff:        req.NetDiff,
+		ContextPack:    contextPack,
 		PatchPath:      prep.repoCtx.PatchPath,
 		ChangedFiles:   req.ChangedFiles,
 		SpecPaths:      prep.specDisc.Paths,
@@ -1935,6 +1950,22 @@ func (o *Orchestrator) executeNativeCmdLens(
 	}
 }
 
+func shouldDisableSkillLensTools(l *lens.ResolvedLens, repoCtx *RepoContextSummary) bool {
+	if l == nil || l.ResolvedSource != protocol.LensResolvedVendored {
+		return false
+	}
+	switch l.ID {
+	case lensIDSimplification:
+		return true
+	case lensIDSpec:
+		return specPromptComplete(repoCtx)
+	case lensIDStandards:
+		return repoCtx != nil && repoCtx.ShardPack != nil && repoCtx.ShardPack.Complete && len(repoCtx.CanonicalDocs.All()) == 0
+	default:
+		return false
+	}
+}
+
 func (o *Orchestrator) executeSkillLens(
 	ctx context.Context,
 	req *protocol.Round1Request,
@@ -1961,7 +1992,11 @@ func (o *Orchestrator) executeSkillLens(
 		return o.recordLensFailure(prep, req.SessionID, l, runnerName, 0, int64(len(prompt)), lensMaxTurns(l, repoCtx), repoCtx, protocol.TokenUsage{}, err)
 	}
 
+	disableTools := shouldDisableSkillLensTools(l, repoCtx)
 	maxTurns := lensMaxTurns(l, repoCtx)
+	if disableTools {
+		maxTurns = 0
+	}
 	timeoutRetryBlock := ""
 	if l.ID == lensIDArchitecture {
 		timeoutRetryBlock = archTimeoutZeroToolRetryBlock
@@ -1984,7 +2019,7 @@ func (o *Orchestrator) executeSkillLens(
 		maxTurns:            maxTurns,
 		timeout:             timeout,
 		effort:              lensReasoningEffort(l, repoCtx, prep.simplificationEnabled),
-		disableTools:        l.ID == lensIDSimplification && l.ResolvedSource == protocol.LensResolvedVendored,
+		disableTools:        disableTools,
 		ephemeral:           !prep.cfg.Session.KeepRunnerSessions,
 		allowTimeoutRetry:   true,
 		allowMaxTurnsRetry:  true,

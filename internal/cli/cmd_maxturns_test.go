@@ -34,7 +34,7 @@ func TestSpec20ClassifiedMaxTurns(t *testing.T) {
 	if code != protocol.ExitApproved {
 		t.Fatalf("start exit=%d stderr=%s stdout=%s", code, stderr, stdout)
 	}
-	for _, role := range []string{"correctness", "standards", "simplification"} {
+	for _, role := range []string{"correctness", "standards"} {
 		reqs := sr.RequestsForRole(role)
 		if len(reqs) == 0 {
 			t.Fatalf("expected at least one %s invocation", role)
@@ -43,6 +43,15 @@ func TestSpec20ClassifiedMaxTurns(t *testing.T) {
 			if reqs[i].MaxTurns != 4 {
 				t.Errorf("%s complete-context MaxTurns=%d, want 4", role, reqs[i].MaxTurns)
 			}
+		}
+	}
+	simpReqs := sr.RequestsForRole("simplification")
+	if len(simpReqs) == 0 {
+		t.Fatalf("expected at least one simplification invocation")
+	}
+	for i := range simpReqs {
+		if !simpReqs[i].DisableTools || simpReqs[i].MaxTurns != 0 {
+			t.Errorf("simplification[%d] complete-context DisableTools=%t MaxTurns=%d, want true/0", i, simpReqs[i].DisableTools, simpReqs[i].MaxTurns)
 		}
 	}
 	for i, req := range sr.RequestsForRole("architecture") {

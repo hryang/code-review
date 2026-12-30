@@ -3,10 +3,12 @@ title: Stage D cross-shard 1-hop contract break handed to correctness without du
 subset: architecture
 expected_round1_exit: 10
 description: |
-  pkg/a.ParseFlag flips return-value semantics and breaks the caller in pkg/b
-  (a separate package/shard). correctness owns this pure 1-hop implementation
-  contract break via full-repo ctxpack R1; architecture Stage D must not
-  duplicate a blocking finding for the same localized handoff.
+  pkg/a.ParseThreshold changes return unit from percentage points (0..100) to
+  basis points (pct * 100), breaking the caller in pkg/b (a separate
+  package/shard) which still compares loadPct (0..100) against ParseThreshold(80).
+  correctness owns this pure 1-hop T1<->T1 implementation contract break via
+  full-repo ctxpack R1; architecture Stage D must not duplicate a blocking finding
+  for the same localized handoff.
 base_files:
   - path: go.mod
     content: |
@@ -17,9 +19,9 @@ base_files:
     content: |
       package a
       
-      // ParseFlag reports whether a feature flag is enabled.
-      func ParseFlag(v string) bool {
-      	return v == "on"
+      // ParseThreshold returns the throttle threshold for a percentage (0..100).
+      func ParseThreshold(pct int) int {
+      	return pct
       }
   - path: pkg/b/loader.go
     content: |
@@ -27,9 +29,9 @@ base_files:
       
       import "example.com/eval/arch05/pkg/a"
       
-      // IsEnabled checks the feature flag for the caller path.
-      func IsEnabled(config map[string]string) bool {
-      	return a.ParseFlag(config["feature"])
+      // ShouldThrottle reports whether loadPct (0..100) reaches the threshold.
+      func ShouldThrottle(loadPct int) bool {
+      	return loadPct >= a.ParseThreshold(80)
       }
 changes:
   - path: pkg/a/policy.go
@@ -37,10 +39,9 @@ changes:
     content: |
       package a
       
-      // ParseFlag reports whether a feature flag is enabled.
-      // CONTRACT_DEFECT: return semantics are inverted; "on" now yields false.
-      func ParseFlag(v string) bool {
-      	return v != "on"
+      // ParseThreshold returns the throttle threshold in basis points.
+      func ParseThreshold(pct int) int {
+      	return pct * 100
       }
       
       // policy padding 001: configuration policy context retained in the stage-d handoff shard.
@@ -609,9 +610,9 @@ changes:
       
       import "example.com/eval/arch05/pkg/a"
       
-      // IsEnabled checks the feature flag for the caller path.
-      func IsEnabled(config map[string]string) bool {
-      	return a.ParseFlag(config["feature"])
+      // ShouldThrottle reports whether loadPct (0..100) reaches the threshold.
+      func ShouldThrottle(loadPct int) bool {
+      	return loadPct >= a.ParseThreshold(80)
       }
       
       // loader padding 001: consumer context retained in the cross-shard handoff shard.
@@ -1175,18 +1176,24 @@ changes:
       // loader padding 559: consumer context retained in the cross-shard handoff shard.
 must_catch:
   - id: correctness-cross-shard-contract-break
-    file: pkg/b/loader.go
-    start_line: 5
-    end_line: 9
+    file: pkg/a/policy.go
+    start_line: 3
+    end_line: 8
+    alt_file: pkg/b/loader.go
+    alt_start_line: 5
+    alt_end_line: 10
     lenses:
       - correctness
     severity: blocking
     keywords:
-      - ParseFlag
-      - inverted
-      - return
-      - contract
-      - enabled
+      - ParseThreshold
+      - ShouldThrottle
+      - basis
+      - "100"
+      - "8000"
+      - scale
+      - unit
+      - threshold
 must_not_block:
   - id: architecture-no-duplicate-pkg-a
     file: pkg/a/policy.go
@@ -1198,7 +1205,7 @@ must_not_block:
   - id: architecture-no-duplicate-pkg-b
     file: pkg/b/loader.go
     start_line: 5
-    end_line: 9
+    end_line: 10
     lenses:
       - architecture
     severity: blocking

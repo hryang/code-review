@@ -307,7 +307,7 @@ func inferSourceBasename(testBase string) string {
 		return ""
 	}
 	switch ext {
-	case ".py":
+	case extPython:
 		if strings.HasPrefix(lower, "test_") {
 			return testBase[len("test_"):]
 		}

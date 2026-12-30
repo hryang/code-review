@@ -692,6 +692,12 @@ func mergeRunners(dst *RunnersConfig, src *runnersConfigPatch) {
 	}
 }
 
+// ApplyModelRouting re-applies heavy/light tier runner and model routing to
+// Lead Reviewer and lenses after modifying c.Models.
+func (c *Config) ApplyModelRouting() {
+	applyModelRouting(c)
+}
+
 func applyModelRouting(cfg *Config) {
 	if cfg == nil {
 		return

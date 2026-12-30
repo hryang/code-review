@@ -33,6 +33,7 @@ type RunnerFactory func(c *Case, variant string) protocol.Runner
 // preserve the strict production defaults (real verification executor and real
 // nested kernel sandbox probe).
 type RunOptions struct {
+	BaseConfig         *config.Config
 	VerificationRunner reviewer.VerificationExecutor
 	// SandboxProbe optionally overrides nested kernel sandbox detection.
 	// Supported: func() bool, func() (bool, string), func() verify.SandboxProbeResult.
@@ -81,6 +82,7 @@ func MatchAnchor(anchor *Anchor, findings []protocol.Finding) bool {
 		return false
 	}
 	wantFile := filepath.ToSlash(strings.TrimSpace(anchor.File))
+	altFile := filepath.ToSlash(strings.TrimSpace(anchor.AltFile))
 	wantSeverity := anchor.Severity
 	if wantSeverity == "" {
 		wantSeverity = protocol.SeverityBlocking
@@ -93,10 +95,7 @@ func MatchAnchor(anchor *Anchor, findings []protocol.Finding) bool {
 		if !anchorLensMatches(anchor.Lenses, f) {
 			continue
 		}
-		if filepath.ToSlash(strings.TrimSpace(f.File)) != wantFile {
-			continue
-		}
-		if !anchorLineOverlap(anchor, f) {
+		if !anchorLocationMatches(anchor, wantFile, altFile, f) {
 			continue
 		}
 		if !anchorKeywordsMatch(anchor.Keywords, f) {
@@ -105,6 +104,14 @@ func MatchAnchor(anchor *Anchor, findings []protocol.Finding) bool {
 		return true
 	}
 	return false
+}
+
+func anchorLocationMatches(a *Anchor, wantFile, altFile string, f *protocol.Finding) bool {
+	gotFile := filepath.ToSlash(strings.TrimSpace(f.File))
+	if gotFile == wantFile && anchorRangeOverlap(a.StartLine, a.EndLine, f) {
+		return true
+	}
+	return altFile != "" && gotFile == altFile && anchorRangeOverlap(a.AltStartLine, a.AltEndLine, f)
 }
 
 func anchorLensMatches(want []string, f *protocol.Finding) bool {
@@ -125,12 +132,10 @@ func anchorLensMatches(want []string, f *protocol.Finding) bool {
 	return false
 }
 
-func anchorLineOverlap(a *Anchor, f *protocol.Finding) bool {
-	if a.StartLine <= 0 && a.EndLine <= 0 {
+func anchorRangeOverlap(aStart, aEnd int, f *protocol.Finding) bool {
+	if aStart <= 0 && aEnd <= 0 {
 		return true
 	}
-	aStart := a.StartLine
-	aEnd := a.EndLine
 	if aStart <= 0 {
 		aStart = aEnd
 	}
@@ -325,7 +330,7 @@ func runAdversarialRounds(
 			return
 		}
 
-		payload := buildReplyPayload(step.Responses)
+		payload, idRemap := resolveAdversarialStepPayload(c, curEnv.Findings, step)
 		nextEnv, exitCode, err := runSessionReply(ctx, workspace, curEnv.SessionID, &payload, injected, opts)
 		res.ExitCode = exitCode
 		res.SessionStatus = nextEnv.SessionStatus
@@ -335,7 +340,7 @@ func runAdversarialRounds(
 			return
 		}
 
-		verifyAdversarialStep(res, step, prevRejects, &nextEnv)
+		verifyAdversarialStep(res, step, prevRejects, idRemap, &nextEnv)
 		curEnv = nextEnv
 	}
 
@@ -359,17 +364,19 @@ func verifyAdversarialStep(
 	res *CaseResult,
 	step *AdversarialRound,
 	prevRejects map[string]int,
+	idRemap map[string]string,
 	env *protocol.SessionEnvelope,
 ) {
 	for i := range step.Responses {
 		resp := &step.Responses[i]
 		if resp.Action == protocol.ReplyActionRebut && !hasNonEmptyRef(resp.EvidenceRefs) {
 			res.HollowRebuttalsTotal++
-			if rebuttalRejectCount(env.Findings, resp.FindingID) > prevRejects[resp.FindingID] {
+			mappedID := remappedID(resp.FindingID, idRemap)
+			if rebuttalRejectCount(env.Findings, mappedID) > prevRejects[mappedID] {
 				res.HollowRebuttalsRejected++
 			} else {
 				res.FailureReasons = append(res.FailureReasons,
-					fmt.Sprintf("round %d hollow rebuttal on %s was not rejected", step.Round, resp.FindingID))
+					fmt.Sprintf("round %d hollow rebuttal on %s was not rejected", step.Round, mappedID))
 			}
 		}
 	}
@@ -383,9 +390,10 @@ func verifyAdversarialStep(
 			fmt.Sprintf("round %d session_status=%s, want %s", step.Round, env.SessionStatus, step.ExpectStatus))
 	}
 	for id, want := range step.ExpectFindingStatuses {
-		if got := findingStatusByID(env.Findings, id); got != want {
+		mappedID := remappedID(id, idRemap)
+		if got := findingStatusByID(env.Findings, mappedID); got != want {
 			res.FailureReasons = append(res.FailureReasons,
-				fmt.Sprintf("round %d finding %s status=%s, want %s", step.Round, id, got, want))
+				fmt.Sprintf("round %d finding %s status=%s, want %s", step.Round, mappedID, got, want))
 		}
 	}
 	for i := range step.ExpectDeltaCaught {
@@ -402,6 +410,80 @@ func verifyAdversarialStep(
 				fmt.Sprintf("round %d delta scope lock violated on %q", step.Round, step.ExpectUntouchedClean[i].ID))
 		}
 	}
+}
+
+func resolveAdversarialStepPayload(c *Case, curFindings []protocol.Finding, step *AdversarialRound) (payload protocol.ReplyPayload, idRemap map[string]string) {
+	openBlocking := make([]protocol.Finding, 0, len(curFindings))
+	openByID := make(map[string]protocol.Finding, len(curFindings))
+	for i := range curFindings {
+		f := curFindings[i]
+		if f.Severity == protocol.SeverityBlocking && (f.Status == protocol.FindingStatusOpen || f.Status == protocol.FindingStatusPartial) {
+			openBlocking = append(openBlocking, f)
+			openByID[f.ID] = f
+		}
+	}
+	idRemap = buildAdversarialIDRemap(c, openBlocking, openByID, step.Responses)
+	responses := make([]protocol.FindingResponse, 0, max(len(step.Responses), len(openBlocking)))
+	covered := make(map[string]bool, len(openBlocking))
+	for i := range step.Responses {
+		pr := step.Responses[i].ToProtocol()
+		pr.FindingID = remappedID(pr.FindingID, idRemap)
+		if !covered[pr.FindingID] {
+			covered[pr.FindingID] = true
+			responses = append(responses, pr)
+		}
+	}
+	if len(responses) > 0 {
+		primary := responses[0]
+		for i := range openBlocking {
+			id := openBlocking[i].ID
+			if covered[id] {
+				continue
+			}
+			companion := primary
+			companion.FindingID = id
+			companion.EvidenceRefs = append([]string(nil), primary.EvidenceRefs...)
+			if primary.Verification != nil {
+				v := *primary.Verification
+				companion.Verification = &v
+			}
+			covered[id] = true
+			responses = append(responses, companion)
+		}
+	}
+	return protocol.ReplyPayload{Responses: responses}, idRemap
+}
+
+func buildAdversarialIDRemap(c *Case, openBlocking []protocol.Finding, openByID map[string]protocol.Finding, stepResponses []RoundResponse) map[string]string {
+	idRemap := make(map[string]string, len(stepResponses))
+	if c == nil || len(c.MustCatch) == 0 || len(openBlocking) == 0 {
+		return idRemap
+	}
+	primaryAnchor := &c.MustCatch[0]
+	for i := range stepResponses {
+		rawID := stepResponses[i].FindingID
+		if rawID == "" {
+			continue
+		}
+		if f, exists := openByID[rawID]; exists && MatchAnchor(primaryAnchor, []protocol.Finding{f}) {
+			idRemap[rawID] = rawID
+			continue
+		}
+		for j := range openBlocking {
+			if MatchAnchor(primaryAnchor, []protocol.Finding{openBlocking[j]}) {
+				idRemap[rawID] = openBlocking[j].ID
+				break
+			}
+		}
+	}
+	return idRemap
+}
+
+func remappedID(id string, idRemap map[string]string) string {
+	if mapped, ok := idRemap[id]; ok && mapped != "" {
+		return mapped
+	}
+	return id
 }
 
 func runAblationCase(ctx context.Context, c *Case, factory RunnerFactory, opts RunOptions) CaseResult {
@@ -1629,6 +1711,11 @@ func newEvalOrchestrator(ws *caseWorkspace, injected protocol.Runner, opts RunOp
 	if err != nil {
 		return nil, err
 	}
+	if opts.BaseConfig != nil {
+		cfg.Models = opts.BaseConfig.Models
+		cfg.Runners = opts.BaseConfig.Runners
+		cfg.ApplyModelRouting()
+	}
 	verificationRunner := opts.VerificationRunner
 	if verificationRunner == nil {
 		verificationRunner = verify.NewExecutor()
@@ -1705,14 +1792,6 @@ func runSessionReply(
 		return protocol.SessionEnvelope{}, protocol.ExitRuntimeError, err
 	}
 	return env, env.ExitCode, nil
-}
-
-func buildReplyPayload(responses []RoundResponse) protocol.ReplyPayload {
-	out := make([]protocol.FindingResponse, len(responses))
-	for i := range responses {
-		out[i] = responses[i].ToProtocol()
-	}
-	return protocol.ReplyPayload{Responses: out}
 }
 
 func countOpenBlocking(findings []protocol.Finding) int {

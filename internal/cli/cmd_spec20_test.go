@@ -78,8 +78,8 @@ func TestSpec20SpecDocsInlineMaxTurnsAndOmission(t *testing.T) {
 			t.Fatalf("spec calls=%d, want 1", len(specReqs))
 		}
 		req := specReqs[0]
-		if req.MaxTurns != 4 {
-			t.Errorf("spec MaxTurns=%d, want 4", req.MaxTurns)
+		if !req.DisableTools || req.MaxTurns != 0 {
+			t.Errorf("spec DisableTools=%t MaxTurns=%d, want true/0", req.DisableTools, req.MaxTurns)
 		}
 		for _, want := range []string{`<cr_spec_docs complete="true">`, "SENTINEL_SPEC_CONTENT", "return 2", "\u4e0a\u4e0b\u6587\u5df2\u5b8c\u6574"} {
 			if !strings.Contains(req.Prompt, want) {

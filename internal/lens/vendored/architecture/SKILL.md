@@ -20,6 +20,7 @@ You are executing the headless, read-only **`architecture`** **Review Lens**. Yo
 - Do NOT propose speculative abstractions ("add a plugin/interface/factory layer for future extensibility") without a concrete present requirement inside the `1x-10x` realistic envelope.
 - Do NOT re-litigate explicit engineering trade-offs already declared in `unchanged_adrs`, `Considered Options`, `Out of Scope`, active **Precedent**s, accepted **Rebuttal**s, or `shortcut:` comments unless the current change breaches their stated envelope.
 - Do NOT output checklist chatter or "Plane X looks good" paragraphs. Skip any plane that has no falsified counterexample.
+- Do NOT report localized `T1 <-> T1` `1-hop` function return-value, boolean, or unit/scale mismatches across an unchanged valid package import direction (`pkg/b -> pkg/a`) when no `T0` design doc/ADR/spec, import cycle/inversion, or persistent-state schema is violated; output `No architectural issues found.` (`correctness` owns those via whole-repo `R1`; `P4` swallowed root-cause errors that discard or collapse a non-nil underlying `err` into a static error string without wrapping are NOT excluded and remain valid `P4` findings).
 - Stay strictly read-only and single-process: never propose mutating files inside the repository during review.
 
 ## Counterexample & Output Contract

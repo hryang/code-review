@@ -87,7 +87,10 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 
 	results := make([]eval.CaseResult, 0, len(cases))
 	preflightResult := setup.sandboxResult
-	runOpts := eval.RunOptions{SandboxProbe: func() verify.SandboxProbeResult { return preflightResult }}
+	runOpts := eval.RunOptions{
+		BaseConfig:   setup.cfg,
+		SandboxProbe: func() verify.SandboxProbeResult { return preflightResult },
+	}
 	if deps != nil {
 		runOpts.VerificationRunner = deps.VerificationRunner
 	}
@@ -157,6 +160,7 @@ type evalRunSetup struct {
 	sandboxResult  verify.SandboxProbeResult
 	factory        eval.RunnerFactory
 	baselineReport *eval.SuiteReport
+	cfg            *config.Config
 }
 
 func prepareEvalRunSetup(
@@ -190,7 +194,7 @@ func prepareEvalRunSetup(
 		_, _ = fmt.Fprintf(stderr, "eval: %v\n", err)
 		return evalRunSetup{}, false
 	}
-	return evalRunSetup{sandboxResult: sandboxResult, factory: factory, baselineReport: baselineReport}, true
+	return evalRunSetup{sandboxResult: sandboxResult, factory: factory, baselineReport: baselineReport, cfg: cfg}, true
 }
 
 func resolveEvalDir(explicit string, deps *Dependencies) (string, error) {

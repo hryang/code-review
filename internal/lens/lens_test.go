@@ -559,6 +559,9 @@ func TestResolveAllPopulatesCompanionSkillsRegression(t *testing.T) {
 			t.Errorf("lens %q CompanionSkills = %+v, want single non-empty %q", lensID, l.CompanionSkills, wantName)
 		}
 	}
+	if len(byID["correctness"].CompanionSkills) != 0 {
+		t.Errorf("correctness CompanionSkills = %+v, want empty (checklist.md must not be auto-inlined)", byID["correctness"].CompanionSkills)
+	}
 
 	// External skill resolution must also populate CompanionSkills from CompanionDirs.
 	repoRoot := t.TempDir()

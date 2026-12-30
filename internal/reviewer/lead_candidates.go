@@ -123,6 +123,12 @@ func (p *entryParser) consumeHeadingOrBullet(raw, trimmed string) bool {
 	if m == nil {
 		return false
 	}
+	bulletBody := strings.TrimSpace(m[2])
+	if isContainerHeadingBullet(bulletBody) {
+		p.flush()
+		p.heading = cleanSectionLabel(bulletBody)
+		return true
+	}
 	indent := len(strings.ReplaceAll(m[1], "\t", "    "))
 	if keyValueLineRE.MatchString(strings.TrimSpace(raw)) {
 		if p.current == nil {
@@ -162,6 +168,23 @@ func (p *entryParser) flush() {
 	}
 	p.entries = append(p.entries, *p.current)
 	p.current = nil
+}
+
+func isContainerHeadingBullet(bulletBody string) bool {
+	if bulletBody == "" || keyValueLineRE.MatchString(bulletBody) || len(findPathAnchors(bulletBody)) > 0 {
+		return false
+	}
+	switch cleanSectionLabel(bulletBody) {
+	case "findings", "issues", "verified findings":
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanSectionLabel(raw string) string {
+	cleaned := strings.Trim(strings.TrimSpace(raw), "*_ \t:")
+	return strings.ToLower(strings.Join(strings.Fields(cleaned), " "))
 }
 
 func extractMarkdownEntries(report string) []markdownEntry {

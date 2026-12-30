@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ const (
 	defaultRoleName  = "verification"
 	envStatusPrefix  = "verification_status:"
 	envUnavailMarker = "env_unavailable"
+	extPython        = ".py"
 )
 
 var _ reviewer.VerificationExecutor = (*Executor)(nil)
@@ -48,12 +50,6 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 		round = e.Round
 	}
 
-	tmpDir, cleanup, err := MaterializeTree(ctx, req.RepoRoot, req.SessionID, round, req.TreeSHA)
-	if err != nil {
-		return reviewer.VerificationOutcome{}, fmt.Errorf("materialize verification sandbox: %w", err)
-	}
-	defer cleanup()
-
 	ruleRefs := make([]string, 0, len(req.RulePrecedents))
 	for i := range req.RulePrecedents {
 		p := &req.RulePrecedents[i]
@@ -63,6 +59,20 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 	}
 
 	topo := CompileTopology(req.RepoRoot, &req.Config, req.ChangedFiles, req.NetDiff, req.SpecPaths, ruleRefs)
+	if !hasRunnableVerificationHarness(req, &topo) {
+		return reviewer.VerificationOutcome{
+			Report:     "## Empirical Verification\nNo runnable test harness or executable probe target configured for changed files; no verified findings.\n",
+			RunnerName: req.Lens.Runner,
+			Model:      req.Lens.Model,
+		}, nil
+	}
+
+	tmpDir, cleanup, err := MaterializeTree(ctx, req.RepoRoot, req.SessionID, round, req.TreeSHA)
+	if err != nil {
+		return reviewer.VerificationOutcome{}, fmt.Errorf("materialize verification sandbox: %w", err)
+	}
+	defer cleanup()
+
 	baselineBlock := runBaselineInDir(ctx, tmpDir, req)
 	prompt := buildVerificationPrompt(req, &topo, baselineBlock)
 
@@ -154,6 +164,30 @@ func cleanEnvReason(raw string) string {
 	return s
 }
 
+func hasRunnableVerificationHarness(req *reviewer.VerificationRequest, topo *TestTopology) bool {
+	if topo != nil && (len(topo.ExplicitCommands) > 0 || len(topo.ImpactedTargets) > 0 || len(topo.ChangedTests) > 0) {
+		return true
+	}
+	if req == nil {
+		return false
+	}
+	for _, raw := range req.ChangedFiles {
+		norm := normalizeSlashPath(raw)
+		if norm == "" {
+			continue
+		}
+		switch path.Base(norm) {
+		case "Makefile", "Dockerfile", "go.mod", "Cargo.toml", "pyproject.toml":
+			return true
+		}
+		switch strings.ToLower(path.Ext(norm)) {
+		case ".go", extPython, ".rs", ".sh", ".bash":
+			return true
+		}
+	}
+	return false
+}
+
 func resolveVerificationTimeout(req *reviewer.VerificationRequest) time.Duration {
 	if t := req.Config.Timeout.Std(); t > 0 {
 		return t
@@ -187,7 +221,7 @@ func runBaselineInDir(ctx context.Context, tmpDir string, req *reviewer.Verifica
 	}
 	layers, missingRunners := buildReplyTestLayers(tmpDir, replyReq)
 	if len(layers) == 0 && len(missingRunners) == 0 {
-		return ""
+		return "<cr_baseline_test_run status=\"no_existing_tests\">\n0 existing runnable test targets matched the changed files. Skip Step 1 (targeted baseline tests) without running Glob or Bash to search for baseline tests.\n</cr_baseline_test_run>\n"
 	}
 	if len(layers) == 0 {
 		out := missingRunnerOutcome(missingRunners, 0)
@@ -246,7 +280,7 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 	b.WriteString("- Stay strictly within the execution timeout budget by following the 3-step discipline:\n")
 	b.WriteString("  1. Run narrow impacted baseline tests from <cr_test_topology> (never default to repo-wide `go test ./...`; when >6 packages are listed, prioritize the highest-risk newly added/changed production packages first).\n")
 	b.WriteString("  2. Audit newly added or modified tests (principle-prove-it-works): catch always-true assertions or fake mocks that bypass the logic under test.\n")
-	b.WriteString("  3. Write and execute a minimal adversarial probe (interrogate): ONLY findings proven by a real failing command with output/stack trace survive; discard suspicions that pass.\n")
+	b.WriteString("  3. Write and execute a minimal adversarial probe (interrogate): always probe empty/nil/zero-length slice, map, or boundary inputs on changed exported functions via a temporary *_test.go (a code comment noting a missing guard NEVER exempts a runtime panic:); ONLY findings proven by a real failing command with output/stack trace survive; discard suspicions that pass.\n")
 	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Reuse <cr_baseline_test_run> when present instead of re-running passing baseline tests. Complete test-authenticity audit and minimal adversarial repro probes in at most 5 tool-call turns. When <cr_test_topology> lists >5 packages, run fast CGO_ENABLED=0 go test (omit repo-wide -race; apply -race only to 1-2 concurrency-critical packages) so commands finish in <15s. By turn 6 at the latest, call NO tools and output your final Markdown verification report immediately.\n")
 	b.WriteString("- If external infrastructure (DB, Docker, network) prevents running tests, output:\n")
 	b.WriteString("  VERIFICATION_STATUS: env_unavailable (<reason>)\n")
@@ -280,6 +314,17 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 		b.WriteString("</cr_diff_manifest>\n")
 	}
 
+	trimmedPack := strings.TrimSpace(req.ContextPack)
+	if trimmedPack != "" {
+		b.WriteString("\n<cr_context_pack>\n")
+		b.WriteString(trimmedPack)
+		b.WriteString("\n</cr_context_pack>\n")
+	} else if trimmedDiff := strings.TrimSpace(req.NetDiff); trimmedDiff != "" && len(trimmedDiff) <= 32*1024 {
+		b.WriteString("\n<cr_inline_diff>\n")
+		b.WriteString(trimmedDiff)
+		b.WriteString("\n</cr_inline_diff>\n")
+	}
+
 	b.WriteString("</cr_context>\n\n")
 	b.WriteString(FormatTopologyBlock(topo))
 	b.WriteByte('\n')
@@ -297,10 +342,25 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 
 	reviewer.WriteCompanionPrinciples(&b, req.Lens.CompanionSkills)
 
+	b.WriteString("\n[CANDIDATE OUTPUT CONTRACT — COMPACT STRUCTURED MARKDOWN]\n")
+	b.WriteString("- Emit each proven finding as a TOP-LEVEL bullet (never nest findings under a `- **Findings:**` parent bullet):\n")
+	b.WriteString("  `- [blocking|advisory] path/to/production_file:start-end | <short title> | Evidence: <command run + actual panic/failure output> | Rule: - | Boundary: -`\n")
+	b.WriteString("- Anchor `path:start-end` on the production source lines under test (NEVER on temporary `*_repro_test.go` probe files).\n")
+	b.WriteString("- Mark any empirically proven runtime `panic:` / crash / wrong output `[blocking]` (even if a comment notes a missing guard on an exported function that returns no `error`/`bool`).\n")
+
 	b.WriteString("\n<cr_execution_override>\n")
 	b.WriteString("- Headless single-process verification: do NOT call interactive user-prompt tools (ask_question, AskUserQuestion).\n")
 	b.WriteString("- Do NOT spawn nested subagents or workflows (invoke_subagent, define_subagent, run_workflow).\n")
 	b.WriteString("- Do NOT call exit_plan_mode or enter_plan_mode; deliver your complete Markdown verification report directly in this turn.\n")
+	b.WriteString("- Companion principles in `<cr_companion_principles>` are already inlined above; do NOT re-read `principle-prove-it-works/SKILL.md`.\n")
+	if trimmedPack != "" {
+		b.WriteString("- When `<cr_context_pack>` is present above, full changed/test source (`R0`) and 1-hop signatures (`R1`) are already inlined — do NOT spend `Read`/`Glob` turns re-reading those inlined files before running a probe.\n")
+	}
+	if topo != nil && len(topo.ChangedTests) == 0 {
+		b.WriteString("- `<cr_test_topology>` has ZERO `changed_tests`: skip Step 2 (test-authenticity audit) completely; only execute a single-turn `Bash` repro probe (Step 3) if you have a concrete, falsifiable runtime crash/race/wrong-output hypothesis — otherwise call ZERO tools and output `no verified findings` immediately.\n")
+	}
+	b.WriteString("- Because file-edit tools (`Write`/`Edit`) may be disabled, create, run (`CGO_ENABLED=0 go test ...`), and clean up temporary repro probes inside the disposable worktree via `Bash` in a single turn.\n")
+	b.WriteString("- Probe changed Go functions via temporary `*_test.go` files with `CGO_ENABLED=0 go test` (which compiles and tests `package main` functions without requiring `func main`); do NOT run `go build` on partial/helper `package main` files or report undeclared `func main` unless the diff itself deleted `func main`.\n")
 	b.WriteString("- HARD TURN BUDGET (CRITICAL — PROCESS KILLED ON TIMEOUT): Reuse <cr_baseline_test_run> when present instead of re-running passing baseline tests. Complete test-authenticity audit and minimal adversarial repro probes in at most 5 tool-call turns. When <cr_test_topology> lists >5 packages, run fast CGO_ENABLED=0 go test (omit repo-wide -race; apply -race only to 1-2 concurrency-critical packages) so commands finish in <15s. By turn 6 at the latest, call NO tools and output your final Markdown verification report immediately.\n")
 	b.WriteString("</cr_execution_override>\n")
 	return b.String()

@@ -196,10 +196,10 @@ func writeLeadRound1Prefix(b *strings.Builder, in *LeadRound1PromptInput) {
 	b.WriteString("\n[ARBITRATION PRIORITY & GRADING RULES]\n")
 	b.WriteString("1. Precedence hierarchy: unchanged repo canonical docs, unchanged ADRs & active Precedents > Spec > generic best practices & generic simplification baseline.\n")
 	b.WriteString("2. Non-empty evidence is MANDATORY for every finding; unsupported speculation MUST NOT be graded 'blocking'.\n")
-	b.WriteString("3. Deduplicate overlapping root causes across lenses into a single finding, merging all contributing lens IDs into lenses[]. Inside each candidate_cluster, semantically merge same-root-cause candidates even when their titles differ, preserving every contributing lens in lenses[]; never require identical titles for merging.\n")
+	b.WriteString("3. Deduplicate overlapping root causes across lenses into a single finding, merging all contributing lens IDs into lenses[]. Inside each candidate_cluster, semantically merge same-root-cause candidates even when their titles differ, preserving every contributing lens in lenses[]; never require identical titles for merging. When multiple candidates in the same candidate_cluster target the same short function (<= 15 lines) and describe facets or consequences of one defective check (e.g., an invalid-input check returning (nil, nil) and the resulting unverified session/caller behavior), merge them into ONE root-cause finding.\n")
 	b.WriteString("4. Undocumented Fowler code smells and 'simplification' lens findings default to 'advisory'; upgrade to 'blocking' only when violating canonical docs, ADRs, rule Precedents, or Spec Out of Scope. Residual 'simplification' candidates that conflict with explicit Spec requirements MUST be dropped by authority order (unchanged authority docs & active Precedents > Spec > generic simplification baseline).\n")
 	b.WriteString("5. Assign authoritative verification_level on every finding (and keep requires_verification = verification_level != 'none'): 'new_regression_test' for any logic, boundary, state-machine, concurrency, security, fault-recovery bug or core missing behavior that slipped past existing tests; 'existing_checks' for fixing an already-failing test or compiler/lint/config wiring; 'none' for pure docs, comments, dead-code removal, or mechanical refactors.\n")
-	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, you MUST drop the finding from new_findings and record it in suppressed_by_precedent; NEVER leave the same issue in both new_findings and suppressed_by_precedent. Apply only the matched precedents bound to that candidate cluster.\n")
+	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, you MUST drop the finding from new_findings and record it in suppressed_by_precedent; NEVER leave the same issue in both new_findings and suppressed_by_precedent. Apply only the matched precedents bound to that candidate cluster. Enforce kind=rule Precedents ONLY on code directly performing the regulated operation; drop speculative rule-precedent candidates targeting stateless string/SQL formatters that accept no batch/collection or when another file in the package owns the cap.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
 	b.WriteString("8. Hard turn budget: ZERO tool turns (DisableTools=true, MaxTurns=0). Rely solely on candidate_clusters (whose clusters reference deduplicated top-level shared_evidence R0 slices via readable r0_refs=\"id@path:start-end\" foreign keys) and the lens/document lists; do NOT call any tool; output the JSON object immediately. Any candidate marked citation_unverified=true or unverified_retry=true is unverified context, never fabricated evidence.\n")
 	writeArchitecturalArbitrationGuard(b)
@@ -209,6 +209,9 @@ func writeLeadRound1Prefix(b *strings.Builder, in *LeadRound1PromptInput) {
 
 	writeLeadRound1DocumentLists(b, in)
 	writeLeadRound1LensStatus(b, in.LensRuns)
+	if len(in.Clusters) > 0 && clustersHaveExemptionPrecedents(in.Clusters) {
+		writeClusterExemptionEnforcement(b)
+	}
 }
 
 // leadRound1CandidateBlockBudget returns the effective-byte budget available to
@@ -511,17 +514,19 @@ func filterModifiedCanonicalDocs(allDocs, modifiedDocs []string, diff string) []
 func writeArchitecturalArbitrationGuard(b *strings.Builder) {
 	b.WriteString("\n[CIRCULAR-AUTHORITY & ARCHITECTURAL ARBITRATION GUARD]\n")
 	b.WriteString("- Unchanged committed ADRs, CODING_STANDARDS.md, and active Precedents hold supreme authority. Any Spec or design document added or modified in the current diff (<modified_design_docs>) is a subject under audit and MUST NOT self-exempt falsified [P1..P4] architectural defects reported by the 'architecture' lens.\n")
-	b.WriteString("- Explicit Trade-off Immunity: do NOT grade inherent downsides of trade-offs explicitly declared in unchanged ADRs, Considered Options, Out of Scope (within their stated envelope), active Precedents, or 'shortcut:' comments as findings; drop speculative future-extensibility abstractions.\n")
+	b.WriteString("- Explicit Trade-off Immunity: do NOT grade inherent downsides of trade-offs explicitly declared in unchanged ADRs, Considered Options, Out of Scope (within their stated envelope), active Precedents, or 'shortcut:' comments as findings; drop speculative future-extensibility abstractions (ordinary code/doc comments on changed functions describing omitted input validation are NOT 'shortcut:' trade-offs and NEVER immunize a reachable runtime panic/crash or contract defect).\n")
 	b.WriteString("- Architectural grading: proven [P1..P4] counterexamples (Trigger -> State Trace -> Broken Invariant, broken unchanged ADR, package dependency inversion, silent data loss or swallowed root-cause errors, O(N^2) cascade) -> 'blocking'; 1x-10x capacity tightness or unjustified magic numbers with quantitative math -> 'advisory'; genuine non-dominated route forks -> note that Author Agent may escalate to human 'cr resolve'.\n")
+	b.WriteString("- Stage D non-duplication: do NOT include 'architecture' in lenses[] for a pure T1 <-> T1 1-hop function return-value, boolean, or unit/scale bug across an unchanged valid unidirectional package import when no dependency inversion/cycle, T0 doc/ADR/spec mismatch, or persistent state lifecycle is involved; attribute that finding solely to correctness. (P4 swallowed root-cause errors that discard or collapse a non-nil underlying err into a static error string without wrapping are NOT excluded and remain valid P4 architectural defects.)\n")
 }
 
 func writeAdvisoryQualityBar(b *strings.Builder) {
 	b.WriteString("\n[ADVISORY QUALITY BAR — NO NUMERIC CAP, STRICT HIGH-SIGNAL ONLY]\n")
 	b.WriteString("- Do NOT enforce any numeric cap on 'advisory' findings; emit every qualifying high-value advisory and drop all low-signal noise.\n")
 	b.WriteString("- An 'advisory' finding is admitted ONLY if it demonstrates at least one concrete engineering payoff:\n")
-	b.WriteString("  (a) Latent edge-case or cross-platform behavioral risk (e.g., NaN/overflow/empty-input hazard or architecture-dependent behavior not yet covered by a hard spec/rule);\n")
+	b.WriteString("  (a) Latent edge-case or cross-platform behavioral risk (e.g., NaN/precision or cross-platform behavioral nuance that does not crash or corrupt data);\n")
 	b.WriteString("  (b) Substantive duplication or provably unreachable dead code removable via existing repo helpers or standard library primitives;\n")
-	b.WriteString("  (c) Clear module cohesion or test-seam mismatch against established patterns in the same package, directly realignable with a small change.\n")
+	b.WriteString("  (c) Clear module cohesion or test-seam mismatch against established patterns in the same package, directly realignable with a small change;\n")
+	b.WriteString("  (d) Unjustified architectural/spec capacity, timeout, batch-size, or byte-cap magic numbers or 1x–10x envelope tightness backed by quantitative math.\n")
 	b.WriteString("- MANDATORY DROP LIST (silently discard; NEVER emit as findings):\n")
 	b.WriteString("  (1) Hypothetical future-proofing commentary (e.g., 'fine for now, consider moving if this spreads later');\n")
 	b.WriteString("  (2) Trivial compatibility forwarding wrappers, existing internal parameter-grouping nits, or subjective naming/style preferences;\n")

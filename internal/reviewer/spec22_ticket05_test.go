@@ -296,3 +296,65 @@ func TestSpec22Ticket05PromptEvidenceCompletenessBytes(t *testing.T) {
 		t.Fatal("rendered cluster unexpectedly empty")
 	}
 }
+
+func TestSpec22Step2ClusterExemptionEnforcementAndGlobWindow(t *testing.T) {
+	exempt := memory.Precedent{
+		ID:    "hot-path-sql",
+		Kind:  protocol.PrecedentKindExemption,
+		Scope: []string{"internal/telemetry/ingest/**"},
+		Body:  "Exempt hand-tuned SQL batching.\n\n## Good Example\nSee batch.go line 3 for parameterized assembly.",
+	}
+	cluster := CandidateCluster{
+		ClusterID:         "cluster-001",
+		PrimaryPackage:    "internal/telemetry/ingest",
+		MatchedPrecedents: []memory.Precedent{exempt},
+		Candidates: []RawCandidate{{
+			CandidateID: "candidate-001", LensID: "correctness", SeverityHint: protocol.SeverityBlocking,
+			File: "internal/telemetry/ingest/flush.go", StartLine: 15, EndLine: 18,
+			Claim: "SQL string concat", Evidence: "flush.go:16 builds INSERT SQL",
+		}},
+	}
+	prompt := BuildLeadRound1Prompt(&LeadRound1PromptInput{
+		BaseRef:    "main",
+		TreeSHA:    "abc123",
+		Clusters:   []CandidateCluster{cluster},
+		BatchIndex: 1,
+		BatchTotal: 1,
+	})
+	if !strings.Contains(prompt, "[EXEMPTION PRECEDENT ENFORCEMENT — MANDATORY]") {
+		t.Fatalf("clustered Lead prompt with bound exemption missing mandatory enforcement block:\n%s", prompt)
+	}
+	if diffpack.EffectivePromptBytes(prompt) > leadBatchMaxEffectiveBytes {
+		t.Fatalf("clustered Lead prompt exceeded 64 KiB eff: %d", diffpack.EffectivePromptBytes(prompt))
+	}
+
+	ws, we, hasWindow, matched := exemptionWindowForFile(&exempt, "internal/telemetry/ingest/flush.go")
+	if !matched || hasWindow {
+		t.Fatalf("glob-scoped exemption must not inherit unattributed 'line 3' from body: ws=%d we=%d hasWindow=%v matched=%v", ws, we, hasWindow, matched)
+	}
+	exact := exempt
+	exact.Scope = []string{"internal/telemetry/ingest/batch.go"}
+	ews, ewe, eHasWindow, eMatched := exemptionWindowForFile(&exact, "internal/telemetry/ingest/batch.go")
+	if !eMatched || !eHasWindow || ews != 3 || ewe != 3 {
+		t.Fatalf("single-file exemption should retain body line anchor: ws=%d we=%d hasWindow=%v matched=%v", ews, ewe, eHasWindow, eMatched)
+	}
+}
+
+func TestSpec22Step2UnwrapsContainerFindingsBullet(t *testing.T) {
+	report := "## Report\n" +
+		"- **Findings:**\n" +
+		"  - [blocking] pkg/stats/median.go:6-11 | Empty slice panic | Evidence: panic: runtime error: index out of range [0] with length 0 | Rule: - | Boundary: -\n" +
+		"  - [advisory] pkg/stats/median.go:2 | Missing doc note | Evidence: pkg/stats/median.go:2 comment | Rule: - | Boundary: -\n"
+	cands := NormalizeLensReports([]LensReport{{
+		LensID: "verification", Source: protocol.LensResolvedVendored, Report: report,
+	}}, nil)
+	if len(cands) != 2 {
+		t.Fatalf("expected 2 unwrapped candidates, got %d: %+v", len(cands), cands)
+	}
+	if cands[0].SeverityHint != protocol.SeverityBlocking || cands[0].File != "pkg/stats/median.go" || cands[0].StartLine != 6 {
+		t.Fatalf("first unwrapped candidate unexpected: %+v", cands[0])
+	}
+	if cands[1].SeverityHint != protocol.SeverityAdvisory {
+		t.Fatalf("second unwrapped candidate unexpected: %+v", cands[1])
+	}
+}

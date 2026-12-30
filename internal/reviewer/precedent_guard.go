@@ -41,6 +41,26 @@ func writeExemptionPrecedentEnforcement(b *strings.Builder, precedents []memory.
 	writePrecedentsSection(b, exemptions, "")
 }
 
+func clustersHaveExemptionPrecedents(clusters []CandidateCluster) bool {
+	for i := range clusters {
+		for j := range clusters[i].MatchedPrecedents {
+			if clusters[i].MatchedPrecedents[j].Kind == protocol.PrecedentKindExemption {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func writeClusterExemptionEnforcement(b *strings.Builder) {
+	b.WriteString("\n[EXEMPTION PRECEDENT ENFORCEMENT — MANDATORY]\n")
+	b.WriteString("- Active exemption Precedents bound in a cluster's <matched_precedents> (exemptions=\"<id>\") hold supreme authority over all lens candidates in that cluster.\n")
+	b.WriteString("- Suppress even when a lens (correctness, security, standards, architecture) frames the exempted pattern under a stricter or broader label (e.g., unvalidated path/arbitrary file read on an exempted CLI os.ReadFile path, or SQL string/column concatenation on an exempted hot-path SQL builder), unless a candidate proves a separate defect on unexempted logic outside the exemption's stated concern.\n")
+	b.WriteString("- For every cluster covered by its bound exemption Precedent: OMIT the issue from new_findings AND append a suppressed_by_precedent entry (precedent_id, lens, reason, file, start_line, end_line). Apply exemptions ONLY to clusters binding them in <matched_precedents>; never suppress unbound clusters.\n")
+	b.WriteString("- When a cluster binds a hot-path SQL string-assembly exemption (where value parameters use $1/? placeholders), it suppresses manual SQL query/column/clause string concatenation findings (including SELECT/INSERT ... + cols + ... VALUES ($1)) from standards, correctness, and security within that scope.\n")
+	b.WriteString("- When a cluster binds a local-CLI trust-boundary exemption on cmd/**, it suppresses os.ReadFile / unvalidated file-path / path-traversal findings within that scope.\n")
+}
+
 type findingAccessors[T any] struct {
 	file   func(*T) string
 	lenses func(*T) []string

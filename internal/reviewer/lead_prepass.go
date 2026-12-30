@@ -352,10 +352,21 @@ func exemptionWindowForFile(p *memory.Precedent, file string) (start, end int, h
 	if found {
 		return anchorLo, anchorHi, true, true
 	}
-	if ls, le, ok := memory.LineAnchorFromBody(p.Body); ok {
-		return ls, le, true, true
+	if !precedentHasGlobScope(p.Scope) {
+		if ls, le, ok := memory.LineAnchorFromBody(p.Body); ok {
+			return ls, le, true, true
+		}
 	}
 	return 0, 0, false, true
+}
+
+func precedentHasGlobScope(scopes []string) bool {
+	for _, pat := range scopes {
+		if strings.ContainsAny(pat, "*?[") {
+			return true
+		}
+	}
+	return false
 }
 
 func applyLeadAdvisoryFunnel(clusters []CandidateCluster) (kept []CandidateCluster, dropped int) {
