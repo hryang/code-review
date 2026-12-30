@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -498,9 +499,21 @@ func TestSpec22ArchitectureStageDPromptAndPromptSchemaVersion(t *testing.T) {
 		"dependency topology across >= 2 packages",
 		"T0 design/spec <-> T1 implementation contract mismatches",
 		"cross-round persistent state lifecycle evolution",
+		"repository-relative file paths with extensions",
+		"Pure doc-to-doc broken Markdown links",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("architecture prompt missing Stage D marker %q:\n%s", want, prompt)
+		}
+	}
+	leadPrompt := BuildLeadRound1Prompt(&LeadRound1PromptInput{})
+	for _, want := range []string{
+		"Stage D cross-boundary citation hygiene",
+		"Pure doc-to-doc broken Markdown links",
+		"repository-relative file paths with extensions on both sides of the boundary",
+	} {
+		if !strings.Contains(leadPrompt, want) {
+			t.Errorf("lead Round 1 prompt missing Stage D citation marker %q:\n%s", want, leadPrompt)
 		}
 	}
 	for _, removed := range []string{
@@ -512,8 +525,8 @@ func TestSpec22ArchitectureStageDPromptAndPromptSchemaVersion(t *testing.T) {
 			t.Errorf("architecture prompt must remove legacy fallback %q:\n%s", removed, prompt)
 		}
 	}
-	if promptSchemaVersion != 3 {
-		t.Fatalf("promptSchemaVersion = %d, want 3", promptSchemaVersion)
+	if promptSchemaVersion != 4 {
+		t.Fatalf("promptSchemaVersion = %d, want 4", promptSchemaVersion)
 	}
 }
 
@@ -585,8 +598,8 @@ func TestSpec22CompletetrueNegativeStopContractAndMicroCorrectness(t *testing.T)
 		if reqs[0].Effort != protocol.ReasoningEffortMedium {
 			t.Errorf("micro correctness Effort = %q, want medium", reqs[0].Effort)
 		}
-		if reqs[0].DisableTools {
-			t.Errorf("micro correctness must keep normal tool settings")
+		if !reqs[0].DisableTools || reqs[0].MaxTurns != 1 {
+			t.Errorf("complete micro correctness must lock DisableTools=true MaxTurns=1, got %t/%d", reqs[0].DisableTools, reqs[0].MaxTurns)
 		}
 	})
 }
@@ -595,9 +608,9 @@ func TestSpec22WaveCheckpointPromptSchemaVersionV2Invalidates(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	stateRoot := f.OpenRepoRoot()
 	cfg := config.Default()
-	ckpt := openWaveCheckpoint(stateRoot, "tree-v3", "base-v3", nil, &cfg, false)
-	if ckpt == nil || ckpt.manifest.PromptSchemaVersion != 3 {
-		t.Fatalf("initial checkpoint manifest = %+v, want prompt_schema_version=3", ckpt)
+	ckpt := openWaveCheckpoint(stateRoot, "tree-v4", "base-v4", nil, &cfg, false)
+	if ckpt == nil || ckpt.manifest.PromptSchemaVersion != 4 {
+		t.Fatalf("initial checkpoint manifest = %+v, want prompt_schema_version=4", ckpt)
 	}
 	manifestRel := path.Join(ckpt.dirRel, waveCheckpointManifestF)
 	raw, err := stateRoot.ReadFile(manifestRel)
@@ -608,24 +621,24 @@ func TestSpec22WaveCheckpointPromptSchemaVersionV2Invalidates(t *testing.T) {
 	if unmarshalErr := json.Unmarshal(raw, &manifest); unmarshalErr != nil {
 		t.Fatalf("unmarshal manifest: %v", unmarshalErr)
 	}
-	manifest["prompt_schema_version"] = float64(2)
+	manifest["prompt_schema_version"] = float64(3)
 	stale, marshalErr := json.MarshalIndent(manifest, "", "  ")
 	if marshalErr != nil {
 		t.Fatalf("marshal stale manifest: %v", marshalErr)
 	}
 	if writeErr := stateRoot.WriteFileAtomic(manifestRel, append(stale, '\n'), 0o600); writeErr != nil {
-		t.Fatalf("write stale v2 manifest: %v", writeErr)
+		t.Fatalf("write stale v3 manifest: %v", writeErr)
 	}
 	staleEntryRel := path.Join(ckpt.dirRel, "stale.json")
 	if writeErr := stateRoot.WriteFileAtomic(staleEntryRel, []byte(`{"stale":true}`), 0o600); writeErr != nil {
 		t.Fatalf("write stale cache entry: %v", writeErr)
 	}
-	rebuilt := openWaveCheckpoint(stateRoot, "tree-v3", "base-v3", nil, &cfg, false)
-	if rebuilt == nil || rebuilt.manifest.PromptSchemaVersion != 3 {
-		t.Fatalf("rebuilt checkpoint = %+v, want prompt_schema_version=3", rebuilt)
+	rebuilt := openWaveCheckpoint(stateRoot, "tree-v4", "base-v4", nil, &cfg, false)
+	if rebuilt == nil || rebuilt.manifest.PromptSchemaVersion != 4 {
+		t.Fatalf("rebuilt checkpoint = %+v, want prompt_schema_version=4", rebuilt)
 	}
 	if _, readErr := stateRoot.ReadFile(staleEntryRel); readErr == nil {
-		t.Fatalf("v2 checkpoint cache entry was not cleared on rebuild")
+		t.Fatalf("v3 checkpoint cache entry was not cleared on rebuild")
 	}
 	afterRaw, readErr := stateRoot.ReadFile(manifestRel)
 	if readErr != nil {
@@ -635,8 +648,293 @@ func TestSpec22WaveCheckpointPromptSchemaVersionV2Invalidates(t *testing.T) {
 	if unmarshalErr := json.Unmarshal(afterRaw, &after); unmarshalErr != nil {
 		t.Fatalf("unmarshal rebuilt manifest: %v", unmarshalErr)
 	}
-	if after["prompt_schema_version"] != float64(3) {
-		t.Fatalf("rebuilt manifest prompt_schema_version = %v, want 3", after["prompt_schema_version"])
+	if after["prompt_schema_version"] != float64(4) {
+		t.Fatalf("rebuilt manifest prompt_schema_version = %v, want 4", after["prompt_schema_version"])
+	}
+}
+
+func TestStandardsPreInlinesAuthorityDocsPreservingPrefixAndLocksTools(t *testing.T) {
+	f := testutil.NewRepoFixture(t)
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nSTD_SENTINEL_V1\n"))
+	f.WriteFile("AGENTS.md", []byte("# Agents\nAGENTS_SENTINEL_V1\n"))
+	f.WriteFile("GLOSSARY.md", []byte("# Glossary\nGLOSSARY_SENTINEL_V1\n"))
+	f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 1 }\n"))
+	f.CommitAll("base")
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nSTD_SENTINEL_V2_MODIFIED\n"))
+	f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 2 }\n"))
+
+	cfg := config.Default()
+	sr := testutil.NewScriptedRunner()
+	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+	}
+	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
+	orch := NewOrchestrator(&OrchestratorOptions{
+		HomeDir:       f.HomeDir,
+		CRHome:        f.CRHome,
+		Config:        &cfg,
+		RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
+		CacheRoot:     filepath.Join(t.TempDir(), "cache"),
+	})
+	if _, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+		RepoRoot:  f.RepoDir,
+		SessionID: "sess_std_auth_inline",
+		BaseRef:   "HEAD~1",
+		TreeSHA:   strings.TrimSpace(f.RunGit("rev-parse", "HEAD^{tree}")),
+		NetDiff: "diff --git a/CODING_STANDARDS.md b/CODING_STANDARDS.md\n--- a/CODING_STANDARDS.md\n+++ b/CODING_STANDARDS.md\n@@ -1,2 +1,2 @@\n # Standards\n-STD_SENTINEL_V1\n+STD_SENTINEL_V2_MODIFIED\n" +
+			"diff --git a/pkg/a/a.go b/pkg/a/a.go\n--- a/pkg/a/a.go\n+++ b/pkg/a/a.go\n@@ -1,2 +1,2 @@\n package a\n-func A() int { return 1 }\n+func A() int { return 2 }\n",
+		ChangedFiles: []string{"CODING_STANDARDS.md", "pkg/a/a.go"},
+	}); err != nil {
+		t.Fatalf("StartRound1 failed: %v", err)
+	}
+
+	findCodeShardReq := func(role string) protocol.RunRequest {
+		for _, req := range sr.RequestsForRole(role) {
+			scope := extractPromptTagForTest(t, req.Prompt, "cr_shard_scope")
+			if strings.Contains(scope, "pkg/a/a.go") && strings.Contains(req.Prompt, `<cr_shard_context complete="true">`) {
+				return req
+			}
+		}
+		t.Fatalf("missing complete code shard request for role %s (got %d)", role, len(sr.RequestsForRole(role)))
+		return protocol.RunRequest{}
+	}
+	stdReq := findCodeShardReq("standards")
+	corrReq := findCodeShardReq("correctness")
+	simpReq := findCodeShardReq("simplification")
+
+	if !stdReq.DisableTools || stdReq.MaxTurns != 1 {
+		t.Errorf("standards complete code shard with inlined docs must lock DisableTools=true MaxTurns=1, got %t/%d", stdReq.DisableTools, stdReq.MaxTurns)
+	}
+	if !corrReq.DisableTools || corrReq.MaxTurns != 1 {
+		t.Errorf("correctness complete code shard must lock DisableTools=true MaxTurns=1, got %t/%d", corrReq.DisableTools, corrReq.MaxTurns)
+	}
+	if !simpReq.DisableTools || simpReq.MaxTurns != 1 {
+		t.Errorf("simplification complete code shard must lock DisableTools=true MaxTurns=1, got %t/%d", simpReq.DisableTools, simpReq.MaxTurns)
+	}
+	for _, want := range []string{"<cr_authority_docs>", "CODING_STANDARDS.md", "AGENTS_SENTINEL_V1", "GLOSSARY_SENTINEL_V1", "do NOT call Read to re-read"} {
+		if !strings.Contains(stdReq.Prompt, want) {
+			t.Errorf("standards prompt missing %q", want)
+		}
+	}
+	lensIdx := strings.Index(stdReq.Prompt, "lens_id: standards")
+	authIdx := strings.Index(stdReq.Prompt, "<cr_authority_docs>")
+	if lensIdx < 0 || authIdx <= lensIdx {
+		t.Fatalf("<cr_authority_docs> must appear inside <cr_knowledge_pack> after lens_id (lens=%d auth=%d)", lensIdx, authIdx)
+	}
+	prefix := func(p, marker string) string {
+		head, _, ok := strings.Cut(p, marker)
+		if !ok {
+			t.Fatalf("missing marker %q", marker)
+		}
+		return head
+	}
+	stdPrefix := prefix(stdReq.Prompt, "lens_id: standards")
+	if stdPrefix != prefix(corrReq.Prompt, "lens_id: correctness") || stdPrefix != prefix(simpReq.Prompt, "lens_id: simplification") {
+		t.Fatalf("shared prefix before lens_id diverged across standards/correctness/simplification")
+	}
+}
+
+func TestStandardsGovernanceOnlyAuthorityDocsAndReadmeFallback(t *testing.T) {
+	t.Run("excludes architecture blueprint and README when governance docs exist", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nSTD_GOV_ONLY\n"))
+		f.WriteFile("AGENTS.md", []byte("# Agents\nAGENTS_GOV_ONLY\n"))
+		f.WriteFile("GLOSSARY.md", []byte("# Glossary\nGLOSSARY_GOV_ONLY\n"))
+		f.WriteFile("docs/adr/0001-demo.md", []byte("# ADR 1\nADR_GOV_ONLY\n"))
+		f.WriteFile("docs/architecture-blueprint.md", []byte(strings.Repeat("ARCH_BIG_BODY ", 2400)))
+		f.WriteFile("README.md", []byte(strings.Repeat("README_BIG_BODY ", 2000)))
+		f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 1 }\n"))
+		f.CommitAll("base")
+		f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 2 }\n"))
+
+		docs := memory.CanonicalDocs{
+			CodingStandards:       "CODING_STANDARDS.md",
+			Agents:                "AGENTS.md",
+			Glossary:              "GLOSSARY.md",
+			ADRs:                  []string{"docs/adr/0001-demo.md"},
+			ArchitectureBlueprint: "docs/architecture-blueprint.md",
+			Readme:                "README.md",
+		}
+		block, omitted := BuildStandardsAuthorityDocsBlock(nil, f.RepoDir, &docs, 0)
+		if len(omitted) != 0 {
+			t.Fatalf("expected no omitted governance docs, got %v", omitted)
+		}
+		for _, want := range []string{"STD_GOV_ONLY", "AGENTS_GOV_ONLY", "GLOSSARY_GOV_ONLY", "ADR_GOV_ONLY"} {
+			if !strings.Contains(block, want) {
+				t.Errorf("standards authority block missing %q", want)
+			}
+		}
+		for _, forbidden := range []string{"ARCH_BIG_BODY", "README_BIG_BODY"} {
+			if strings.Contains(block, forbidden) {
+				t.Errorf("standards authority block must exclude %q", forbidden)
+			}
+		}
+		ctx := &RepoContextSummary{
+			CanonicalDocs:                 docs,
+			StandardsAuthorityBlock:       block,
+			StandardsOmittedAuthorityDocs: omitted,
+			StandardsAuthorityPrepared:    true,
+		}
+		if !standardsAuthorityDocsComplete(ctx) {
+			t.Fatalf("expected standardsAuthorityDocsComplete=true when governance docs fit")
+		}
+
+		cfg := config.Default()
+		sr := testutil.NewScriptedRunner()
+		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+		}
+		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
+		orch := NewOrchestrator(&OrchestratorOptions{
+			HomeDir:       f.HomeDir,
+			CRHome:        f.CRHome,
+			Config:        &cfg,
+			RunnerFactory: func(string) (protocol.Runner, error) { return sr, nil },
+			CacheRoot:     filepath.Join(t.TempDir(), "cache"),
+		})
+		if _, err := orch.StartRound1(t.Context(), protocol.Round1Request{
+			RepoRoot:     f.RepoDir,
+			SessionID:    "sess_std_gov_only",
+			BaseRef:      "HEAD~1",
+			TreeSHA:      strings.TrimSpace(f.RunGit("rev-parse", "HEAD^{tree}")),
+			NetDiff:      "diff --git a/pkg/a/a.go b/pkg/a/a.go\n--- a/pkg/a/a.go\n+++ b/pkg/a/a.go\n@@ -1,2 +1,2 @@\n package a\n-func A() int { return 1 }\n+func A() int { return 2 }\n",
+			ChangedFiles: []string{"pkg/a/a.go"},
+		}); err != nil {
+			t.Fatalf("StartRound1 failed: %v", err)
+		}
+		stdReqs := sr.RequestsForRole("standards")
+		if len(stdReqs) != 1 || !stdReqs[0].DisableTools || stdReqs[0].MaxTurns != 1 {
+			t.Fatalf("standards request = %+v, want single request with DisableTools=true MaxTurns=1", stdReqs)
+		}
+	})
+
+	t.Run("falls back to README when no other governance doc exists", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		f.WriteFile("README.md", []byte("# Demo\nREADME_ONLY_FALLBACK\n"))
+		docs := memory.CanonicalDocs{Readme: "README.md"}
+		block, omitted := BuildStandardsAuthorityDocsBlock(nil, f.RepoDir, &docs, 0)
+		if len(omitted) != 0 || !strings.Contains(block, "README_ONLY_FALLBACK") {
+			t.Fatalf("expected README fallback packed with no omission, omitted=%v block=%q", omitted, block)
+		}
+	})
+}
+
+func TestBuildWaveTasksShardMajorOrderingAndCorrectnessSkillContract(t *testing.T) {
+	t.Run("schedules sharded static lenses shard-major after global lenses", func(t *testing.T) {
+		f := testutil.NewRepoFixture(t)
+		cfg := config.Default()
+		orch := NewOrchestrator(&OrchestratorOptions{
+			HomeDir: f.HomeDir,
+			CRHome:  f.CRHome,
+			Config:  &cfg,
+		})
+		prep := &round1Prep{
+			cfg:           cfg,
+			canonicalDocs: memory.CanonicalDocs{CodingStandards: "CODING_STANDARDS.md"},
+			shards: []ReviewShard{
+				{Index: 0, Files: []string{"pkg/a/a.go"}, Tier: 1, Pack: &ctxpack.Pack{Complete: true, Body: "<cr_shard_context complete=\"true\">s0</cr_shard_context>"}},
+				{Index: 1, Files: []string{"pkg/b/b.go"}, Tier: 1, Pack: &ctxpack.Pack{Complete: true, Body: "<cr_shard_context complete=\"true\">s1</cr_shard_context>"}},
+			},
+			shardPatchPaths:       map[int]string{0: "p0.patch", 1: "p1.patch"},
+			simplificationEnabled: true,
+		}
+		lenses := []lens.ResolvedLens{
+			{ID: lensIDSpec, Enabled: true},
+			{ID: lensIDStandards, Enabled: true},
+			{ID: lensIDCorrectness, Enabled: true},
+			{ID: lensIDSimplification, Enabled: true},
+		}
+		tasks, _ := orch.buildWaveTasks(prep, &protocol.Round1Request{
+			SessionID:    "sess_shard_major",
+			ChangedFiles: []string{"pkg/a/a.go", "pkg/b/b.go"},
+		}, lenses, true, false)
+
+		var got []string
+		for _, task := range tasks {
+			if task.shard == nil {
+				got = append(got, task.lens.ID+":global")
+				continue
+			}
+			got = append(got, task.lens.ID+":"+strconv.Itoa(task.shard.Index))
+		}
+		want := []string{
+			"spec:global",
+			"standards:0",
+			"correctness:0",
+			"simplification:0",
+			"standards:1",
+			"correctness:1",
+			"simplification:1",
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("wave task order = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("correctness SKILL.md forbids reading checklist.md and bounds sideways sweep", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join("..", "lens", "vendored", "correctness", "SKILL.md"))
+		if err != nil {
+			t.Fatalf("read correctness SKILL.md: %v", err)
+		}
+		text := string(raw)
+		if !strings.Contains(text, "do NOT call `Read` on `checklist.md`") {
+			t.Errorf("correctness SKILL.md must forbid calling Read on checklist.md")
+		}
+		if strings.Contains(text, "For every finding, grep sibling call sites") {
+			t.Errorf("correctness SKILL.md must not instruct repo-wide grep sideways sweep")
+		}
+		for _, want := range []string{"shard_files", "<cr_unexpanded>", "NEVER run repo-wide"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("correctness SKILL.md missing bounded sideways sweep guard %q", want)
+			}
+		}
+	})
+}
+
+func TestClusterHasPolarityConflictMatchesPairwise(t *testing.T) {
+	pairwise := func(cands []RawCandidate) bool {
+		for i := range cands {
+			for j := i + 1; j < len(cands); j++ {
+				if candidatesCrossLensPolarityConflict(&cands[i], &cands[j]) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	cases := []struct {
+		name  string
+		cands []RawCandidate
+		want  bool
+	}{
+		{
+			name:  "all neutral",
+			cands: []RawCandidate{{LensID: "correctness", File: "a.go", Claim: "nil deref"}, {LensID: "standards", File: "a.go", Claim: "missing doc"}},
+			want:  false,
+		},
+		{
+			name:  "same lens keep vs remove",
+			cands: []RawCandidate{{LensID: "correctness", File: "a.go", Claim: "must keep fallback"}, {LensID: "correctness", File: "a.go", Claim: "remove unused fallback"}},
+			want:  false,
+		},
+		{
+			name:  "cross lens keep vs remove same file",
+			cands: []RawCandidate{{LensID: "correctness", File: "a.go", Claim: "must keep fallback"}, {LensID: "simplification", File: "a.go", Claim: "remove redundant fallback"}},
+			want:  true,
+		},
+		{
+			name:  "cross lens keep vs remove different file",
+			cands: []RawCandidate{{LensID: "correctness", File: "a.go", Claim: "must keep fallback"}, {LensID: "simplification", File: "b.go", Claim: "remove redundant fallback"}},
+			want:  false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := clusterHasPolarityConflict(tc.cands)
+			if got != tc.want || got != pairwise(tc.cands) {
+				t.Fatalf("clusterHasPolarityConflict = %t, want %t (pairwise %t)", got, tc.want, pairwise(tc.cands))
+			}
+		})
 	}
 }
 

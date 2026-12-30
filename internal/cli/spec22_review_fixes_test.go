@@ -248,8 +248,8 @@ func TestSpec22TimeoutZeroToolRetryUnifiedAcrossSkillLenses(t *testing.T) {
 		if standardsCalls == 1 {
 			return protocol.RunResult{Tokens: protocol.TokenUsage{InputTokens: 40, OutputTokens: 5}}, runner.ErrTimeout
 		}
-		if !req.DisableTools || req.Effort != protocol.ReasoningEffortMedium || req.MaxTurns != 1 {
-			t.Errorf("standards timeout retry DisableTools=%t Effort=%q MaxTurns=%d, want true/medium/1", req.DisableTools, req.Effort, req.MaxTurns)
+		if !req.DisableTools || req.Effort != protocol.ReasoningEffortNone || req.MaxTurns != 1 {
+			t.Errorf("standards timeout retry DisableTools=%t Effort=%q MaxTurns=%d, want true/none/1", req.DisableTools, req.Effort, req.MaxTurns)
 		}
 		return protocol.RunResult{Output: "## standards\nRecovered after timeout.\n"}, nil
 	})

@@ -26,7 +26,7 @@ const (
 // boundedSkillLensConfig describes one bounded skill Review Lens invocation
 // shared by Round 1 shard/global lens execution and Round 2..N Spec delta
 // re-review. All retries (timeout or max turns) use DisableTools: true and
-// ReasoningEffortMedium, and emit full dual-attempt telemetry.
+// ReasoningEffortNone, and emit full dual-attempt telemetry.
 type boundedSkillLensConfig struct {
 	cfg                 *config.Config
 	rec                 *telemetry.Recorder
@@ -171,7 +171,7 @@ func (o *Orchestrator) executeBoundedZeroToolRetry(
 		Prompt:       retryPrompt,
 		JSONSchema:   "",
 		Model:        cfg.model,
-		Effort:       protocol.ReasoningEffortMedium,
+		Effort:       protocol.ReasoningEffortNone,
 		MaxTurns:     maxTurnsZeroToolRetry,
 		DisableTools: true,
 		Timeout:      min(cfg.timeout, maxZeroToolRetryTimeout),

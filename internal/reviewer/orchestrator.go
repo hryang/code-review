@@ -1329,6 +1329,10 @@ func (o *Orchestrator) prepareRound1(ctx context.Context, req *protocol.Round1Re
 		specSrc = os.DirFS(repoRoot)
 	}
 	populateWaveGlobalHeader(&repoCtx, specSrc)
+	stdAuthBlock, stdOmitted := BuildStandardsAuthorityDocsBlock(specSrc, repoRoot, &docs, maxStandardsAuthorityDocsBytes)
+	repoCtx.StandardsAuthorityBlock = stdAuthBlock
+	repoCtx.StandardsOmittedAuthorityDocs = stdOmitted
+	repoCtx.StandardsAuthorityPrepared = true
 	specDocsBlock, omittedSpecDocs, specDocsComplete, specDocsBytes := BuildSpecDocsBlock(specSrc, specDisc.Paths, specModel)
 	repoCtx.SpecDocsBlock = specDocsBlock
 	repoCtx.OmittedSpecDocs = omittedSpecDocs
@@ -1464,16 +1468,44 @@ func (o *Orchestrator) buildWaveTasks(
 				continue
 			}
 			tasks = append(tasks, waveTask{lens: *l, repoCtx: &prep.repoCtx})
-			continue
 		}
-		for j := range prep.shards {
-			s := &prep.shards[j]
+	}
+	if len(prep.shards) > 0 {
+		tasks, skipped = appendShardedStaticWaveTasks(prep, req, lenses, nonTier3, tasks, skipped)
+	}
+	return tasks, skipped
+}
+
+// appendShardedStaticWaveTasks enqueues active static lenses Shard-Major so all
+// lenses reviewing the same shard execute back-to-back while its <cr_shard_context>
+// stays hot in provider KV prefix cache.
+func appendShardedStaticWaveTasks(
+	prep *round1Prep,
+	req *protocol.Round1Request,
+	lenses []lens.ResolvedLens,
+	nonTier3 bool,
+	tasks []waveTask,
+	skipped []protocol.LensRunSummary,
+) ([]waveTask, []protocol.LensRunSummary) {
+	for j := range prep.shards {
+		s := &prep.shards[j]
+		var baseScoped RepoContextSummary
+		baseReady := false
+		for i := range lenses {
+			l := &lenses[i]
+			if !l.Enabled || isGlobalWaveLens(l.ID) {
+				continue
+			}
 			reason := nonGlobalShardSkipReason(prep, l, s, nonTier3)
 			if reason != "" {
 				skipped = appendSkippedLens(prep, req, skipped, l, reason)
 				continue
 			}
-			scoped := buildShardRepoContext(prep, s, len(prep.shards))
+			if !baseReady {
+				baseScoped = buildShardRepoContext(prep, s, len(prep.shards))
+				baseReady = true
+			}
+			scoped := baseScoped
 			tasks = append(tasks, waveTask{lens: *l, shard: s, repoCtx: &scoped})
 		}
 	}
@@ -1959,8 +1991,10 @@ func shouldDisableSkillLensTools(l *lens.ResolvedLens, repoCtx *RepoContextSumma
 		return true
 	case lensIDSpec:
 		return specPromptComplete(repoCtx)
+	case lensIDCorrectness:
+		return repoCtx != nil && repoCtx.ShardPack != nil && repoCtx.ShardPack.Complete
 	case lensIDStandards:
-		return repoCtx != nil && repoCtx.ShardPack != nil && repoCtx.ShardPack.Complete && len(repoCtx.CanonicalDocs.All()) == 0
+		return repoCtx != nil && repoCtx.ShardPack != nil && repoCtx.ShardPack.Complete && standardsAuthorityDocsComplete(repoCtx)
 	default:
 		return false
 	}
@@ -1995,7 +2029,7 @@ func (o *Orchestrator) executeSkillLens(
 	disableTools := shouldDisableSkillLensTools(l, repoCtx)
 	maxTurns := lensMaxTurns(l, repoCtx)
 	if disableTools {
-		maxTurns = 0
+		maxTurns = maxTurnsZeroToolRetry
 	}
 	timeoutRetryBlock := ""
 	if l.ID == lensIDArchitecture {

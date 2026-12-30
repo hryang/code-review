@@ -576,3 +576,105 @@ func progressiveTestHunk(newStart, newCount int, lines ...string) string {
 	}
 	return b.String()
 }
+
+func TestForwardCompiledPackingPreventsMicroShardPeelingAndGroupsSameDir(t *testing.T) {
+	mkPureGo := func(path, fn string) (diff, body string) {
+		body = fmt.Sprintf("package p\n\nfunc %s(x int) int {\n\treturn x + 1\n}\n", fn)
+		diff = fmt.Sprintf("diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,5 +1,5 @@\n package p\n \n func %s(x int) int {\n-\treturn x\n+\treturn x + 1\n }\n", path, path, path, path, fn)
+		return diff, body
+	}
+	mkMethodGo := func(path, recv, meth string) (diff, body string) {
+		body = fmt.Sprintf("package p\n\ntype %s struct{ v int }\n\nfunc (r *%s) %s(x int) int {\n\treturn r.v + x\n}\n", recv, recv, meth)
+		diff = fmt.Sprintf("diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,7 +1,7 @@\n package p\n \n type %s struct{ v int }\n \n-func (r *%s) %s() int {\n-\treturn r.v\n+func (r *%s) %s(x int) int {\n+\treturn r.v + x\n }\n", path, path, path, path, recv, recv, meth, recv, meth)
+		return diff, body
+	}
+
+	t.Run("6 small complete files plus 1 method-change file pack into 2 shards not 7", func(t *testing.T) {
+		src := fstest.MapFS{}
+		var diff strings.Builder
+		files := make([]string, 0, 7)
+		for i := range 6 {
+			p := fmt.Sprintf("pkg/p/f%d.go", i)
+			d, b := mkPureGo(p, fmt.Sprintf("helper%d", i))
+			src[p] = &fstest.MapFile{Data: []byte(b)}
+			diff.WriteString(d)
+			files = append(files, p)
+		}
+		mp := "pkg/p/z_method.go"
+		md, mb := mkMethodGo(mp, "Svc", "Run")
+		src[mp] = &fstest.MapFile{Data: []byte(mb)}
+		src["pkg/p/unchanged_caller.go"] = &fstest.MapFile{Data: []byte("package p\n\nfunc Call(s *Svc) int { return s.Run(1) }\n")}
+		diff.WriteString(md)
+		files = append(files, mp)
+
+		profile := PackingProfileForModel("deepseek-v4.1-flash") // Tier A: 48/64 KiB, 8 files
+		shards := planShardsWithProfile(src, t.TempDir(), diff.String(), files, config.Default().Session, profile)
+		if len(shards) != 2 {
+			t.Fatalf("got %d shards, want 2 (1 multi-file complete + 1 incomplete)", len(shards))
+		}
+		completeCount := 0
+		for i := range shards {
+			if shards[i].Pack == nil {
+				t.Fatalf("shard %d missing pack", i+1)
+			}
+			if shards[i].Pack.Complete {
+				completeCount++
+				if len(shards[i].Files) != 6 {
+					t.Errorf("complete shard files=%v, want all 6 complete files together", shards[i].Files)
+				}
+			} else if len(shards[i].Files) != 1 || shards[i].Files[0] != mp {
+				t.Errorf("incomplete shard files=%v, want [%s]", shards[i].Files, mp)
+			}
+		}
+		if completeCount != 1 {
+			t.Fatalf("completeCount = %d, want 1", completeCount)
+		}
+	})
+
+	t.Run("alternating incomplete and complete stems in same dir group cleanly", func(t *testing.T) {
+		src := fstest.MapFS{}
+		items := []struct {
+			path   string
+			method bool
+			name   string
+		}{
+			{"pkg/q/a_method.go", true, "Alpha"},
+			{"pkg/q/b_pure.go", false, "beta"},
+			{"pkg/q/c_method.go", true, "Gamma"},
+			{"pkg/q/d_pure.go", false, "delta"},
+		}
+		var diff strings.Builder
+		files := make([]string, 0, len(items))
+		for _, it := range items {
+			var d, b string
+			if it.method {
+				d, b = mkMethodGo(it.path, it.name, "Do")
+			} else {
+				d, b = mkPureGo(it.path, it.name)
+			}
+			src[it.path] = &fstest.MapFile{Data: []byte(b)}
+			if it.method {
+				src["pkg/q/unchanged_caller_"+it.name+".go"] = &fstest.MapFile{Data: []byte(fmt.Sprintf("package p\n\nfunc Call%s(s *%s) int { return s.Do(1) }\n", it.name, it.name))}
+			}
+			diff.WriteString(d)
+			files = append(files, it.path)
+		}
+
+		profile := PackingProfileForModel("deepseek-v4.1-flash")
+		shards := planShardsWithProfile(src, t.TempDir(), diff.String(), files, config.Default().Session, profile)
+		if len(shards) != 2 {
+			t.Fatalf("got %d shards, want 2 (grouped complete + grouped incomplete)", len(shards))
+		}
+		var completeFiles, incompleteFiles []string
+		for i := range shards {
+			if shards[i].Pack != nil && shards[i].Pack.Complete {
+				completeFiles = append(completeFiles, shards[i].Files...)
+			} else {
+				incompleteFiles = append(incompleteFiles, shards[i].Files...)
+			}
+		}
+		if len(completeFiles) != 2 || len(incompleteFiles) != 2 {
+			t.Fatalf("grouping mismatch: complete=%v incomplete=%v", completeFiles, incompleteFiles)
+		}
+	})
+}

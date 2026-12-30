@@ -31,12 +31,12 @@ type historicalBenchRange struct {
 
 var historicalBenchRanges = []historicalBenchRange{
 	{
-		name: "sample-B-spec20-large-diff", base: "0fd065c", head: "9ce96d3", wantFiles: 142, maxShards: 96, maxTinyRun: 10,
+		name: "sample-B-spec20-large-diff", base: "0fd065c", head: "9ce96d3", wantFiles: 142, maxShards: 70, maxTinyRun: 10,
 		treeSHA: "1693154c0700f23175d294d56e57b086dcbd9d7f",
 		note:    "committed 0fd065c..9ce96d3 (142 files) over real head-tree content, not the 80-file Round 1 workspace snapshot",
 	},
 	{
-		name: "sample-A-spec21-final", base: "221cfd1", head: "c7345f9", wantFiles: 88, maxShards: 60, maxTinyRun: 8,
+		name: "sample-A-spec21-final", base: "221cfd1", head: "c7345f9", wantFiles: 88, maxShards: 52, maxTinyRun: 8,
 		treeSHA: "83ff7aeec744d7067f283beaba8eec3116ca36d7",
 		note:    "committed 221cfd1..c7345f9 (88 files) over real head-tree content, not the 97-file 192cc7d..c7345f9 range",
 	},

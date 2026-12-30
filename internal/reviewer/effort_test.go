@@ -187,8 +187,20 @@ func TestShouldDisableSkillLensToolsMatrix(t *testing.T) {
 	incompletePack := &ctxpack.Pack{Complete: false, Body: "<cr_shard_context complete=\"false\">\n</cr_shard_context>\n"}
 	zeroDocCtx := &RepoContextSummary{ShardPack: completePack}
 	withDocCtx := &RepoContextSummary{
-		ShardPack:     completePack,
-		CanonicalDocs: memory.CanonicalDocs{Agents: "AGENTS.md"},
+		ShardPack:                  completePack,
+		CanonicalDocs:              memory.CanonicalDocs{Agents: "AGENTS.md"},
+		StandardsAuthorityPrepared: true,
+	}
+	withDocOmittedCtx := &RepoContextSummary{
+		ShardPack:                     completePack,
+		CanonicalDocs:                 memory.CanonicalDocs{Agents: "AGENTS.md"},
+		StandardsAuthorityPrepared:    true,
+		StandardsOmittedAuthorityDocs: []string{"docs/adr/0001.md"},
+	}
+	withDocIncompleteShardCtx := &RepoContextSummary{
+		ShardPack:                  incompletePack,
+		CanonicalDocs:              memory.CanonicalDocs{Agents: "AGENTS.md"},
+		StandardsAuthorityPrepared: true,
 	}
 	specCompleteCtx := &RepoContextSummary{SpecDocsComplete: true, SpecDiffComplete: true}
 	specIncompleteCtx := &RepoContextSummary{SpecDocsComplete: false, SpecDiffComplete: true}
@@ -230,15 +242,33 @@ func TestShouldDisableSkillLensToolsMatrix(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "vendored standards with canonical docs keeps tools",
+			name: "vendored standards with prepared complete canonical docs disables tools",
 			lens: &lens.ResolvedLens{ID: lensIDStandards, ResolvedSource: protocol.LensResolvedVendored},
 			ctx:  withDocCtx,
+			want: true,
+		},
+		{
+			name: "vendored standards with omitted canonical docs keeps tools",
+			lens: &lens.ResolvedLens{ID: lensIDStandards, ResolvedSource: protocol.LensResolvedVendored},
+			ctx:  withDocOmittedCtx,
 			want: false,
 		},
 		{
-			name: "vendored correctness always keeps tools",
+			name: "vendored standards with incomplete shard keeps tools",
+			lens: &lens.ResolvedLens{ID: lensIDStandards, ResolvedSource: protocol.LensResolvedVendored},
+			ctx:  withDocIncompleteShardCtx,
+			want: false,
+		},
+		{
+			name: "vendored correctness complete disables tools",
 			lens: &lens.ResolvedLens{ID: lensIDCorrectness, ResolvedSource: protocol.LensResolvedVendored},
 			ctx:  zeroDocCtx,
+			want: true,
+		},
+		{
+			name: "vendored correctness incomplete keeps tools",
+			lens: &lens.ResolvedLens{ID: lensIDCorrectness, ResolvedSource: protocol.LensResolvedVendored},
+			ctx:  &RepoContextSummary{ShardPack: incompletePack},
 			want: false,
 		},
 	}
@@ -312,8 +342,9 @@ func TestCorrectnessPromptSkipsChecklistReadWhenComplete(t *testing.T) {
 	if strings.Contains(prompt, `<companion_skill name="checklist">`) {
 		t.Errorf("correctness prompt must NOT inline checklist.md")
 	}
-	if !strings.Contains(prompt, "apply SKILL.md directly without calling Read on checklist.md") {
-		t.Errorf("correctness prompt missing zero-Read checklist note")
+	if !strings.Contains(prompt, "without calling Read on checklist.md") ||
+		!strings.Contains(prompt, "bound any tool inspection on incomplete packs strictly to shard_files") {
+		t.Errorf("correctness prompt missing zero-Read checklist & bounded inspection note")
 	}
 }
 

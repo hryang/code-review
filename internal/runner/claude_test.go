@@ -7,6 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -616,6 +621,7 @@ func TestClaudeRunnerEffortTranslation(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
 			fake := newFakeCLI(t)
 			capturePath := filepath.Join(t.TempDir(), "capture.json")
 			t.Setenv("GO_WANT_HELPER_PROCESS", "1")
@@ -886,4 +892,328 @@ func TestClaudeRunnerPricesMultiModelUsagePerModel(t *testing.T) {
 	if res.Tokens.CostAccuracy != protocol.CostAccuracyExact || res.Tokens.CostUSD < want-1e-9 || res.Tokens.CostUSD > want+1e-9 {
 		t.Fatalf("cost = %v (%q), want %v exact", res.Tokens.CostUSD, res.Tokens.CostAccuracy, want)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type flushCountingRecorder struct {
+	*httptest.ResponseRecorder
+
+	flushes int
+}
+
+func (r *flushCountingRecorder) Flush() {
+	r.flushes++
+	r.ResponseRecorder.Flush()
+}
+
+func TestClaudeThinkingDisableProxyHandler(t *testing.T) {
+	target, err := url.Parse("https://api.deepseek.com/anthropic")
+	if err != nil {
+		t.Fatalf("parse target: %v", err)
+	}
+
+	t.Run("rewrites path host injects thinking disabled strips output_config and flushes SSE", func(t *testing.T) {
+		var gotURL, gotHost string
+		var gotBody map[string]any
+		var gotContentLen int64
+		handler := newThinkingProxyHandler(target, protocol.ReasoningEffortNone, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotURL = r.URL.String()
+			gotHost = r.Host
+			gotContentLen = r.ContentLength
+			raw, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if unmarshalErr := json.Unmarshal(raw, &gotBody); unmarshalErr != nil {
+				return nil, unmarshalErr
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"ping\"}\n\n")),
+			}, nil
+		}))
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages?beta=true", strings.NewReader(`{"model":"deepseek-v4.1-flash-1214","output_config":{"effort":"medium"},"messages":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := &flushCountingRecorder{ResponseRecorder: httptest.NewRecorder()}
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		if gotURL != "https://api.deepseek.com/anthropic/v1/messages?beta=true" {
+			t.Errorf("upstream URL = %q, want joined /anthropic/v1/messages?beta=true", gotURL)
+		}
+		if gotHost != "api.deepseek.com" {
+			t.Errorf("upstream Host = %q, want api.deepseek.com", gotHost)
+		}
+		thinking, ok := gotBody["thinking"].(map[string]any)
+		if !ok || thinking["type"] != valueDisabled {
+			t.Errorf("thinking = %#v, want {type: disabled}", gotBody["thinking"])
+		}
+		if _, exists := gotBody["output_config"]; exists {
+			t.Errorf("output_config must be stripped when thinking=disabled, got %#v", gotBody)
+		}
+		if gotContentLen <= 0 {
+			t.Errorf("ContentLength = %d, want > 0", gotContentLen)
+		}
+		if rec.flushes == 0 {
+			t.Errorf("expected SSE response flush, got 0 flushes")
+		}
+	})
+
+	t.Run("EffortNone strips output_config.effort while preserving other fields", func(t *testing.T) {
+		var gotBody map[string]any
+		handler := newThinkingProxyHandler(target, protocol.ReasoningEffortNone, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if unmarshalErr := json.Unmarshal(raw, &gotBody); unmarshalErr != nil {
+				return nil, unmarshalErr
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"id":"ok"}`)),
+			}, nil
+		}))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"deepseek-v4.1-flash-1214","output_config":{"effort":"high","format":{"type":"json_schema"}},"messages":[]}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		outCfg, ok := gotBody["output_config"].(map[string]any)
+		if !ok {
+			t.Fatalf("output_config = %#v, want preserved object without effort", gotBody["output_config"])
+		}
+		if _, exists := outCfg["effort"]; exists {
+			t.Errorf("output_config.effort must be stripped, got %#v", outCfg)
+		}
+		if _, exists := outCfg["format"]; !exists {
+			t.Errorf("output_config.format must be preserved, got %#v", outCfg)
+		}
+	})
+
+	t.Run("EffortMedium injects thinking enabled and merges effort while preserving output_config.format", func(t *testing.T) {
+		var gotBody map[string]any
+		handler := newThinkingProxyHandler(target, protocol.ReasoningEffortMedium, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				return nil, readErr
+			}
+			if unmarshalErr := json.Unmarshal(raw, &gotBody); unmarshalErr != nil {
+				return nil, unmarshalErr
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"id":"ok"}`)),
+			}, nil
+		}))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"deepseek-v4.1-flash-1214","output_config":{"format":{"type":"json_schema"}},"messages":[]}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		thinking, ok := gotBody["thinking"].(map[string]any)
+		if !ok || thinking["type"] != valueEnabled {
+			t.Errorf("thinking = %#v, want {type: enabled}", gotBody["thinking"])
+		}
+		outCfg, ok := gotBody["output_config"].(map[string]any)
+		if !ok || outCfg["effort"] != string(protocol.ReasoningEffortMedium) {
+			t.Errorf("output_config = %#v, want effort=medium", gotBody["output_config"])
+		}
+		if _, exists := outCfg["format"]; !exists {
+			t.Errorf("output_config.format must be preserved, got %#v", outCfg)
+		}
+	})
+
+	t.Run("avoids duplicate base path prefix", func(t *testing.T) {
+		var gotPath string
+		handler := newThinkingProxyHandler(target, protocol.ReasoningEffortNone, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotPath = r.URL.Path
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"id":"ok"}`)),
+			}, nil
+		}))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/anthropic/v1/messages", strings.NewReader(`{"model":"deepseek-v4.1-flash-1214"}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if gotPath != "/anthropic/v1/messages" {
+			t.Fatalf("path = %q, want /anthropic/v1/messages", gotPath)
+		}
+	})
+
+	t.Run("retries once with unmodified body on HTTP 400 thinking error", func(t *testing.T) {
+		origBody := `{"model":"deepseek-reasoner","messages":[{"role":"user","content":"hi"}]}`
+		var bodies []string
+		handler := newThinkingProxyHandler(target, protocol.ReasoningEffortNone, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, string(raw))
+			if len(bodies) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"thinking disabled is not supported"}}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"fallback-ok"}`)),
+			}, nil
+		}))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(origBody))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.String() != `{"id":"fallback-ok"}` {
+			t.Fatalf("fallback response = %d %q, want 200 fallback-ok", rec.Code, rec.Body.String())
+		}
+		if len(bodies) != 2 {
+			t.Fatalf("round trips = %d, want 2", len(bodies))
+		}
+		if !strings.Contains(bodies[0], `"disabled"`) {
+			t.Errorf("first attempt missing thinking=disabled: %s", bodies[0])
+		}
+		if bodies[1] != origBody {
+			t.Errorf("retry body = %q, want unmodified %q", bodies[1], origBody)
+		}
+	})
+	t.Run("retries once with unmodified body on HTTP 400 output_config or effort error", func(t *testing.T) {
+		for _, errMsg := range []string{
+			`{"error":{"message":"output_config is not supported"}}`,
+			`{"error":{"message":"unknown parameter effort"}}`,
+		} {
+			origBody := `{"model":"compat-model","messages":[{"role":"user","content":"hi"}]}`
+			var bodies []string
+			handler := newThinkingProxyHandler(target, protocol.ReasoningEffortMedium, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				raw, _ := io.ReadAll(r.Body)
+				bodies = append(bodies, string(raw))
+				if len(bodies) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusBadRequest,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(errMsg)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"fallback-ok"}`)),
+				}, nil
+			}))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(origBody))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Body.String() != `{"id":"fallback-ok"}` {
+				t.Fatalf("fallback response for %s = %d %q, want 200 fallback-ok", errMsg, rec.Code, rec.Body.String())
+			}
+			if len(bodies) != 2 || !strings.Contains(bodies[0], `"medium"`) || bodies[1] != origBody {
+				t.Fatalf("unexpected bodies for %s: %#v", errMsg, bodies)
+			}
+		}
+	})
+}
+
+func TestClaudeRunnerEffortNoneActivatesProxyAndOverridesSettingsEnv(t *testing.T) {
+	ln, listenErr := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if listenErr != nil {
+		t.Skipf("loopback bind unavailable in outer sandbox: %v", listenErr)
+	}
+	_ = ln.Close()
+
+	settingsFile := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(settingsFile, []byte(`{"env":{"ANTHROPIC_BASE_URL":"https://api.deepseek.com/anthropic","KEEP":"1"}}`), 0o600); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+
+	runCase := func(t *testing.T, model string, effort protocol.ReasoningEffort) (env map[string]string, args []string) {
+		t.Helper()
+		fake := newFakeCLI(t)
+		capturePath := filepath.Join(t.TempDir(), "capture.json")
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+		t.Setenv("CR_HELPER_CAPTURE", capturePath)
+		t.Setenv("CR_HELPER_ENV_KEYS", "ANTHROPIC_BASE_URL")
+		t.Setenv("CR_HELPER_STDOUT", `{"type":"result","is_error":false,"result":"ok"}`)
+		r := NewClaudeRunnerWithOptions(fake, ClaudeOptions{
+			Settings: settingsFile,
+			Env:      map[string]string{"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic"},
+		})
+		if _, err := r.Run(t.Context(), protocol.RunRequest{
+			WorkDir:     t.TempDir(),
+			SandboxMode: protocol.SandboxRepoReadOnly,
+			Prompt:      "check",
+			Model:       model,
+			Effort:      effort,
+			Timeout:     10 * time.Second,
+		}); err != nil {
+			t.Fatalf("ClaudeRunner.Run: %v", err)
+		}
+		capData := readCapture(t, capturePath)
+		return capData.Env, capData.Args
+	}
+
+	t.Run("EffortNone deepseek activates proxy and rewrites settings env", func(t *testing.T) {
+		env, args := runCase(t, "deepseek-v4.1-flash-1214", protocol.ReasoningEffortNone)
+		if !strings.HasPrefix(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:") {
+			t.Fatalf("ANTHROPIC_BASE_URL = %q, want http://127.0.0.1: proxy", env["ANTHROPIC_BASE_URL"])
+		}
+		if hasArgPair(args, "--settings", settingsFile) {
+			t.Fatalf("expected temp --settings overriding env.ANTHROPIC_BASE_URL, got original path %s", settingsFile)
+		}
+	})
+
+	t.Run("EffortNone reasoner skips proxy", func(t *testing.T) {
+		env, args := runCase(t, "deepseek-reasoner", protocol.ReasoningEffortNone)
+		if env["ANTHROPIC_BASE_URL"] != "https://api.deepseek.com/anthropic" {
+			t.Fatalf("reasoner ANTHROPIC_BASE_URL = %q, want direct upstream", env["ANTHROPIC_BASE_URL"])
+		}
+		if !hasArgPair(args, "--settings", settingsFile) {
+			t.Fatalf("reasoner should reuse original settings path, args=%v", args)
+		}
+	})
+
+	t.Run("EffortMedium deepseek activates proxy and rewrites settings env", func(t *testing.T) {
+		env, args := runCase(t, "deepseek-v4.1-flash-1214", protocol.ReasoningEffortMedium)
+		if !strings.HasPrefix(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:") {
+			t.Fatalf("ANTHROPIC_BASE_URL = %q, want http://127.0.0.1: proxy", env["ANTHROPIC_BASE_URL"])
+		}
+		if hasArgPair(args, "--settings", settingsFile) {
+			t.Fatalf("expected temp --settings overriding env.ANTHROPIC_BASE_URL, got original path %s", settingsFile)
+		}
+	})
+
+	t.Run("native claude model skips proxy for EffortNone and EffortMedium", func(t *testing.T) {
+		for _, effort := range []protocol.ReasoningEffort{protocol.ReasoningEffortNone, protocol.ReasoningEffortMedium} {
+			env, args := runCase(t, "claude-sonnet-4-6", effort)
+			if env["ANTHROPIC_BASE_URL"] != "https://api.deepseek.com/anthropic" {
+				t.Fatalf("claude-sonnet-4-6 effort=%s ANTHROPIC_BASE_URL = %q, want direct upstream", effort, env["ANTHROPIC_BASE_URL"])
+			}
+			if !hasArgPair(args, "--settings", settingsFile) {
+				t.Fatalf("claude-sonnet-4-6 effort=%s should reuse original settings path, args=%v", effort, args)
+			}
+		}
+	})
+
+	t.Run("EffortHigh skips proxy", func(t *testing.T) {
+		env, args := runCase(t, "deepseek-v4.1-flash-1214", protocol.ReasoningEffortHigh)
+		if env["ANTHROPIC_BASE_URL"] != "https://api.deepseek.com/anthropic" {
+			t.Fatalf("EffortHigh ANTHROPIC_BASE_URL = %q, want direct upstream", env["ANTHROPIC_BASE_URL"])
+		}
+		if !hasArgPair(args, "--settings", settingsFile) {
+			t.Fatalf("EffortHigh should reuse original settings path, args=%v", args)
+		}
+	})
 }

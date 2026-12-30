@@ -160,6 +160,7 @@ type shardCompiler struct {
 }
 
 func (c *shardCompiler) packUnits(units []shardUnit) []ReviewShard {
+	ordered := c.groupUnitsByCompleteness(units)
 	var out []ReviewShard
 	var cur []shardUnit
 	curTier := -1
@@ -172,8 +173,8 @@ func (c *shardCompiler) packUnits(units []shardUnit) []ReviewShard {
 		curTier = -1
 	}
 
-	for i := range units {
-		u := units[i]
+	for i := range ordered {
+		u := ordered[i]
 		if c.unitNeedsSplit(u) {
 			flush()
 			out = append(out, c.splitAndPackUnit(u)...)
@@ -184,34 +185,69 @@ func (c *shardCompiler) packUnits(units []shardUnit) []ReviewShard {
 			curTier = u.tier
 			continue
 		}
-		if u.tier != curTier {
+		if u.tier != curTier || c.wouldExceedHardOrFiles(cur, u) {
 			flush()
 			cur = []shardUnit{u}
 			curTier = u.tier
 			continue
 		}
-		if c.wouldExceedHardOrFiles(cur, u) {
+		merged := append(slices.Clone(cur), u)
+		mergedPack, ok := c.confirmMerge(cur, u, merged)
+		if !ok {
 			flush()
 			cur = []shardUnit{u}
 			curTier = u.tier
 			continue
 		}
-		if shardLowerBound(cur)+u.effBytes > c.limits.SoftBytes {
-			merged := append(slices.Clone(cur), u)
-			if c.confirmMerge(cur, u, merged) {
-				cur = merged
-				flush()
-				continue
-			}
+		cur = merged
+		if diffpack.EffectivePromptBytes(mergedPack.Body) >= c.limits.SoftBytes {
 			flush()
-			cur = []shardUnit{u}
-			curTier = u.tier
-			continue
 		}
-		cur = append(cur, u)
 	}
 	flush()
 	return out
+}
+
+// groupUnitsByCompleteness orders Complete=true units before Complete=false
+// units within each contiguous (tier, dir) run while preserving cross-directory
+// dependency order, so alternating complete/incomplete stems in the same
+// package merge cleanly into fewer shards without downgrading completeness.
+func (c *shardCompiler) groupUnitsByCompleteness(units []shardUnit) []shardUnit {
+	if len(units) <= 1 {
+		return units
+	}
+	out := slices.Clone(units)
+	for start := 0; start < len(out); {
+		end := start + 1
+		for end < len(out) && out[end].tier == out[start].tier && out[end].dir == out[start].dir {
+			end++
+		}
+		if end-start > 1 {
+			completeByKey := make(map[string]bool, end-start)
+			for i := start; i < end; i++ {
+				completeByKey[out[i].key] = c.unitIsComplete(out[i])
+			}
+			slices.SortStableFunc(out[start:end], func(a, b shardUnit) int {
+				ca, cb := completeByKey[a.key], completeByKey[b.key]
+				if ca != cb {
+					if ca {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(a.key, b.key)
+			})
+		}
+		start = end
+	}
+	return out
+}
+
+func (c *shardCompiler) unitIsComplete(u shardUnit) bool {
+	if !completeCapable(u.files) || len(u.files) > c.limits.MaxFiles || u.effBytes > c.limits.HardBytes {
+		return false
+	}
+	return c.compileUnits([]shardUnit{u}).Complete
 }
 
 func (c *shardCompiler) splitAndPackUnit(u shardUnit) []ReviewShard {
@@ -243,21 +279,21 @@ func shardLowerBound(units []shardUnit) int {
 	return total
 }
 
-func (c *shardCompiler) confirmMerge(cur []shardUnit, next shardUnit, merged []shardUnit) bool {
+func (c *shardCompiler) confirmMerge(cur []shardUnit, next shardUnit, merged []shardUnit) (ctxpack.Pack, bool) {
 	pack := c.compileUnits(merged)
 	if pack.NeedsSplit || diffpack.EffectivePromptBytes(pack.Body) > c.limits.HardBytes {
-		return false
+		return pack, false
 	}
 	if pack.Complete {
-		return true
+		return pack, true
 	}
 	if completeCapable(flattenShardFiles(cur)) && c.compileUnits(cur).Complete {
-		return false
+		return pack, false
 	}
 	if completeCapable(next.files) && c.compileUnits([]shardUnit{next}).Complete {
-		return false
+		return pack, false
 	}
-	return true
+	return pack, true
 }
 
 func (c *shardCompiler) finalizeUnits(units []shardUnit) []ReviewShard {
@@ -273,37 +309,8 @@ func (c *shardCompiler) finalizeUnits(units []shardUnit) []ReviewShard {
 		}
 		pack.NeedsSplit = false
 	}
-	if !pack.Complete && len(shard.Files) > 1 {
-		if split, ok := c.splitCompleteChild(units); ok {
-			return split
-		}
-	}
 	shard.Pack = &pack
 	return []ReviewShard{shard}
-}
-
-func (c *shardCompiler) splitCompleteChild(units []shardUnit) ([]ReviewShard, bool) {
-	if len(units) <= 1 {
-		return nil, false
-	}
-	for i := range units {
-		if !completeCapable(units[i].files) {
-			continue
-		}
-		if !c.compileUnits([]shardUnit{units[i]}).Complete {
-			continue
-		}
-		var out []ReviewShard
-		if i > 0 {
-			out = append(out, c.finalizeUnits(units[:i])...)
-		}
-		out = append(out, c.finalizeUnits(units[i:i+1])...)
-		if i+1 < len(units) {
-			out = append(out, c.finalizeUnits(units[i+1:])...)
-		}
-		return out, true
-	}
-	return nil, false
 }
 
 func completeCapable(files []shardFile) bool {

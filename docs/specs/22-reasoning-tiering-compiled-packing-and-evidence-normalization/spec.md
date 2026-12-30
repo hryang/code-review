@@ -122,12 +122,12 @@
 
   | 认识论层级 | 对应职责与条件 | 内部推理等级 |
   | :--- | :--- | :--- |
-  | **局部精简与普通文档** | 内置 `simplification`（`LensResolvedVendored` 默认 `DisableTools: true`）；`LensResolvedRepo`/`LensResolvedExternal` 挂载的 `simplification` `SKILL.md` 亦用 `None` 但保留只读工具（`LensResolvedNativeCmd` 不适用）；非 `T0` 普通文档/配置分片的 `standards`（及零规范仓回退的 `standards`） | `ReasoningEffortNone` |
-  | **规范对照、归纳与收尾** | `T0` 设计文档及代码分片的 `standards`；全局 `spec`；常规 Round 1 **Lead Reviewer**；**全部触发 `MaxTurns` 或超时的零工具收尾重试** | `ReasoningEffortMedium` |
+  | **局部精简、普通文档与收尾** | 内置 `simplification`（`LensResolvedVendored` 默认 `DisableTools: true`）；`LensResolvedRepo`/`LensResolvedExternal` 挂载的 `simplification` `SKILL.md` 亦用 `None` 但保留只读工具（`LensResolvedNativeCmd` 不适用）；非 `T0` 普通文档/配置分片的 `standards`（及零规范仓回退的 `standards`）；**全部触发 `MaxTurns` 或超时的零工具收尾重试** | `ReasoningEffortNone` |
+  | **规范对照与归纳** | `T0` 设计文档及代码分片的 `standards`；全局 `spec`；常规 Round 1 **Lead Reviewer** | `ReasoningEffortMedium` |
   | **多跳推演与对抗证伪** | `architecture`、`correctness`、`security`、`verification`；含 **Rebuttal**、`final_check` 或跨透镜冲突的 **Lead Reviewer** | `ReasoningEffortHigh`（仅对 `< 4 KiB eff`、单文件、零契约/签名变更且 `Complete=true` 的微小静态分片自动降 `Medium`） |
 
 - **跨后端单遍负向停机契约**：在 `Complete=true` 零工具 `<cr_execution_override>` 中注入简明指令——仅沿本次 Diff hunk 与内联 `R0`/`R1` 依赖执行一次前向核验；完成一次检查且无具体可触发反例路径时立即输出 `"No issues found."`，禁止对未改动代码进行猜测性多轮负向自证。
-- **单一有界执行接缝**：将 Round 1 分片/全局技能透镜执行与 Round 2..N `Spec` 增量重审收口为同一内部有界执行接缝（统一超时、分类 `MaxTurns`、降档为 `EffortMedium` 的零工具收尾重试与遥测落盘），消除 `Spec` 增量重审触顶后直接返回失败的分支分叉。
+- **单一有界执行接缝**：将 Round 1 分片/全局技能透镜执行与 Round 2..N `Spec` 增量重审收口为同一内部有界执行接缝（统一超时、分类 `MaxTurns`、降档为 `EffortNone` 的零工具收尾重试与遥测落盘），消除 `Spec` 增量重审触顶后直接返回失败的分支分叉；内置 `correctness` 在 `ShardPack.Complete == true` 时物理锁 `DisableTools: true`（`MaxTurns: 1`，避免幻觉工具调用触发第 2 轮输出），`SKILL.md` 自包含且将横向排查限制在 `shard_files`、已内联 `R0`/`R1` 与 `<cr_unexpanded>` 指针内；内置 `standards` 在 `<cr_knowledge_pack>` 内预内联仅含治理文档的 `<cr_authority_docs>`（`48 KiB eff`，排除 `architecture-blueprint.md` 并在无其他治理文档时回退 `README.md`），在 `ShardPack.Complete == true` 且规范无遗漏时同步锁 `DisableTools: true`（`MaxTurns: 1`，`prompt_schema_version = 4`）；静态分片波按 **Shard-Major** 顺序派发以保同分片跨透镜 KV 前缀缓存；`architecture` 保持只读工具开启并将 `maxTurnsArchIncomplete` 收紧为 `2`（`1` 轮并行 `Read` + `1` 轮综合输出）。
 
 ### 5. 提示词与离线重放共享证据范式化（Prompt 3NF `<shared_evidence>`）
 

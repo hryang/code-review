@@ -21,7 +21,7 @@ import (
 	"github.com/hryang/code-review/internal/testutil"
 )
 
-func TestSpec22ZeroToolRetriesForceMediumEffort(t *testing.T) {
+func TestSpec22ZeroToolRetriesForceNoneEffort(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	f.WriteConfig("lenses:\n  architecture:\n    always: true\n")
 	f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 1 }\n"))
@@ -46,8 +46,8 @@ func TestSpec22ZeroToolRetriesForceMediumEffort(t *testing.T) {
 		if !req.DisableTools || req.MaxTurns != 1 {
 			t.Errorf("correctness retry DisableTools=%t MaxTurns=%d, want true/1", req.DisableTools, req.MaxTurns)
 		}
-		if req.Effort != protocol.ReasoningEffortMedium {
-			t.Errorf("correctness max-turns retry Effort = %q, want medium", req.Effort)
+		if req.Effort != protocol.ReasoningEffortNone {
+			t.Errorf("correctness max-turns retry Effort = %q, want none", req.Effort)
 		}
 		return protocol.RunResult{Output: "## correctness\nNo issues found.\n"}, nil
 	})
@@ -64,8 +64,8 @@ func TestSpec22ZeroToolRetriesForceMediumEffort(t *testing.T) {
 		if !req.DisableTools || req.MaxTurns != 1 {
 			t.Errorf("architecture retry DisableTools=%t MaxTurns=%d, want true/1", req.DisableTools, req.MaxTurns)
 		}
-		if req.Effort != protocol.ReasoningEffortMedium {
-			t.Errorf("architecture timeout retry Effort = %q, want medium", req.Effort)
+		if req.Effort != protocol.ReasoningEffortNone {
+			t.Errorf("architecture timeout retry Effort = %q, want none", req.Effort)
 		}
 		if !strings.Contains(req.Prompt, "<cr_zero_tool_retry_override>") {
 			t.Errorf("architecture retry prompt missing zero-tool override")
@@ -92,7 +92,7 @@ func TestSpec22ZeroToolRetriesForceMediumEffort(t *testing.T) {
 	}
 }
 
-func TestSpec22SpecRerunMaxTurnsZeroToolRetryMedium(t *testing.T) {
+func TestSpec22SpecRerunMaxTurnsZeroToolRetryNone(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	startEnv := seedSpec21ReplyBase(t, f)
 
@@ -110,8 +110,8 @@ func TestSpec22SpecRerunMaxTurnsZeroToolRetryMedium(t *testing.T) {
 		if !req.DisableTools || req.MaxTurns != 1 {
 			t.Errorf("spec rerun retry DisableTools=%t MaxTurns=%d, want true/1", req.DisableTools, req.MaxTurns)
 		}
-		if req.Effort != protocol.ReasoningEffortMedium {
-			t.Errorf("spec rerun retry Effort = %q, want medium", req.Effort)
+		if req.Effort != protocol.ReasoningEffortNone {
+			t.Errorf("spec rerun retry Effort = %q, want none", req.Effort)
 		}
 		if !strings.Contains(req.Prompt, "<cr_zero_tool_retry_override>") {
 			t.Errorf("spec rerun retry prompt missing zero-tool override")

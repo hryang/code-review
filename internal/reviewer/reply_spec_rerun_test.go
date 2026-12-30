@@ -286,8 +286,8 @@ func TestReplyRoundSpecRerunTimeoutUsesUnifiedZeroToolRetry(t *testing.T) {
 		if specCalls == 1 {
 			return protocol.RunResult{Tokens: protocol.TokenUsage{InputTokens: 60, OutputTokens: 5}}, runner.ErrTimeout
 		}
-		if req.DisableTools != true || req.Effort != protocol.ReasoningEffortMedium || req.MaxTurns != 1 {
-			t.Errorf("spec rerun timeout retry DisableTools=%t Effort=%q MaxTurns=%d, want true/medium/1", req.DisableTools, req.Effort, req.MaxTurns)
+		if req.DisableTools != true || req.Effort != protocol.ReasoningEffortNone || req.MaxTurns != 1 {
+			t.Errorf("spec rerun timeout retry DisableTools=%t Effort=%q MaxTurns=%d, want true/none/1", req.DisableTools, req.Effort, req.MaxTurns)
 		}
 		if !strings.Contains(req.Prompt, "<cr_zero_tool_retry_override>") {
 			t.Errorf("spec rerun timeout retry missing zero-tool override")

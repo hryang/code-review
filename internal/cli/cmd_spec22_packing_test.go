@@ -66,8 +66,8 @@ func TestSpec22CompletenessCategoriesCLI(t *testing.T) {
 		switch {
 		case strings.Contains(scope, "docs/specs/22-demo/spec.md"):
 			foundMD = true
-			if req.MaxTurns != 4 {
-				t.Errorf("complete Markdown shard MaxTurns=%d, want 4", req.MaxTurns)
+			if !req.DisableTools || req.MaxTurns != 1 {
+				t.Errorf("complete Markdown shard DisableTools=%t MaxTurns=%d, want true/1", req.DisableTools, req.MaxTurns)
 			}
 			if !strings.Contains(prompt, `<cr_shard_context complete="true">`) ||
 				!strings.Contains(prompt, "SENTINEL_MD_FULL_REMOTE_LINE") {

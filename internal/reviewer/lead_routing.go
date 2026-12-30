@@ -122,10 +122,43 @@ func clusterHasHeavyCandidate(cands []RawCandidate) bool {
 	return false
 }
 
-func clusterHasPolarityConflict(cands []RawCandidate) bool {
+func collectCandidatePolarities(cands []RawCandidate) (polarities []candidatePolarity, lensIDs []string, bothPresent bool) {
+	polarities = make([]candidatePolarity, len(cands))
+	lensIDs = make([]string, len(cands))
+	hasKeep := false
+	hasRemove := false
 	for i := range cands {
+		p := candidatePolarityOf(&cands[i])
+		polarities[i] = p
+		lensIDs[i] = config.CanonicalRunnerName(cands[i].LensID)
+		switch p {
+		case polarityKeep:
+			hasKeep = true
+		case polarityRemove:
+			hasRemove = true
+		case polarityNeutral:
+		}
+	}
+	return polarities, lensIDs, hasKeep && hasRemove
+}
+
+func clusterHasPolarityConflict(cands []RawCandidate) bool {
+	if len(cands) < 2 {
+		return false
+	}
+	polarities, lensIDs, bothPresent := collectCandidatePolarities(cands)
+	if !bothPresent {
+		return false
+	}
+	for i := range cands {
+		if polarities[i] == polarityNeutral {
+			continue
+		}
 		for j := i + 1; j < len(cands); j++ {
-			if candidatesCrossLensPolarityConflict(&cands[i], &cands[j]) {
+			if polarities[j] == polarityNeutral || polarities[i] == polarities[j] || lensIDs[i] == lensIDs[j] {
+				continue
+			}
+			if sameConflictTarget(&cands[i], &cands[j]) {
 				return true
 			}
 		}
