@@ -16,12 +16,11 @@ func FrameStaticReadOnlyReport(report string) string {
 	var lines []string
 	for line := range strings.SplitSeq(report, "\n") {
 		probe := strings.ToLower(strings.TrimSpace(line))
-		probe = strings.TrimLeft(probe, ">*- ")
-		probe = strings.Trim(probe, "`")
+		probe = strings.NewReplacer("**", "", "__", "", "`", "", "*", "").Replace(probe)
+		probe = strings.TrimLeft(probe, ">- _")
 		probe = strings.TrimSpace(probe)
 		if rest, ok := strings.CutPrefix(probe, "verification_status:"); ok {
-			val := strings.TrimSpace(rest)
-			val = strings.TrimLeft(val, "`")
+			val := strings.Trim(strings.TrimSpace(rest), ":- _`*")
 			if strings.HasPrefix(val, "pass") {
 				continue
 			}

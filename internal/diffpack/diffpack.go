@@ -374,6 +374,9 @@ func IsContractPath(relPath string) bool { //nolint:gocyclo // explicit contract
 	if isTestMockOrFixturePathWithoutContract(lower) {
 		return false
 	}
+	if hasCamelCaseTestSuffix(path.Base(norm)) || strings.Contains(base, "_spec.") {
+		return false
+	}
 	if strings.Contains(base, "_test.") || strings.Contains(base, "_tests.") ||
 		strings.HasPrefix(base, "test_") || strings.Contains(base, "mock_") ||
 		strings.Contains(base, "_mock.") || strings.Contains(base, "_mocks.") || strings.HasSuffix(base, ".snap") {
@@ -409,6 +412,7 @@ func isTestMockOrFixturePathWithoutContract(lower string) bool {
 	}
 	if strings.Contains(base, "_test.") || strings.Contains(base, "_tests.") ||
 		strings.Contains(base, ".test.") || strings.HasPrefix(base, "test_") ||
+		strings.Contains(base, "_spec.") ||
 		strings.Contains(base, "mock_") || strings.Contains(base, "_mock.") || strings.Contains(base, "_mocks.") {
 		return true
 	}

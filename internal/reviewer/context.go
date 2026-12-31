@@ -441,6 +441,11 @@ func writeArchitectureLensPrompt(b *strings.Builder, in *LensPromptInput) {
 
 	if ctx != nil {
 		writeTailoredKnowledgePack(b, in.Lens, ctx)
+		if ctx.StaticDiagnostics != "" {
+			b.WriteString("\n")
+			b.WriteString(strings.TrimSpace(ctx.StaticDiagnostics))
+			b.WriteByte('\n')
+		}
 		writeShardScopeContext(b, ctx.ShardIndex, ctx.TotalShards, ctx.ShardFiles)
 		writeArchShardPayload(b, ctx, &archPacked, omittedAuthDocs, caps)
 	}
@@ -506,6 +511,11 @@ func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
 		writeTailoredKnowledgePack(b, in.Lens, ctx)
 		if slices.Contains(in.Lens.AbsorbedLenses, lensIDArchitecture) {
 			writeAbsorbedArchitecturePayload(b, in.Lens, ctx)
+		}
+		if ctx.StaticDiagnostics != "" && (in.Lens.HeavyHost || in.Lens.ID == lensIDCorrectness || slices.Contains(in.Lens.AbsorbedLenses, lensIDArchitecture)) {
+			b.WriteString("\n")
+			b.WriteString(strings.TrimSpace(ctx.StaticDiagnostics))
+			b.WriteByte('\n')
 		}
 	}
 	b.WriteString("</cr_context>\n")
@@ -639,6 +649,8 @@ func writeExecutionOverride(b *strings.Builder, l *lens.ResolvedLens, ctx *RepoC
 		writeArchTurnBudget(b, archZeroTool)
 	case isSpec:
 		writeSpecTurnBudget(b, specComplete, specDocsOnly)
+	case l != nil && l.HeavyHost && !disableToolsLocked:
+		b.WriteString("- HARD TURN BUDGET (CRITICAL): DisableTools=false, MaxTurns=10. The primary diff and R0/R1 context are pre-inlined; use parallel Read/Grep/Glob ONLY for 2–3 hop unmodified caller chains, cross-file state asymmetry, and <cr_unexpanded> pointers. Do NOT re-read inlined files or diff.\n")
 	case pack != nil && disableToolsLocked && !pack.Complete:
 		b.WriteString("- HARD TURN BUDGET: " + promptContextZeroToolLocked + "\n")
 	case pack != nil:
@@ -650,7 +662,7 @@ func writeExecutionOverride(b *strings.Builder, l *lens.ResolvedLens, ctx *RepoC
 			writeDefaultLensTurnBudget(b, false)
 		}
 	}
-	if zeroToolComplete(isArch, archZeroTool, isSpec, specComplete, pack) {
+	if zeroToolComplete(isArch, archZeroTool, isSpec, specComplete, pack) && (l == nil || !l.HeavyHost || disableToolsLocked) {
 		b.WriteString(promptNegativeStopContract)
 	}
 	b.WriteString("- Output your review directly as free-form Markdown in your final message.\n")
@@ -1660,9 +1672,11 @@ func writeAbsorbedArchitecturePayload(b *strings.Builder, l *lens.ResolvedLens, 
 		return
 	}
 	if ctx.ArchPackedDiff == nil && strings.TrimSpace(ctx.ArchCrossShardR1) == "" {
+		writeArchitectureOutputContract(b)
 		return
 	}
 	writeArchShardPayload(b, ctx, ctx.ArchPackedDiff, ctx.ArchOmittedAuthorityDocs, archInlineCaps{})
+	writeArchitectureOutputContract(b)
 }
 
 func writeArchShardPayload(

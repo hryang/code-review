@@ -36,6 +36,7 @@ type boundedSkillLensConfig struct {
 	lens                *lens.ResolvedLens
 	repoCtx             *RepoContextSummary
 	architectureSignals []string
+	securitySignals     []string
 	runner              protocol.Runner
 	runnerName          string
 	model               string
@@ -350,6 +351,7 @@ func recordBoundedInvocation(cfg *boundedSkillLensConfig, rec *boundedInvocation
 		MaxTurns:            intPtrIfPositive(rec.maxTurns),
 		LensTier:            config.LensTier(cfg.lens.ID, cfg.lens.Tier),
 		AbsorbedLenses:      slices.Clone(cfg.lens.AbsorbedLenses),
+		SecuritySignals:     slices.Clone(cfg.securitySignals),
 	}
 	applyPackTelemetry(payload, cfg.lens, cfg.repoCtx)
 	applyPromptTelemetry(payload, rec.prompt)

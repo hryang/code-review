@@ -179,6 +179,57 @@ func (o *Orchestrator) appendVerificationIfRunnable(
 	appendLensTask(prep, req, tasks, cloneResolvedLens(v), nil, &ctxCopy, false)
 }
 
+func appendLightSweepCorrectness(
+	o *Orchestrator,
+	prep *round1Prep,
+	req *protocol.Round1Request,
+	tasks *[]waveTask,
+	skipped *[]protocol.LensRunSummary,
+	lenses []lens.ResolvedLens,
+	shard *ReviewShard,
+	repoCtx *RepoContextSummary,
+) {
+	o.appendCoreTaskIfEnabled(prep, req, tasks, skipped, lenses, lensIDCorrectness, shard, repoCtx, nil, false, "")
+	for i := len(*tasks) - 1; i >= 0; i-- {
+		t := &(*tasks)[i]
+		if t.lens.ID != lensIDCorrectness || t.shard != shard || t.isHeavyHost {
+			continue
+		}
+		if canMergeCoreLens(&t.lens) {
+			t.lens.ZeroTool = true
+			t.lens.Model = prep.cfg.Models.Light.Model
+			t.lens.Runner = prep.cfg.Models.Light.Runner
+			if strings.TrimSpace(t.lens.Model) == "" {
+				t.lens.Model = config.DefaultLensModel
+			}
+			if strings.TrimSpace(t.lens.Runner) == "" {
+				t.lens.Runner = config.DefaultRunner
+			}
+		}
+		break
+	}
+}
+
+func (*Orchestrator) appendSecurityForShard(
+	prep *round1Prep,
+	req *protocol.Round1Request,
+	tasks *[]waveTask,
+	skipped *[]protocol.LensRunSummary,
+	lenses []lens.ResolvedLens,
+	shard *ReviewShard,
+	repoCtx *RepoContextSummary,
+) {
+	security := resolvedLensByID(lenses, lensIDSecurity)
+	if security == nil || !security.Enabled {
+		return
+	}
+	if reason := securityLensSkipReason(prep, security, shardFilesForShard(shard, repoCtx)); reason != "" {
+		*skipped = appendSkippedLens(prep, req, *skipped, security, reason)
+		return
+	}
+	appendLensTask(prep, req, tasks, cloneResolvedLens(security), shard, repoCtx, false)
+}
+
 func (*Orchestrator) appendStandardsForShard(
 	prep *round1Prep, req *protocol.Round1Request, tasks *[]waveTask, skipped *[]protocol.LensRunSummary,
 	lenses []lens.ResolvedLens, shard *ReviewShard, repoCtx *RepoContextSummary, nonTier3 bool,
@@ -308,6 +359,7 @@ func (o *Orchestrator) buildDocRouteTasks( //nolint:gocognit,gocyclo // branch-3
 			if absorbedSpec {
 				taskLens.AbsorbedLenses = []string{lensIDSpec}
 			}
+			prepareTier0DocShardArchitectureContext(&scoped, taskLens.Model)
 			taskLens.ZeroTool = k == 1 && archPromptCompleteForLens(&taskLens, &scoped, taskLens.Model)
 			prep.archPlannedShardCount++
 			appendLensTask(prep, req, &tasks, taskLens, s, &scoped, true)
@@ -348,10 +400,10 @@ func (o *Orchestrator) buildDocRouteTasks( //nolint:gocognit,gocyclo // branch-3
 			o.appendStandardsForShard(prep, req, &tasks, &skipped, lenses, s, &scoped, false)
 			continue
 		}
-		o.appendCoreTaskIfEnabled(prep, req, &tasks, &skipped, lenses, lensIDCorrectness, s, &scoped, nil, false, "")
+		appendLightSweepCorrectness(o, prep, req, &tasks, &skipped, lenses, s, &scoped)
+		o.appendSecurityForShard(prep, req, &tasks, &skipped, lenses, s, &scoped)
 		o.appendStandardsForShard(prep, req, &tasks, &skipped, lenses, s, &scoped, true)
 		o.appendSimplificationIfEnabled(prep, req, &tasks, lenses, s, &scoped)
-		appendCustomStaticLensesForShard(prep, req, &tasks, &skipped, lenses, s, &scoped, true)
 		appendCustomStaticLensesForShard(prep, req, &tasks, &skipped, lenses, s, &scoped, true)
 	}
 	o.appendVerificationIfRunnable(prep, req, &tasks, &skipped, lenses)
@@ -388,7 +440,7 @@ func appendSpecIndependentTask(
 	appendLensTask(prep, req, tasks, cloneResolvedLens(l), shard, &ctxCopy, false)
 }
 
-//nolint:gocognit,gocyclo // branch-4 production host task assembly
+//nolint:gocognit // branch-4 production host task assembly
 func (o *Orchestrator) buildBranch4Tasks(
 	prep *round1Prep,
 	req *protocol.Round1Request,
@@ -417,23 +469,10 @@ func (o *Orchestrator) buildBranch4Tasks(
 				continue
 			}
 			lightCtx := buildShardRepoContext(prep, ls, len(prep.wavePlan.LightShards))
-			lightLens := resolvedLensByID(lenses, lensIDCorrectness)
-			if lightLens == nil || !lightLens.Enabled || !lens.ShouldActivate(lightLens, ls.Files) {
-				continue
-			}
-			taskLens := cloneResolvedLens(lightLens)
-			taskLens.ZeroTool = true
-			taskLens.Tier = ""
-			taskLens.Model = prep.cfg.Models.Light.Model
-			taskLens.Runner = prep.cfg.Models.Light.Runner
-			if strings.TrimSpace(taskLens.Model) == "" {
-				taskLens.Model = config.DefaultLensModel
-			}
-			if strings.TrimSpace(taskLens.Runner) == "" {
-				taskLens.Runner = config.DefaultRunner
-			}
-			appendLensTask(prep, req, &tasks, taskLens, ls, &lightCtx, false)
+			appendLightSweepCorrectness(o, prep, req, &tasks, &skipped, lenses, ls, &lightCtx)
 		}
+	} else if route.Counts.NonT3() >= 8 {
+		appendLightSweepCorrectness(o, prep, req, &tasks, &skipped, lenses, s, &scoped)
 	}
 	if !route.absorbs(lensIDSecurity) {
 		security := resolvedLensByID(lenses, lensIDSecurity)
@@ -518,7 +557,7 @@ func (o *Orchestrator) buildBranch5Tasks( //nolint:gocognit,gocyclo // branch-5 
 		scoped := buildShardRepoContext(prep, s, len(docShards))
 		if s.PureDoc {
 			for _, id := range []string{lensIDCorrectness, lensIDSecurity, lensIDSimplification} {
-				if l := resolvedLensByID(lenses, id); l != nil && l.Enabled {
+				if l := resolvedLensByID(lenses, id); l != nil && l.Enabled && !route.absorbs(id) {
 					skipped = appendSkippedLens(prep, req, skipped, l, skipReasonNoCode)
 				}
 			}
@@ -535,6 +574,7 @@ func (o *Orchestrator) buildBranch5Tasks( //nolint:gocognit,gocyclo // branch-5 
 				taskLens.Runner = config.DefaultRunner
 			}
 			taskLens.Tier = tierNameHeavy
+			prepareTier0DocShardArchitectureContext(&scoped, taskLens.Model)
 			taskLens.ZeroTool = len(docShards) == 1 && archPromptCompleteForLens(&taskLens, &scoped, taskLens.Model)
 			prep.archPlannedShardCount++
 			appendLensTask(prep, req, &tasks, taskLens, s, &scoped, true)
@@ -565,7 +605,8 @@ func (o *Orchestrator) buildBranch5Tasks( //nolint:gocognit,gocyclo // branch-5 
 			appendCustomStaticLensesForShard(prep, req, &tasks, &skipped, lenses, s, &scoped, nonTier3Light)
 			continue
 		}
-		o.appendCoreTaskIfEnabled(prep, req, &tasks, &skipped, lenses, lensIDCorrectness, s, &scoped, nil, false, "")
+		appendLightSweepCorrectness(o, prep, req, &tasks, &skipped, lenses, s, &scoped)
+		o.appendSecurityForShard(prep, req, &tasks, &skipped, lenses, s, &scoped)
 		o.appendStandardsForShard(prep, req, &tasks, &skipped, lenses, s, &scoped, true)
 		o.appendSimplificationIfEnabled(prep, req, &tasks, lenses, s, &scoped)
 		appendCustomStaticLensesForShard(prep, req, &tasks, &skipped, lenses, s, &scoped, true)
@@ -614,11 +655,11 @@ func appendCustomStaticLensesForShard(
 }
 
 func shouldRunBranch4LightSweep(route waveRouteDecision, plan WaveShardPlan) bool { //nolint:gocritic // value route mirrors computeWaveRoute output
-	if route.Branch != 4 || len(plan.LightShards) == 0 {
+	if route.Branch != 4 {
 		return false
 	}
 	if route.Counts.NonT3() >= 8 || route.Counts.NTest >= 2 {
-		return true
+		return len(plan.LightShards) > 0
 	}
 	pureTestUnits := 0
 	for i := range plan.LightShards {
@@ -627,6 +668,24 @@ func shouldRunBranch4LightSweep(route waveRouteDecision, plan WaveShardPlan) boo
 		}
 	}
 	return pureTestUnits >= 2
+}
+
+func prepareTier0DocShardArchitectureContext(scoped *RepoContextSummary, model string) {
+	if scoped == nil {
+		return
+	}
+	caps := archInlineCapsForModel(model)
+	packed := diffpack.PackArchitectureDiff(scoped.NetDiff, &diffpack.PackOptions{
+		MaxBytes:    caps.ShardEff,
+		MaxRawBytes: caps.ShardRaw,
+		ExplicitT0:  buildArchExplicitT0(scoped),
+	})
+	packed.ExcludedLockfiles = 0
+	packed.ExcludedTests = 0
+	packed.ExcludedDocs = 0
+	scoped.ArchPackedDiff = &packed
+	scoped.ArchCrossShardR1 = ""
+	scoped.ArchShardPath = false
 }
 
 func securityLensSkipReason(prep *round1Prep, security *lens.ResolvedLens, files []string) string {

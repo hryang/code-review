@@ -38,6 +38,7 @@ const (
 type leadRoute struct {
 	Runner            string
 	Model             string
+	Tier              string
 	Reason            string
 	CrossLensConflict bool
 }
@@ -220,7 +221,7 @@ func resolveLeadTierRoute(cfg *config.Config, tier, reason string) leadRoute {
 			model = config.DefaultLensModel
 		}
 	}
-	return leadRoute{Runner: runnerName, Model: model, Reason: reason}
+	return leadRoute{Runner: runnerName, Model: model, Tier: tier, Reason: reason}
 }
 
 func selectRound1LeadRoute(cfg *config.Config, clusters []CandidateCluster, designDocs []string) leadRoute {

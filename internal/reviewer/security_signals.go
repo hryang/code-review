@@ -62,7 +62,7 @@ func AnalyzeSecuritySignals(netDiff string, changedFiles []string) SecuritySigna
 
 	for _, raw := range changedFiles {
 		lower := strings.ToLower(diffpack.NormalizeRepoPath(raw))
-		if lower == "" {
+		if lower == "" || diffpack.IsDocPath(lower) {
 			continue
 		}
 		for _, d := range securitySignalDomainsForPath(lower) {

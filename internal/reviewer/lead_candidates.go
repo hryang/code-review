@@ -3,6 +3,7 @@ package reviewer
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -263,7 +264,11 @@ func candidateDimensionLensID(entry markdownEntry, rep *LensReport) string {
 		sample = entry.heading + "\n" + sample
 	}
 	if m := candidateDimensionTagRE.FindStringSubmatch(sample); len(m) == 2 {
-		return strings.ToLower(m[1])
+		tag := strings.ToLower(m[1])
+		if tag != base && (rep == nil || !slices.Contains(rep.AbsorbedLenses, tag)) {
+			return base
+		}
+		return tag
 	}
 	return base
 }

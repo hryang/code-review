@@ -559,6 +559,7 @@ func (o *Orchestrator) invokeLeadRound2Plan(
 		plan:       *plan,
 		runnerName: tierRoute.Runner,
 		model:      tierRoute.Model,
+		tier:       tierRoute.Tier,
 		reason:     tierRoute.Reason,
 		prompt:     plan.Prompt,
 	}
@@ -646,6 +647,7 @@ type leadRound2ChunkOutcome struct {
 	prompt       string
 	runnerName   string
 	model        string
+	tier         string
 	reason       string
 }
 
@@ -773,6 +775,9 @@ func mergeLeadRound2DeltaFindings(outcomes []leadRound2ChunkOutcome) []protocol.
 		}
 		for j := range outcome.output.DeltaNewFindings {
 			finding := outcome.output.DeltaNewFindings[j]
+			if strings.TrimSpace(finding.LensTier) == "" && strings.TrimSpace(outcome.tier) != "" {
+				finding.LensTier = outcome.tier
+			}
 			normalizeLeadDeltaFindingFields(&finding)
 			key := leadDeltaFindingDedupeKey(&finding)
 			if seen[key] {
@@ -1590,6 +1595,7 @@ func appendSkippedLens(
 		Model:           l.Model,
 		Status:          telemetry.RunnerStatusSkipped,
 		SkipOrErrorCode: reason,
+		SecuritySignals: securitySignalsForReport(&prep.repoCtx),
 	})
 	return skipped
 }
@@ -1923,6 +1929,7 @@ func (o *Orchestrator) executeVerificationLens(
 			DurationMs:       elapsedMs(dur),
 			OutputBytes:      int64(len(outcome.Report)),
 			VerificationMode: string(outcome.Mode),
+			SecuritySignals:  securitySignalsForReport(&prep.repoCtx),
 		}
 		fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, effRunner, effModel, outcome.Tokens))
 		prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
@@ -1957,6 +1964,7 @@ func (o *Orchestrator) executeVerificationLens(
 		DurationMs:       elapsedMs(dur),
 		OutputBytes:      int64(len(outcome.Report)),
 		VerificationMode: string(outcome.Mode),
+		SecuritySignals:  securitySignalsForReport(&prep.repoCtx),
 	}
 	fillTokenTelemetry(payload, finalizeInvocationTokens(&prep.cfg, l.ID, effRunner, effModel, outcome.Tokens))
 	prep.rec.RecordRunnerInvocation(req.SessionID, prep.round, payload)
@@ -2052,6 +2060,9 @@ func shouldDisableSkillLensTools(l *lens.ResolvedLens, repoCtx *RepoContextSumma
 	if l == nil {
 		return false
 	}
+	if l.ResolvedSource != protocol.LensResolvedVendored {
+		return false
+	}
 	if l.ID == lensIDArchitecture {
 		return archPromptCompleteForLens(l, repoCtx, l.Model)
 	}
@@ -2059,9 +2070,6 @@ func shouldDisableSkillLensTools(l *lens.ResolvedLens, repoCtx *RepoContextSumma
 		return true
 	}
 	if l.HeavyHost {
-		return false
-	}
-	if l.ResolvedSource != protocol.LensResolvedVendored {
 		return false
 	}
 	switch l.ID {
@@ -2124,6 +2132,7 @@ func (o *Orchestrator) executeSkillLens(
 		lens:                l,
 		repoCtx:             repoCtx,
 		architectureSignals: effectiveArchSignals(prep, l),
+		securitySignals:     securitySignalsForReport(repoCtx),
 		runner:              r,
 		runnerName:          runnerName,
 		model:               l.Model,
@@ -2239,6 +2248,7 @@ func (*Orchestrator) recordLensFailure(
 		Status:              telStatus,
 		SkipOrErrorCode:     warnCode,
 		ArchitectureSignals: effectiveArchSignals(prep, l),
+		SecuritySignals:     securitySignalsForReport(repoCtx),
 		DurationMs:          elapsedMs(dur),
 		PromptBytes:         promptBytes,
 		MaxTurns:            intPtrIfPositive(maxTurns),
@@ -2445,6 +2455,7 @@ func applyLeadPrepassPrep(opts *LeadPrepassOptions, prep *round1Prep, reports []
 	}
 	opts.Precedents = prep.allPrecedents
 	opts.DesignDocs = prep.repoCtx.Architecture.ModifiedDesignDocs
+	opts.StaticDiagnostics = prep.repoCtx.StaticDiagnostics
 	opts.LensTiers = leadPrepassLensTiers(prep, reports)
 }
 

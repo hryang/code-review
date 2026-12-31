@@ -56,10 +56,11 @@ const (
 // capped below the raw context window so large-window models do not suffer
 // attention dilution or long-thinking timeout amplification.
 type PackingProfile struct {
-	Tier      string
-	SoftBytes int
-	HardBytes int
-	SoftFiles int
+	Tier            string
+	SoftBytes       int
+	HardBytes       int
+	SoftFiles       int
+	ExplicitFileCap int
 }
 
 // PackingProfileForModel resolves the four-tier static packing profile for
@@ -188,8 +189,11 @@ func clampPackingProfileSession(profile PackingProfile, session config.SessionCo
 		(session.ShardMaxDiffBytesExplicit || session.ShardMaxDiffBytes != config.DefaultShardMaxDiffBytes) {
 		profile = profile.clampDownwards(session.ShardMaxDiffBytes)
 	}
-	if session.ShardMaxFiles > 0 && session.ShardMaxFiles < profile.SoftFiles {
-		profile.SoftFiles = session.ShardMaxFiles
+	if session.ShardMaxFiles > 0 && session.ShardMaxFiles != config.DefaultShardMaxFiles {
+		profile.ExplicitFileCap = session.ShardMaxFiles
+		if session.ShardMaxFiles < profile.SoftFiles {
+			profile.SoftFiles = session.ShardMaxFiles
+		}
 	}
 	return profile
 }
@@ -228,27 +232,19 @@ func LensPackingProfile(l *lens.ResolvedLens, session config.SessionConfig) Pack
 
 // singleSessionFileCap returns the branch-4 whole-package file cap.
 func singleSessionFileCap(profile PackingProfile) int {
+	base := 3
 	switch profile.Tier {
 	case PackingTierS:
-		// Tier S default SoftFiles is 12, but the branch-4 whole-package cap
-		// is 15 unless an explicit session.shard_max_files clamps it lower.
-		if profile.SoftFiles > 0 && profile.SoftFiles != 12 && profile.SoftFiles < 15 {
-			return profile.SoftFiles
-		}
-		return 15
+		base = 15
 	case PackingTierA:
-		if profile.SoftFiles > 0 && profile.SoftFiles < 8 {
-			return profile.SoftFiles
-		}
-		return 8
+		base = 8
 	case PackingTierB:
-		if profile.SoftFiles > 0 && profile.SoftFiles < 5 {
-			return profile.SoftFiles
-		}
-		return 5
-	default:
-		return 3
+		base = 5
 	}
+	if profile.ExplicitFileCap > 0 && profile.ExplicitFileCap < base {
+		return profile.ExplicitFileCap
+	}
+	return base
 }
 
 // archRefT0CapsForModel returns the dedicated reference-T0 architecture caps

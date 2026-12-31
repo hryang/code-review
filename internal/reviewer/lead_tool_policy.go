@@ -45,7 +45,16 @@ func reportHasUnresolvedExternalProse(rep *LensReport) bool {
 	if rep == nil || rep.Source == protocol.LensResolvedVendored {
 		return false
 	}
-	return isSubstantiveFallback(strings.TrimSpace(rep.Report))
+	trimmed := strings.ToLower(strings.TrimSpace(rep.Report))
+	if trimmed == "" {
+		return false
+	}
+	for _, clean := range []string{"no issues found", "no issues", "no findings", "clean"} {
+		if trimmed == clean || strings.Trim(trimmed, ".!") == clean {
+			return false
+		}
+	}
+	return true
 }
 
 func reportsHaveUnresolvedExternalProse(reports []LensReport) bool {

@@ -6,7 +6,6 @@ import (
 
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/diffpack"
-	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/memory"
 )
 
@@ -127,5 +126,24 @@ func TestLeadToolPolicyConditionalMatrix(t *testing.T) {
 	if leadBatchNeedsTools(selfVerifiedHeavy, nil, nil) {
 		t.Fatal("self-verified clean heavy candidate should remain zero-tool")
 	}
-	_ = lens.ResolvedLens{}
+}
+
+func TestLockfileOnlyChangesDoNotActivateArchitectureTopologySignal(t *testing.T) {
+	netDiff := "diff --git a/go.sum b/go.sum\n--- a/go.sum\n+++ b/go.sum\n@@ -1 +1 @@\n-old h1:aaa\n+new h1:bbb\n" +
+		"diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\n--- a/pnpm-lock.yaml\n+++ b/pnpm-lock.yaml\n@@ -1 +1 @@\n-lockfileVersion: 8\n+lockfileVersion: 9\n"
+	manifest := BuildDiffManifest(netDiff, []string{"go.sum", "pnpm-lock.yaml"})
+	lockRes := AnalyzeArchitecture("", netDiff, &manifest, nil, nil)
+	if lockRes.Active {
+		t.Fatalf("lockfile-only change activated architecture: %+v", lockRes)
+	}
+	for _, sig := range lockRes.Signals {
+		if sig == signalTopologyOrManifest {
+			t.Fatalf("lockfile-only change emitted %s: %+v", signalTopologyOrManifest, lockRes)
+		}
+	}
+	manifestMod := BuildDiffManifest("diff --git a/go.mod b/go.mod\n--- a/go.mod\n+++ b/go.mod\n@@ -1 +1 @@\n-go 1.24\n+go 1.25\n", []string{"go.mod"})
+	modRes := AnalyzeArchitecture("", "diff --git a/go.mod b/go.mod\n--- a/go.mod\n+++ b/go.mod\n@@ -1 +1 @@\n-go 1.24\n+go 1.25\n", &manifestMod, nil, nil)
+	if !modRes.Active {
+		t.Fatalf("go.mod manifest change should activate architecture topology signal: %+v", modRes)
+	}
 }

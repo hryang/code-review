@@ -39,8 +39,8 @@ type StaticDiagnostics struct {
 }
 
 // CollectStaticDiagnostics probes a Go repository with `go vet`, redirecting
-// temp/cache environment variables to a disposable directory so the reviewed
-// repository is never written, filters warnings to changed files only, and
+// temp/cache environment variables outside the reviewed repository so it is
+// never written, filters warnings to changed files only, and
 // returns a <= 4 KiB effective block. Missing go/go.mod or a timeout returns
 // the zero value silently.
 //
