@@ -218,8 +218,9 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 
 	factory := func(c *eval.Case, variant string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
+		hunterJSON := mustMarshalHunterForCase(c)
+		for _, role := range []string{"hunter", "spec_contract", "verification"} {
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: hunterJSON}})
 		}
 		registerCaseLeadResponses(sr, c, variant)
 		return sr
@@ -241,10 +242,11 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 	}
 
 	// Early stop after only the head anchor must fail the high-density probe.
-	earlyStopFactory := func(_ *eval.Case, _ string) protocol.Runner {
+	earlyStopFactory := func(c *eval.Case, _ string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
+		hunterJSON := mustMarshalHunterForCase(c)
+		for _, role := range []string{"hunter", "spec_contract", "verification"} {
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: hunterJSON}})
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{
 			JSON: mustMarshalRound1([]eval.Anchor{highDensity.MustCatch[0]}, nil),
@@ -263,10 +265,11 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 	}
 
 	// Architecture duplicating a blocking finding for the pure 1-hop detail fails.
-	dupFactory := func(_ *eval.Case, _ string) protocol.Runner {
+	dupFactory := func(c *eval.Case, _ string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
+		hunterJSON := mustMarshalHunterForCase(c)
+		for _, role := range []string{"hunter", "spec_contract", "verification"} {
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: hunterJSON}})
 		}
 		payload := map[string]any{
 			"new_findings": []map[string]any{
@@ -305,10 +308,11 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 	}
 
 	// Alternate caller anchor (pkg/b/loader.go) also satisfies Stage D correctness handoff.
-	altFactory := func(_ *eval.Case, _ string) protocol.Runner {
+	altFactory := func(c *eval.Case, _ string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
+		hunterJSON := mustMarshalHunterForCase(c)
+		for _, role := range []string{"hunter", "spec_contract", "verification"} {
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: hunterJSON}})
 		}
 		payload := map[string]any{
 			"new_findings": []map[string]any{

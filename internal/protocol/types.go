@@ -759,7 +759,29 @@ const (
 	ReasoningEffortMedium ReasoningEffort = "medium"
 	// ReasoningEffortHigh enables deep reasoning for built-in lenses and adversarial review.
 	ReasoningEffortHigh ReasoningEffort = "high"
+	// ReasoningEffortXHigh enables extra-high reasoning depth on supported runners.
+	ReasoningEffortXHigh ReasoningEffort = "xhigh"
 )
+
+// ReviewTier selects single-hunter (base) vs cross-family dual-hunter (plus) execution.
+type ReviewTier string
+
+const (
+	// ReviewTierBase runs a single primary heavy hunter per heavy LCU.
+	ReviewTierBase ReviewTier = "base"
+	// ReviewTierPlus runs cross-family hunters concurrently on each heavy LCU.
+	ReviewTierPlus ReviewTier = "plus"
+)
+
+// Valid reports whether t is empty (unset) or a recognized ReviewTier.
+func (t ReviewTier) Valid() bool {
+	switch t {
+	case "", ReviewTierBase, ReviewTierPlus:
+		return true
+	default:
+		return false
+	}
+}
 
 // Runner executes a single headless Review Lens or Lead Reviewer invocation.
 type Runner interface {
@@ -840,6 +862,7 @@ type Round1Request struct {
 	NoExecVerify     bool
 	NoCache          bool
 	Style            bool
+	Tier             ReviewTier
 	PriorInputTokens int64
 	MaxInputTokens   int64
 }

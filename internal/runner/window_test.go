@@ -14,6 +14,8 @@ func TestResolveModelContextWindow(t *testing.T) {
 		{runner: "claude", model: "claude-opus-4-1", want: 200000},
 		{runner: "codex", model: "gpt-4.1", want: 200000},
 		{runner: "codex", model: "gpt-5", want: 200000},
+		{runner: "codex", model: "gpt-6.2-sol", want: 200000},
+		{runner: "codex", model: "gpt-6.3-astra", want: 200000},
 		{runner: "codex", model: "o3-mini", want: 200000},
 		{runner: "codex", model: "o4-mini", want: 200000},
 		{runner: "claude", model: "deepseek-chat", want: 131072},

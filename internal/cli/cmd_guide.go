@@ -60,7 +60,8 @@ func buildGuideEnvelope() guideEnvelope {
 		Commands: []guideCommand{
 			{Name: "guide", Usage: "cr guide [--json]", Summary: "Print the current binary protocol, exit codes, and payload schema."},
 			{Name: "skill", Usage: "cr skill setup|remove [flags]", Summary: "Manage the thin version-decoupled /cr host skill stub."},
-			{Name: "start", Usage: "cr start [--base <ref>] [--spec <path>] [--no-exec-verify] [--no-cache] [--json]", Summary: "Snapshot the workspace non-destructively and run a single-round Wave Sweep review."},
+			{Name: "start", Usage: "cr start [--base <ref>] [--spec <path>] [--tier base|plus] [--no-exec-verify] [--no-cache] [--json]", Summary: "Snapshot the workspace non-destructively and run the v2 Compile->Hunt->Falsify Round 1 review."},
+			{Name: "bench", Usage: "cr bench [--repo <path>] [--base <ref>] [--tier base|plus] [--instruction <file>] [--exec-verify]", Summary: "Run a single-pass Validation Bench review and emit {\"comments\": [...]} strictly to stdout."},
 			{Name: "status", Usage: "cr status [<session-id>] [--json]", Summary: "Inspect the active or specified Review Session and its Findings."},
 			{Name: "reply", Usage: "cr reply <session-id> --input <file|-> [--json]", Summary: "Submit structured Author Agent responses for Round 2..N incremental review."},
 			{Name: "resolve", Usage: "cr resolve <session-id> --action uphold|overrule|exempt [--json]", Summary: "Human arbitration command for an escalated Review Session."},

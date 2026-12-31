@@ -28,7 +28,7 @@ func TestEvalRunCaseAccumulatesRunnerUsage(t *testing.T) {
 		CostUSD:     0.5,
 	}
 	sr.SetDefault(testutil.ScriptedResponse{
-		Result: protocol.RunResult{Output: "## Checked\nNo issues found.\n", Tokens: usage},
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`), Tokens: usage},
 	})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{
@@ -67,7 +67,7 @@ func TestEvalRunCaseOmitsUnreportedUsage(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	sr.SetDefault(testutil.ScriptedResponse{
-		Result: protocol.RunResult{Output: "## Checked\nNo issues found.\n"},
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)},
 	})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},

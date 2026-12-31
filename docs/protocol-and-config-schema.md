@@ -385,3 +385,16 @@ Round 2..N 实证预跑与后置确定性钳制（Spec 12 / Spec 21 / Spec 22）
 - **能力下钳与双池路由**：`PackingProfile` 新增 `HeavyPackingProfile`/`LightPackingProfile`/`LensPackingProfile` 与 `PlanWaveShards`/`WaveShardPlan`；`singleSessionFileCap` 为 `Tier S: 15`、`Tier A: 8`、`Tier B: 5` 并受显式 `session.shard_max_files`/`shard_max_diff_bytes` 向下钳位。分支 1–6 覆盖 `NoHeavyHost`/`DocHeavyHost`/`ProductionHeavyHost`；`LensRunSummary`、`LensReport`（`reviewer`/`replay`）与 `runner_invocation` 新增可选 `lens_tier`、`absorbed_lenses`、`zero_tool`。`protocol.LeadNewFinding`/`LeadDeltaFinding`/`Finding` 新增可选 `lens_tier`（Go 填充，不入 LLM JSON Schema），Round 2 以 `Finding.LensTier` 驱动 `hasActiveHeavyFinding`。
 - **两段式 `verification` 与 `VerificationMode`**：新增 `protocol.VerificationMode`（`empirical_exec` | `static_readonly_fallback`），映射至 `VerificationOutcome.Mode` 与 `runner_invocation.verification_mode`。阶段 1 由 Go 进程在宿主内核沙箱可用时于 `/tmp/cr-verify-*` 确定性执行基线测试；阶段 2 在 Runner 无原生沙箱（如 `qodercli` 保持 `Read,Grep,Glob` 锁，严禁解锁 `Bash`/`Write`）或宿主沙箱不可用时走 `SandboxRepoReadOnly` 静态反证，`EnvUnavailable=false` 且报告顶部强制 `[STATIC READ-ONLY FALSIFICATION — NO PROBE EXECUTED]`、剥离 `VERIFICATION_STATUS: pass`；此模式 `runner_invocation.sandbox_mode` 记为 `repo-read-only`。Round 2 `RunReplyVerification` 为纯 Go 确定性测试执行，宿主沙箱不可用时 `Status=env_unavailable` 且 `PassedScopes == nil`，绝不以静态回退合成假绿。
 - **零 Token 静态诊断**：可选 `<cr_static_diagnostics tool="go vet">` 由 `CollectStaticDiagnostics` 在 `<= 15 s` 硬超时内运行，重定向临时/缓存环境变量与 `GOFLAGS=-mod=readonly`/`GOPROXY=off` 确保零写被审仓库，仅保留改动 `.go` 文件告警并截断至 `<= 4 KiB eff`，注入合并主审第 1 轮 Lead 提示词；其摘要写入 `waveCheckpoint.taskFingerprint` 的 `StaticDiagnosticsDigest`，变更即失效旧缓存（`prompt_schema_version=5`）。
+
+## 七、`cr v2` 增量协议与配置契约（ADR-0015 / Spec 24）
+
+- **配置扩展**：
+  - `session.default_tier`: `"base"` | `"plus"`（默认 `"base"`），控制 `cr start` 未显式传 `--tier` 时的默认审查档位。
+  - `models.plus`: 可选跨家族猎手配置列表（每项含 `runner`、`model`、可选 `pricing`），在 `--tier plus` 下与 `models.heavy` 并发执行于每个重 LCU。
+- **CLI 命令扩展**：
+  - `cr start --tier base|plus`：选择单猎手 `base` 或跨家族双猎手 `plus` 模式。
+  - `cr bench [--repo <dir>] [--base <ref>] [--instruction <path>] [--tier base|plus] [--no-exec-verify]`：解析可选 Validation Bench `instruction.md` base64 坐标并运行 Round 1，严格向 `stdout` 输出 `{"comments": [{"file_path", "start_line", "end_line", "severity", "body"}]}` JSON；成功退出 `0`，仅运行期故障退出 `1`。
+- **内部推理与阶段角色**：
+  - `ReasoningEffort` 新增 `"xhigh"`（Codex `-c model_reasoning_effort="xhigh"`，Agy `--effort xhigh`）。
+  - Stage 1 使用 `Role: "hunter"`（直出 `HunterOutputSchema` JSON）与多 LCU 全局规格对齐 `Role: "spec_contract"`；Stage 2/3 使用 `Role: "lead_reviewer"`（`LeadRound1JSONSchema` / `LeadRound2JSONSchema`）。
+- **Codex Runner 安全与计费契约**：移除 `ReadOnlyDirs -> --add-dir` 可写根映射；强制注入 `-c approval_policy="never"`、`-c web_search="disabled"`、`--disable collab`、`--disable multi_agent_v2` 及新建临时会话 `--ephemeral`；累加 `cached_input_tokens`、`cache_write_input_tokens`、`turn.completed` 轮次并钳制 `uncached_input_tokens = max(0, input - cached - cache_write)`。

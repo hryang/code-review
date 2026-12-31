@@ -30,7 +30,22 @@ set -eu
 prompt="$(cat)"
 printf '%%s\n' "$*" >> %q
 case "$prompt" in
-  *"[JSON_SCHEMA_CONTRACT]"*)
+  *"<cr_hunter"*|*"<cr_spec_contract"*)
+    case "$*" in
+      *"--no-session-persistence"*) ;;
+      *) echo "missing --no-session-persistence on hunter: $*" >&2; exit 5 ;;
+    esac
+    case "$*" in
+      *"--strict-mcp-config"*) ;;
+      *) echo "missing --strict-mcp-config on hunter: $*" >&2; exit 6 ;;
+    esac
+    case "$*" in
+      *"--tools Read,Grep,Glob"*) ;;
+      *) echo "missing read-only tools lock on hunter: $*" >&2; exit 7 ;;
+    esac
+    printf '%%s\n' '{"session_id":"qoder-hunter-ephemeral","is_error":false,"result":"{\"findings\":[{\"dimension\":\"correctness\",\"priority\":1,\"confidence\":0.9,\"file\":\"auth/token.go\",\"start_line\":5,\"end_line\":5,\"title\":\"stub validation\",\"summary\":\"token validation always returns true\",\"evidence\":\"auth/token.go:5\",\"rule_or_spec_ref\":\"\",\"verification_level\":\"none\"}]}","usage":{"input_tokens":5,"output_tokens":3}}'
+    ;;
+  *"<cr_falsifier"*|*"<cr_reply_verifier"*)
     count=0
     if [ -f %q ]; then
       count="$(cat %q)"
@@ -46,7 +61,7 @@ case "$prompt" in
         *"[SCHEMA_VALIDATION_ERROR]"*) ;;
         *) echo "missing SCHEMA_VALIDATION_ERROR on retry" >&2; exit 2 ;;
       esac
-      printf '%%s\n' '{"session_id":"qoder-lead-1","is_error":false,"result":"{\"new_findings\":[{\"lenses\":[\"spec\",\"correctness\"],\"severity\":\"blocking\",\"file\":\"auth/token.go\",\"start_line\":5,\"end_line\":5,\"title\":\"Always returns true\",\"summary\":\"Token validation is stubbed\",\"evidence\":\"auth/token.go:5 return true\",\"rule_or_spec_ref\":\"rfcs/auth.md\",\"requires_verification\":false}],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":20,"output_tokens":10}}'
+      printf '%%s\n' '{"session_id":"qoder-lead-1","is_error":false,"result":"{\"new_findings\":[{\"lenses\":[\"spec\",\"correctness\"],\"severity\":\"blocking\",\"file\":\"auth/token.go\",\"start_line\":5,\"end_line\":5,\"title\":\"Always returns true\",\"summary\":\"Token validation is stubbed\",\"evidence\":\"auth/token.go:5 return true\",\"rule_or_spec_ref\":\"rfcs/auth.md\",\"requires_verification\":false,\"verification_level\":\"none\"}],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":20,"output_tokens":10}}'
       exit 0
     fi
     case "$*" in
@@ -59,19 +74,7 @@ case "$prompt" in
     printf '%%s\n' '{"session_id":"qoder-lead-2","is_error":false,"result":"{\"finding_updates\":[{\"finding_id\":\"F-001\",\"next_status\":\"fixed\",\"reviewer_note\":\"verified fix\"}],\"delta_new_findings\":[],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":15,"output_tokens":8}}'
     ;;
   *)
-    case "$*" in
-      *"--no-session-persistence"*) ;;
-      *) echo "missing --no-session-persistence on lens: $*" >&2; exit 5 ;;
-    esac
-    case "$*" in
-      *"--strict-mcp-config"*) ;;
-      *) echo "missing --strict-mcp-config on lens: $*" >&2; exit 6 ;;
-    esac
-    case "$*" in
-      *"--tools Read,Grep,Glob"*) ;;
-      *) echo "missing read-only tools lock on lens: $*" >&2; exit 7 ;;
-    esac
-    printf '%%s\n' '{"session_id":"qoder-lens-ephemeral","is_error":false,"result":"## Lens\n- [blocking] auth/token.go:5-5 | stub validation | Evidence: token validation always returns true | Rule: - | Boundary: -","usage":{"input_tokens":5,"output_tokens":3}}'
+    printf '%%s\n' '{"session_id":"qoder-other","is_error":false,"result":"## Verification\nChecked.","usage":{"input_tokens":5,"output_tokens":3}}'
     ;;
 esac
 `, logFile, countFile, countFile, countFile)
@@ -84,24 +87,14 @@ esac
 		t.Fatalf("mkdir CRHome: %v", err)
 	}
 	cfgYAML := `
-lead_reviewer:
-  runner: qoder
-lenses:
-  spec:
-    runner: qoder
-  standards:
+models:
+  heavy:
     runner: qodercli
     model: qoder-standards-model
-  architecture:
+  light:
     runner: qoder
-  correctness:
-    runner: qoder
-  simplification:
-    runner: qoder
-  verification:
-    runner: qoder
-  security:
-    runner: qoder
+lead_reviewer:
+  runner: qoder
 `
 	if err := os.WriteFile(filepath.Join(f.CRHome, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
 		t.Fatalf("write config.yaml: %v", err)
@@ -182,15 +175,15 @@ lenses:
 	f.AssertGitIndexAndHeadUntouched(realState)
 }
 
-func TestQoderStartWithQoderSkillsCustomLens(t *testing.T) {
+func TestQoderStartWithScopedAgentsInstructions(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	f.WriteFile("pkg/svc.go", []byte("package pkg\n\nfunc Hello() string { return \"ok\" }\n"))
-	const customMarker = "QODER_CUSTOM_LENS_MARKER_42"
-	f.WriteFile(".qoder/skills/custom-audit/SKILL.md", []byte("---\nname: custom-audit\ndescription: Custom Qoder audit lens\n---\n\n"+customMarker+"\nCheck exported API behavior.\n"))
+	const customMarker = "QODER_SCOPED_AGENTS_MARKER_42"
+	f.WriteFile("pkg/AGENTS.md", []byte("# Scoped Rules\n\n"+customMarker+"\nCheck exported API behavior.\n"))
 	realState := f.SnapshotRealGitState()
 
 	binDir := t.TempDir()
-	markerFile := filepath.Join(t.TempDir(), "saw-custom-lens.txt")
+	markerFile := filepath.Join(t.TempDir(), "saw-scoped-agents.txt")
 	fakeQoder := filepath.Join(binDir, "qodercli")
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
@@ -199,10 +192,7 @@ case "$prompt" in
   *%q*) printf 'seen' > %q ;;
 esac
 case "$prompt" in
-  *"[JSON_SCHEMA_CONTRACT]"*)
-    printf '%%s\n' '{"session_id":"qoder-custom-lead","is_error":false,"result":"{\"new_findings\":[],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":10,"output_tokens":5}}'
-    ;;
-  *)
+  *"<cr_hunter"*|*"<cr_spec_contract"*)
     case "$*" in
       *"--no-session-persistence"*) ;;
       *) echo "missing --no-session-persistence" >&2; exit 2 ;;
@@ -215,7 +205,13 @@ case "$prompt" in
       *"--tools Read,Grep,Glob"*) ;;
       *) echo "missing read-only tools lock" >&2; exit 4 ;;
     esac
-    printf '%%s\n' '{"is_error":false,"result":"## Lens\nChecked.","usage":{"input_tokens":5,"output_tokens":3}}'
+    printf '%%s\n' '{"is_error":false,"result":"{\"findings\":[]}","usage":{"input_tokens":5,"output_tokens":3}}'
+    ;;
+  *"<cr_falsifier"*|*"<cr_reply_verifier"*)
+    printf '%%s\n' '{"session_id":"qoder-custom-lead","is_error":false,"result":"{\"new_findings\":[],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":10,"output_tokens":5}}'
+    ;;
+  *)
+    printf '%%s\n' '{"is_error":false,"result":"## Verification\nChecked.","usage":{"input_tokens":5,"output_tokens":3}}'
     ;;
 esac
 `, customMarker, markerFile)
@@ -228,24 +224,13 @@ esac
 		t.Fatalf("mkdir CRHome: %v", err)
 	}
 	cfgYAML := `
+models:
+  heavy:
+    runner: qoder
+  light:
+    runner: qoder
 lead_reviewer:
   runner: qoder
-lenses:
-  spec:
-    runner: qoder
-    skill: custom-audit
-  standards:
-    runner: qoder
-  architecture:
-    runner: qoder
-  correctness:
-    runner: qoder
-  simplification:
-    runner: qoder
-  verification:
-    runner: qoder
-  security:
-    runner: qoder
 `
 	if err := os.WriteFile(filepath.Join(f.CRHome, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
 		t.Fatalf("write config.yaml: %v", err)
@@ -263,7 +248,7 @@ lenses:
 	}
 
 	if _, err := os.Stat(markerFile); err != nil {
-		t.Fatalf("expected qodercli to receive custom lens from .qoder/skills/custom-audit/SKILL.md: %v", err)
+		t.Fatalf("expected qodercli hunter to receive scoped rules from pkg/AGENTS.md: %v", err)
 	}
 
 	f.AssertWorkspaceUntouched(realState)

@@ -88,6 +88,7 @@ var subcommands = map[string]commandFunc{
 	"stats":     runStats,
 	"doctor":    runDoctor,
 	"eval":      runEval,
+	"bench":     runBench,
 	"upgrade":   runUpgrade,
 	"version":   runVersion,
 }
@@ -199,6 +200,7 @@ Commands:
   stats       Show local Review Session telemetry and attribution stats
   doctor      Run pure read-only environment and runner diagnostics
   eval        Run golden evaluation suite and print report strictly to stdout
+  bench       Run single-pass Validation Bench review and emit comments JSON to stdout
   upgrade     Check for or install a verified static binary release
   version     Print CLI version, commit, build date, and schema version
 

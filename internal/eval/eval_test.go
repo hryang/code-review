@@ -73,9 +73,10 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 
 	factory := func(c *eval.Case, variant string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
+		hunterJSON := mustMarshalHunterForCase(c)
+		for _, role := range []string{"hunter", "spec_contract", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
-				Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"},
+				Result: protocol.RunResult{JSON: hunterJSON},
 			})
 		}
 		registerCaseLeadResponses(sr, c, variant)
@@ -493,6 +494,57 @@ func mustMarshalRound1(anchors []eval.Anchor, suppressed []protocol.SuppressedFi
 		SuppressedByPrecedent: suppressed,
 	}
 	raw, err := json.Marshal(out)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+func mustMarshalHunterForCase(c *eval.Case) []byte {
+	var findings []map[string]any
+	addAnchor := func(a *eval.Anchor) {
+		s := max(1, a.StartLine)
+		e := max(s, a.EndLine)
+		findings = append(findings, map[string]any{
+			"dimension":          "correctness",
+			"priority":           1,
+			"confidence":         0.9,
+			"file":               a.File,
+			"start_line":         s,
+			"end_line":           e,
+			"title":              "Candidate " + a.ID,
+			"summary":            strings.Join(a.Keywords, " "),
+			"evidence":           a.File + " violates invariant",
+			"rule_or_spec_ref":   "",
+			"verification_level": "none",
+		})
+	}
+	switch {
+	case c != nil && len(c.MustCatch) > 0:
+		addAnchor(&c.MustCatch[0])
+	case c != nil && c.Learn != nil && len(c.Learn.ClosedLoopMustCatch) > 0:
+		addAnchor(&c.Learn.ClosedLoopMustCatch[0])
+	case c != nil && c.Learn != nil && len(c.Learn.ClosedLoopMustSuppress) > 0:
+		addAnchor(&c.Learn.ClosedLoopMustSuppress[0])
+	case c != nil && len(c.Changes) > 0:
+		ch := &c.Changes[0]
+		findings = append(findings, map[string]any{
+			"dimension":          "correctness",
+			"priority":           2,
+			"confidence":         0.5,
+			"file":               ch.Path,
+			"start_line":         1,
+			"end_line":           1,
+			"title":              "Probe candidate",
+			"summary":            "candidate check on " + ch.Path,
+			"evidence":           ch.Path + ":1",
+			"rule_or_spec_ref":   "",
+			"verification_level": "none",
+		})
+	default:
+		findings = []map[string]any{}
+	}
+	raw, err := json.Marshal(map[string]any{"findings": findings})
 	if err != nil {
 		panic(err)
 	}

@@ -520,17 +520,20 @@ func TestCodexRunnerLargeStdinSandboxResumeAndJSONL(t *testing.T) {
 	if capData.Args[len(capData.Args)-1] != "-" {
 		t.Errorf("expected trailing '-' stdin marker, got %v", capData.Args)
 	}
-	for _, want := range []string{"exec", "--skip-git-repo-check", "-s", "read-only", "-C", workDir, "--add-dir", refDir, "resume", "-m", "o3", "--json", "-o", "--output-schema", "thr-prev"} {
+	for _, want := range []string{"exec", "--skip-git-repo-check", "-s", "read-only", "-C", workDir, "-c", `approval_policy="never"`, "-c", `web_search="disabled"`, "--disable", "collab", "--disable", "multi_agent_v2", "resume", "-m", "o3", "--json", "-o", "--output-schema", "thr-prev"} {
 		if !slices.Contains(capData.Args, want) {
 			t.Errorf("missing expected arg %q in %v", want, capData.Args)
 		}
 	}
+	if slices.Contains(capData.Args, "--add-dir") {
+		t.Errorf("codex args must never map ReadOnlyDirs to writable --add-dir: %v", capData.Args)
+	}
+	if slices.Contains(capData.Args, "--ephemeral") {
+		t.Errorf("codex args must omit --ephemeral when resuming a session: %v", capData.Args)
+	}
 	// Ensure sandbox flags precede "resume".
 	if slices.Index(capData.Args, "-s") > slices.Index(capData.Args, "resume") {
 		t.Errorf("expected -s before resume subcommand: %v", capData.Args)
-	}
-	if !slices.Equal(capData.AddDirReads, []string{"codex-ref"}) {
-		t.Errorf("unexpected --add-dir reads: %v", capData.AddDirReads)
 	}
 	if !capData.SchemaExists || capData.SchemaBody != schema {
 		t.Errorf("schema file mismatch: exists=%v body=%q", capData.SchemaExists, capData.SchemaBody)
@@ -538,8 +541,8 @@ func TestCodexRunnerLargeStdinSandboxResumeAndJSONL(t *testing.T) {
 	if res.ResumeToken != "thr-456" {
 		t.Errorf("ResumeToken = %q, want thr-456", res.ResumeToken)
 	}
-	if res.Tokens.InputTokens != 300 || res.Tokens.OutputTokens != 90 {
-		t.Errorf("Tokens = %+v, want {300 90}", res.Tokens)
+	if res.Tokens.InputTokens != 300 || res.Tokens.CachedInputTokens != 80 || res.Tokens.UncachedInputTokens != 220 || res.Tokens.OutputTokens != 90 || res.Tokens.NumTurns != 1 {
+		t.Errorf("Tokens = %+v, want input=300 cached=80 uncached=220 out=90 turns=1", res.Tokens)
 	}
 	if string(bytes.TrimSpace(res.JSON)) != `{"finding_updates":[]}` {
 		t.Errorf("JSON = %q, want finding_updates object", string(res.JSON))
@@ -561,6 +564,7 @@ func TestCodexRunnerEphemeralAndRawMarkdown(t *testing.T) {
 		WorkDir:     t.TempDir(),
 		SandboxMode: protocol.SandboxEphemeralWorktreeExec,
 		Prompt:      "verify",
+		Ephemeral:   true,
 		Timeout:     10 * time.Second,
 	})
 	if err != nil {
@@ -572,15 +576,102 @@ func TestCodexRunnerEphemeralAndRawMarkdown(t *testing.T) {
 	if sIdx < 0 || sIdx+1 >= len(capData.Args) || capData.Args[sIdx+1] != "workspace-write" {
 		t.Fatalf("expected -s workspace-write, got %v", capData.Args)
 	}
+	if !slices.Contains(capData.Args, "--ephemeral") {
+		t.Fatalf("expected --ephemeral for fresh ephemeral codex run, got %v", capData.Args)
+	}
 	if slices.Contains(capData.Args, "--output-schema") {
 		t.Fatalf("unexpected --output-schema in raw markdown mode: %v", capData.Args)
 	}
 	if res.Output != "## Findings\n- none" {
 		t.Fatalf("Output = %q", res.Output)
 	}
-	if res.ResumeToken != "thr-md" {
-		t.Fatalf("ResumeToken = %q, want thr-md", res.ResumeToken)
+	if res.ResumeToken != "" {
+		t.Fatalf("expected cleared ResumeToken on ephemeral run, got %q", res.ResumeToken)
 	}
+}
+
+func TestCodexRunnerFencedJSONAndCacheClamp(t *testing.T) {
+	fake := newFakeCLI(t)
+	capturePath := filepath.Join(t.TempDir(), "capture.json")
+	jsonl := `{"type":"thread.started","thread_id":"thr-fence"}` + "\n" +
+		`{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":150,"cache_write_input_tokens":20,"output_tokens":40}}`
+
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("CR_HELPER_MODE", "codex_write_last")
+	t.Setenv("CR_HELPER_CAPTURE", capturePath)
+	t.Setenv("CR_HELPER_STDOUT", jsonl)
+	t.Setenv("CR_HELPER_LAST_MSG", "```json\n{\"findings\":[]}\n```")
+
+	r := NewCodexRunner(fake)
+	res, err := r.Run(t.Context(), protocol.RunRequest{
+		WorkDir:     t.TempDir(),
+		SandboxMode: protocol.SandboxRepoReadOnly,
+		Prompt:      "review",
+		JSONSchema:  `{"type":"object","required":["findings"]}`,
+		Timeout:     10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CodexRunner.Run: %v", err)
+	}
+	if string(bytes.TrimSpace(res.JSON)) != `{"findings":[]}` {
+		t.Fatalf("expected unfenced JSON, got %q", string(res.JSON))
+	}
+	if res.Tokens.UncachedInputTokens != 0 || res.Tokens.CachedInputTokens != 150 || res.Tokens.CacheWriteTokens != 20 || res.Tokens.NumTurns != 1 {
+		t.Fatalf("unexpected clamped tokens: %+v", res.Tokens)
+	}
+}
+
+func TestRunWithSchemaRetryAccumulatesAllTokenBuckets(t *testing.T) {
+	calls := 0
+	runnerStub := &retryTokenStub{run: func() (protocol.RunResult, error) {
+		calls++
+		if calls == 1 {
+			return protocol.RunResult{
+				JSON: []byte(`{"bad":true}`),
+				Tokens: protocol.TokenUsage{
+					InputTokens:         1000,
+					UncachedInputTokens: 300,
+					CacheWriteTokens:    100,
+					CachedInputTokens:   600,
+					OutputTokens:        50,
+					NumTurns:            2,
+					CostUSD:             0.12,
+					CostAccuracy:        protocol.CostAccuracyExact,
+				},
+			}, nil
+		}
+		return protocol.RunResult{
+			JSON: []byte(`{"findings":[]}`),
+			Tokens: protocol.TokenUsage{
+				InputTokens:         500,
+				UncachedInputTokens: 100,
+				CacheWriteTokens:    50,
+				CachedInputTokens:   350,
+				OutputTokens:        25,
+				NumTurns:            1,
+				CostUSD:             0.05,
+			},
+		}, nil
+	}}
+	res, err := RunWithSchemaRetry(t.Context(), runnerStub, protocol.RunRequest{
+		JSONSchema: `{"type":"object","required":["findings"]}`,
+	})
+	if err != nil || !res.Retried {
+		t.Fatalf("unexpected result: retried=%v err=%v", res.Retried, err)
+	}
+	if res.Tokens.InputTokens != 1500 || res.Tokens.UncachedInputTokens != 400 || res.Tokens.CacheWriteTokens != 150 ||
+		res.Tokens.CachedInputTokens != 950 || res.Tokens.OutputTokens != 75 || res.Tokens.NumTurns != 3 ||
+		res.Tokens.CostAccuracy != protocol.CostAccuracyExact {
+		t.Fatalf("retry tokens lost buckets: %+v", res.Tokens)
+	}
+}
+
+type retryTokenStub struct {
+	run func() (protocol.RunResult, error)
+}
+
+func (s *retryTokenStub) Run(_ context.Context, _ protocol.RunRequest) (protocol.RunResult, error) { //nolint:gocritic // satisfies protocol.Runner interface
+	return s.run()
 }
 
 func TestTimeoutKillsGrandchildProcessGroup(t *testing.T) {

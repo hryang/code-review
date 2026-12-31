@@ -19,15 +19,14 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	realState := f.SnapshotRealGitState()
 
 	sr := testutil.NewScriptedRunner()
-	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
-		out := "## " + role + "\nChecked auth/token.go.\n"
-		if role == "correctness" {
-			out += "- [blocking] auth/token.go:5-5 | stub token validation | Evidence: validation always returns true | Rule: - | Boundary: -\n"
-		}
-		sr.OnRole(role, testutil.ScriptedResponse{
-			Result: protocol.RunResult{Output: out},
-		})
-	}
+	sr.OnRole("hunter", testutil.ScriptedResponse{
+		Result: protocol.RunResult{
+			JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.95,"file":"auth/token.go","start_line":5,"end_line":5,"title":"stub token validation","summary":"validation always returns true","evidence":"auth/token.go:5","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`),
+		},
+	})
+	sr.OnRole("verification", testutil.ScriptedResponse{
+		Result: protocol.RunResult{Output: "## Verification\nChecked.\n"},
+	})
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
 		Result: protocol.RunResult{
 			JSON:        []byte(`{"new_findings":[{"lenses":["spec","correctness"],"severity":"blocking","file":"auth/token.go","start_line":5,"end_line":5,"title":"Always returns true","summary":"Token check is stubbed","evidence":"auth/token.go:5 return true","rule_or_spec_ref":"rfcs/auth-flow.md","requires_verification":true}],"suppressed_by_precedent":[]}`),
@@ -64,16 +63,14 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	if len(startEnv.Findings) != 1 || startEnv.Findings[0].ID != "F-001" {
 		t.Fatalf("unexpected findings: %+v", startEnv.Findings)
 	}
-	if sr.CallCount("security") != 1 || sr.CallCount("spec") != 1 {
-		t.Fatalf("expected security and spec lenses to run, got security=%d spec=%d", sr.CallCount("security"), sr.CallCount("spec"))
+	if sr.CallCount("hunter") != 1 {
+		t.Fatalf("expected hunter to run once, got hunter=%d", sr.CallCount("hunter"))
 	}
 
-	// Verify no lens received a JSONSchema through the real CLI wiring.
-	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
-		for _, req := range sr.RequestsForRole(role) {
-			if req.JSONSchema != "" {
-				t.Fatalf("lens %q unexpectedly received JSONSchema via CLI seam", role)
-			}
+	// Verify hunter received JSONSchema and <cr_hunter prompt through the real CLI wiring.
+	for _, req := range sr.RequestsForRole("hunter") {
+		if req.JSONSchema == "" || !strings.Contains(req.Prompt, "<cr_hunter") {
+			t.Fatalf("hunter request missing JSONSchema or <cr_hunter tag via CLI seam")
 		}
 	}
 

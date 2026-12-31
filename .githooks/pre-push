@@ -11,7 +11,7 @@ echo "pre-push: running fast unit-test subset"
 GOCACHE=${GOCACHE:-/tmp/cr-go-build-cache} CGO_ENABLED=0 go test \
   ./internal/statefs \
   ./internal/ctxpack \
-  ./internal/replay \
+  ./internal/bench \
   ./internal/protocol \
   ./internal/telemetry \
   ./internal/session \

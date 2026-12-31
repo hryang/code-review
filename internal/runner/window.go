@@ -70,6 +70,7 @@ func ResolveModelContextWindow(_, model string) int {
 	case strings.HasPrefix(normalized, "claude-"),
 		strings.HasPrefix(normalized, "gpt-4.1"),
 		strings.HasPrefix(normalized, "gpt-5"),
+		strings.HasPrefix(normalized, "gpt-6"),
 		strings.HasPrefix(normalized, "o3"),
 		strings.HasPrefix(normalized, "o4"):
 		return contextWindow200K

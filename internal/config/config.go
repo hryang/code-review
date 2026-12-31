@@ -140,11 +140,12 @@ func (c ClaudeRunnerConfig) ClaudeOptions() runner.ClaudeOptions {
 	}
 }
 
-// ModelsConfig groups the heavy and light model tiers that provide default
-// runner/model routing for Lead Reviewer, architecture, and Review Lenses.
+// ModelsConfig groups the heavy, light, and optional cross-family plus model
+// tiers that provide default runner/model routing.
 type ModelsConfig struct {
-	Heavy ModelTierConfig `yaml:"heavy"`
-	Light ModelTierConfig `yaml:"light"`
+	Heavy ModelTierConfig   `yaml:"heavy"`
+	Light ModelTierConfig   `yaml:"light"`
+	Plus  []ModelTierConfig `yaml:"plus"`
 }
 
 // ModelTierConfig configures the runner, model, and optional price override for a model tier.
@@ -171,6 +172,7 @@ type SessionConfig struct {
 	MaxKeptSessions           int      `yaml:"max_kept_sessions"`
 	MaxSessionsBytes          int64    `yaml:"max_sessions_bytes"`
 	OrphanWorktreeGrace       Duration `yaml:"orphan_worktree_grace"`
+	DefaultTier               string   `yaml:"default_tier"`
 }
 
 // LeadReviewerConfig configures the Lead Reviewer Runner, model, and timeout.
@@ -228,8 +230,9 @@ type configPatch struct {
 }
 
 type modelsConfigPatch struct {
-	Heavy *modelTierPatch `yaml:"heavy"`
-	Light *modelTierPatch `yaml:"light"`
+	Heavy *modelTierPatch   `yaml:"heavy"`
+	Light *modelTierPatch   `yaml:"light"`
+	Plus  *[]modelTierPatch `yaml:"plus"`
 }
 
 type modelTierPatch struct {
@@ -263,6 +266,7 @@ type sessionConfigPatch struct {
 	MaxKeptSessions       *int      `yaml:"max_kept_sessions"`
 	MaxSessionsBytes      *int64    `yaml:"max_sessions_bytes"`
 	OrphanWorktreeGrace   *Duration `yaml:"orphan_worktree_grace"`
+	DefaultTier           *string   `yaml:"default_tier"`
 }
 
 type leadReviewerConfigPatch struct {
@@ -312,6 +316,7 @@ func Default() Config {
 			MaxKeptSessions:       DefaultMaxKeptSessions,
 			MaxSessionsBytes:      DefaultMaxSessionsBytes,
 			OrphanWorktreeGrace:   Duration(DefaultOrphanWorktreeGrace),
+			DefaultTier:           string(protocol.ReviewTierBase),
 		},
 		SpecPaths:   []string{},
 		Concurrency: DefaultConcurrency,
@@ -505,6 +510,7 @@ func validateHeavyModelContextWindows(c *Config, lensIDs []string) []string {
 	if err := heavyModelWindowError("models.heavy", c.Models.Heavy.Runner, c.Models.Heavy.Model); err != nil {
 		errs = append(errs, err.Error())
 	}
+	errs = append(errs, validatePlusModels(c.Models.Plus)...)
 	if err := heavyModelWindowError("lead_reviewer", c.LeadReviewer.Runner, c.LeadReviewer.Model); err != nil {
 		errs = append(errs, err.Error())
 	}
@@ -565,6 +571,31 @@ func validateSessionConfig(s *SessionConfig) []string {
 	}
 	if s.OrphanWorktreeGrace.Std() < 0 {
 		errs = append(errs, fmt.Sprintf("session.orphan_worktree_grace must be >= 0s, got %s", s.OrphanWorktreeGrace.Std()))
+	}
+	if tier := strings.ToLower(strings.TrimSpace(s.DefaultTier)); tier != "" && !protocol.ReviewTier(tier).Valid() {
+		errs = append(errs, fmt.Sprintf("session.default_tier invalid: %q (expected %q or %q)", s.DefaultTier, protocol.ReviewTierBase, protocol.ReviewTierPlus))
+	}
+	return errs
+}
+
+func validatePlusModels(plus []ModelTierConfig) []string {
+	var errs []string
+	for i := range plus {
+		p := &plus[i]
+		name := fmt.Sprintf("models.plus[%d]", i)
+		canonical := CanonicalRunnerName(p.Runner)
+		switch canonical {
+		case "agy", "codex", "claude", RunnerQoder:
+		default:
+			errs = append(errs, fmt.Sprintf("%s.runner invalid: %q", name, p.Runner))
+		}
+		if strings.TrimSpace(p.Model) == "" {
+			errs = append(errs, name+".model must not be empty")
+			continue
+		}
+		if err := heavyModelWindowError(name, p.Runner, p.Model); err != nil {
+			errs = append(errs, err.Error())
+		}
 	}
 	return errs
 }
@@ -639,6 +670,27 @@ func mergeModels(dst *ModelsConfig, src *modelsConfigPatch) {
 	}
 	mergeModelTier(&dst.Heavy, src.Heavy, DefaultArchitectureModel)
 	mergeModelTier(&dst.Light, src.Light, DefaultLensModel)
+	if src.Plus != nil {
+		merged := make([]ModelTierConfig, 0, len(*src.Plus))
+		for i := range *src.Plus {
+			patch := &(*src.Plus)[i]
+			var entry ModelTierConfig
+			if patch.Runner != nil {
+				entry.Runner = *patch.Runner
+				entry.RunnerExplicit = true
+			}
+			if patch.Model != nil {
+				entry.Model = *patch.Model
+				entry.ModelExplicit = true
+			}
+			if patch.Pricing != nil {
+				pricingCopy := *patch.Pricing
+				entry.Pricing = &pricingCopy
+			}
+			merged = append(merged, entry)
+		}
+		dst.Plus = merged
+	}
 }
 
 func mergeModelTier(dst *ModelTierConfig, src *modelTierPatch, defaultModel string) {
@@ -807,6 +859,9 @@ func mergeSession(dst *SessionConfig, src *sessionConfigPatch) {
 	}
 	if src.OrphanWorktreeGrace != nil {
 		dst.OrphanWorktreeGrace = *src.OrphanWorktreeGrace
+	}
+	if src.DefaultTier != nil {
+		dst.DefaultTier = strings.ToLower(strings.TrimSpace(*src.DefaultTier))
 	}
 }
 

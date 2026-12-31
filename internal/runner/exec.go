@@ -276,8 +276,10 @@ func nonEmptyDirs(dirs []string) []string {
 }
 
 type rawTokenUsage struct {
-	InputTokens       int64 `json:"input_tokens"`
-	OutputTokens      int64 `json:"output_tokens"`
-	CachedTokens      int64 `json:"cached_tokens"`
-	CachedInputTokens int64 `json:"cached_input_tokens"`
+	InputTokens           int64 `json:"input_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	CachedTokens          int64 `json:"cached_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	CacheWriteInputTokens int64 `json:"cache_write_input_tokens"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
 }

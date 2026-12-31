@@ -56,28 +56,24 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 	sr := testutil.NewScriptedRunner()
 	var verifyDirs []string
 
-	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
-		roleName := role
-		sr.OnRoleFunc(roleName, func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
-			if !strings.Contains(req.Prompt, "<cr_context>") {
-				t.Errorf("lens %q missing <cr_context>", roleName)
-			}
-			if len(req.ReadOnlyDirs) == 0 {
-				t.Errorf("lens %q missing ReadOnlyDirs", roleName)
-			}
-			if req.JSONSchema != "" {
-				t.Errorf("lens %q must not receive JSONSchema", roleName)
-			}
-			out := fmt.Sprintf("## %s\nReviewed changed files.\n", roleName)
-			if roleName == "correctness" {
-				out += "- [blocking] src/hot-path/query.go:3-5 | manual sql concat | Evidence: raw SQL concatenation in hot path | Rule: - | Boundary: -\n"
-			}
-			return protocol.RunResult{
-				Output: out,
-				Tokens: protocol.TokenUsage{InputTokens: 120, OutputTokens: 40},
-			}, nil
-		})
-	}
+	sr.OnRoleFunc("hunter", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
+		if !strings.Contains(req.Prompt, "<cr_hunter") {
+			t.Errorf("hunter missing <cr_hunter")
+		}
+		if req.SandboxMode != protocol.SandboxRepoReadOnly {
+			t.Errorf("hunter sandbox=%q, want repo-readonly", req.SandboxMode)
+		}
+		if req.JSONSchema == "" {
+			t.Errorf("hunter must receive JSONSchema")
+		}
+		return protocol.RunResult{
+			JSON:   []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"src/hot-path/query.go","start_line":3,"end_line":5,"title":"Raw SQL assembly","summary":"Review SQL query construction","evidence":"src/hot-path/query.go:4","rule_or_spec_ref":"","verification_level":"none"}]}`),
+			Tokens: protocol.TokenUsage{InputTokens: 120, OutputTokens: 40},
+		}, nil
+	})
+	sr.OnRole("spec_contract", testutil.ScriptedResponse{
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)},
+	})
 	sr.OnRoleFunc("verification", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
 		verifyDirs = append(verifyDirs, req.WorkDir)
 		if req.SandboxMode != protocol.SandboxEphemeralWorktreeExec {
@@ -270,8 +266,8 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 	if len(startEnv.Findings) != 3 || startEnv.ResolvedSpecPath != "docs/specs/cache-feature.md" {
 		t.Fatalf("step 4 unexpected start envelope: %+v", startEnv)
 	}
-	if sr.CallCount("verification") != 1 || sr.CallCount("spec") != 1 {
-		t.Fatalf("step 4 expected verification and spec to execute, got verify=%d spec=%d", sr.CallCount("verification"), sr.CallCount("spec"))
+	if sr.CallCount("verification") != 1 || sr.CallCount("hunter") < 1 {
+		t.Fatalf("step 4 expected verification and hunter to execute, got verify=%d hunter=%d", sr.CallCount("verification"), sr.CallCount("hunter"))
 	}
 
 	// Step 5: 6 rounds of cr reply --json (Rounds 2..7)
@@ -501,7 +497,9 @@ func TestChaosFaultInjections(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
 		f.WriteFile("app.go", []byte("package main\nfunc f() int { return 1 }\n"))
 		sr := testutil.NewScriptedRunner()
-		registerOkLenses(sr)
+		sr.OnRole("hunter", testutil.ScriptedResponse{
+			Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"app.go","start_line":2,"end_line":2,"title":"bad","summary":"bad","evidence":"app.go:2","rule_or_spec_ref":"","verification_level":"none"}]}`)},
+		})
 		sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
 			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"app.go","start_line":2,"end_line":2,"title":"bad","summary":"bad","evidence":"app.go:2","rule_or_spec_ref":"","requires_verification":false}],"suppressed_by_precedent":[]}`)},
 		})
@@ -539,9 +537,9 @@ func TestChaosFaultInjections(t *testing.T) {
 
 		var verifyDir string
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
-		}
+		sr.OnRole("hunter", testutil.ScriptedResponse{
+			Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)},
+		})
 		sr.OnRoleFunc("verification", func(callCtx context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
 			verifyDir = req.WorkDir
 			cancel()
@@ -573,36 +571,44 @@ func TestChaosFaultInjections(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
 		f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nKeep packages cohesive.\n"))
 		f.WriteFile("pkg/a/a.go", []byte("package a\nfunc Run() {}\n"))
+		f.WriteConfig("models:\n  heavy:\n    runner: claude\n  light:\n    runner: claude\n  plus:\n    - runner: codex\n      model: gpt-6.2-sol\n")
 
-		// 1 of N fails -> warning recorded, arbitration still succeeds.
-		srPartial := testutil.NewScriptedRunner()
-		for _, role := range []string{"standards", "correctness", "simplification", "verification"} {
-			srPartial.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
-		}
-		srPartial.OnRole("standards", testutil.ScriptedResponse{Err: context.DeadlineExceeded})
-		srPartial.OnRole("lead_reviewer", testutil.ScriptedResponse{
+		// --tier plus secondary hunter failure -> warning recorded, review still succeeds.
+		srPrimary := testutil.NewScriptedRunner()
+		srPrimary.OnRole("hunter", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)}})
+		srPrimary.OnRole("verification", testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
+		srPrimary.OnRole("lead_reviewer", testutil.ScriptedResponse{
 			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
 		})
+		srSecondary := testutil.NewScriptedRunner()
+		srSecondary.OnRole("hunter", testutil.ScriptedResponse{Err: context.DeadlineExceeded})
 
 		var out, errBuf bytes.Buffer
-		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: srPartial}); code != protocol.ExitApproved {
-			t.Fatalf("partial failure should still succeed, got exit=%d stderr=%s", code, errBuf.String())
+		if code := Execute(t.Context(), []string{"start", "--tier", "plus", "--json"}, nil, &out, &errBuf, Dependencies{
+			WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome,
+			RunnerFactory: func(name string) (protocol.Runner, error) {
+				if name == "codex" {
+					return srSecondary, nil
+				}
+				return srPrimary, nil
+			},
+		}); code != protocol.ExitApproved {
+			t.Fatalf("partial plus hunter failure should still succeed, got exit=%d stderr=%s", code, errBuf.String())
 		}
 		var env protocol.SessionEnvelope
 		_ = json.Unmarshal(out.Bytes(), &env)
-		if !hasWarningCode(env.Warnings, protocol.WarningLensTimeout) {
-			t.Fatalf("expected lens_timeout warning, got %+v", env.Warnings)
+		if !hasWarningCode(env.Warnings, "plus_hunter_failed") {
+			t.Fatalf("expected plus_hunter_failed warning, got %+v", env.Warnings)
 		}
 
-		// All active lenses fail -> exit 1.
+		// Primary hunter fails -> exit 1.
 		srAll := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			srAll.OnRole(role, testutil.ScriptedResponse{Err: errors.New("boom")})
-		}
+		srAll.OnRole("hunter", testutil.ScriptedResponse{Err: errors.New("boom")})
+		srAll.OnRole("verification", testutil.ScriptedResponse{Err: errors.New("boom")})
 		out.Reset()
 		errBuf.Reset()
 		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f.RepoDir, HomeDir: f.HomeDir, CRHome: f.CRHome, Runner: srAll}); code != protocol.ExitRuntimeError {
-			t.Fatalf("all lenses failed should return exit 1, got %d", code)
+			t.Fatalf("primary hunter failed should return exit 1, got %d", code)
 		}
 	})
 
@@ -722,16 +728,22 @@ func mustReply(t *testing.T, sessionID string, payload protocol.ReplyPayload, de
 }
 
 func registerOkLenses(sr *testutil.ScriptedRunner) {
-	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-		sr.OnRole(role, testutil.ScriptedResponse{
-			Result: protocol.RunResult{Output: cliTestLensOutput(role)},
-		})
-	}
+	sr.OnRole("hunter", testutil.ScriptedResponse{
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"a.go","start_line":1,"end_line":1,"title":"probe","summary":"probe","evidence":"a.go:1","rule_or_spec_ref":"","verification_level":"none"}]}`)},
+	})
+	sr.OnRole("verification", testutil.ScriptedResponse{
+		Result: protocol.RunResult{Output: "## Verification\nNo issues found.\n"},
+	})
 }
 
 func defaultCleanScriptedRunner() *testutil.ScriptedRunner {
 	sr := testutil.NewScriptedRunner()
-	registerOkLenses(sr)
+	sr.OnRole("hunter", testutil.ScriptedResponse{
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)},
+	})
+	sr.OnRole("verification", testutil.ScriptedResponse{
+		Result: protocol.RunResult{Output: "## Verification\nNo issues found.\n"},
+	})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
 	})
@@ -745,11 +757,4 @@ func hasWarningCode(warnings []protocol.Warning, code string) bool {
 		}
 	}
 	return false
-}
-
-func cliTestLensOutput(role string) string {
-	if role == "correctness" {
-		return "## correctness\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed production code violates invariant | Rule: - | Boundary: -\n"
-	}
-	return "## " + role + "\nNo issues found.\n"
 }

@@ -22,9 +22,9 @@ func TestEvalCLIDefaultDirSubsetLearnBaselineAndExitCodes(t *testing.T) {
 
 	learnFactory := func(c *eval.Case, variant string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
+		for _, role := range []string{"hunter", "spec_contract", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
-				Result: protocol.RunResult{Output: cliTestLensOutput(role)},
+				Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"standards","priority":1,"confidence":0.9,"file":"internal/api/invoices.go","start_line":3,"end_line":7,"title":"Direct internal/store import","summary":"Route through internal/service","evidence":"internal/api/invoices.go:3","rule_or_spec_ref":"","verification_level":"none"}]}`)},
 			})
 		}
 		if c.ID == "learn-01-architecture-layering-and-noise" {
@@ -79,8 +79,8 @@ func TestEvalCLIDefaultDirSubsetLearnBaselineAndExitCodes(t *testing.T) {
 	stderr.Reset()
 	emptyFactory := func(_ *eval.Case, _ string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "ok"}})
+		for _, role := range []string{"hunter", "spec_contract", "verification"} {
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)}})
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
@@ -194,15 +194,22 @@ case "$*" in
   *) echo "missing --strict-mcp-config" >&2; exit 2 ;;
 esac
 case "$prompt" in
-  *"[JSON_SCHEMA_CONTRACT]"*)
+  *"<cr_hunter"*|*"<cr_spec_contract"*)
+    case "$*" in
+      *"--no-session-persistence"*) ;;
+      *) echo "missing --no-session-persistence on hunter" >&2; exit 3 ;;
+    esac
+    printf '%s\n' '{"is_error":false,"result":"{\"findings\":[]}","usage":{"input_tokens":5,"output_tokens":3}}'
+    ;;
+  *"<cr_falsifier"*|*"<cr_reply_verifier"*)
     printf '%s\n' '{"session_id":"eval-lead-1","is_error":false,"result":"{\"new_findings\":[],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":10,"output_tokens":5}}'
     ;;
   *)
     case "$*" in
       *"--no-session-persistence"*) ;;
-      *) echo "missing --no-session-persistence on lens" >&2; exit 3 ;;
+      *) echo "missing --no-session-persistence on verify" >&2; exit 3 ;;
     esac
-    printf '%s\n' '{"is_error":false,"result":"## Lens\nNo issues found.","usage":{"input_tokens":5,"output_tokens":3}}'
+    printf '%s\n' '{"is_error":false,"result":"## Verification\nNo issues found.","usage":{"input_tokens":5,"output_tokens":3}}'
     ;;
 esac
 `

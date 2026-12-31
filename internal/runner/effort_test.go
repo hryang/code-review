@@ -19,6 +19,7 @@ func TestCodexRunnerEffortTranslation(t *testing.T) {
 		{name: "none", effort: protocol.ReasoningEffortNone, wantEffort: `model_reasoning_effort="low"`},
 		{name: "medium", effort: protocol.ReasoningEffortMedium, wantEffort: `model_reasoning_effort="medium"`},
 		{name: "high", effort: protocol.ReasoningEffortHigh, wantEffort: `model_reasoning_effort="high"`},
+		{name: "xhigh", effort: protocol.ReasoningEffortXHigh, wantEffort: `model_reasoning_effort="xhigh"`},
 		{name: "empty", effort: "", wantEffort: ""},
 	}
 	for _, tc := range tests {
@@ -90,6 +91,7 @@ func TestAgyRunnerEffortTranslation(t *testing.T) {
 		{name: "medium without suffix", effort: protocol.ReasoningEffortMedium, model: "gemini-4-carbon", wantEffort: "medium"},
 		{name: "medium skipped when model pins high", effort: protocol.ReasoningEffortMedium, model: "gemini-helium-high", wantEffort: ""},
 		{name: "high", effort: protocol.ReasoningEffortHigh, model: "gemini-4-carbon-high", wantEffort: "high"},
+		{name: "xhigh", effort: protocol.ReasoningEffortXHigh, model: "gemini-4-carbon", wantEffort: "xhigh"},
 		{name: "empty", effort: "", model: "gemini-helium-high", wantEffort: ""},
 	}
 	for _, tc := range tests {

@@ -112,7 +112,7 @@ light 透镜占 **96% 的 Token**；`correctness` 单透镜平均 **25.6 turns/�
 
 ### 5. 根因
 
-[`writeInlinedShardTurnBudget`](../internal/reviewer/context.go) 同时下达两条互斥指令：
+原 `writeInlinedShardTurnBudget`（已在 v2 由 [compile.go](../internal/reviewer/compile.go) 取代）同时下达两条互斥指令：
 
 ```text
 - HARD TURN BUDGET: ... Use at most 2 read-only tool-call turns ...

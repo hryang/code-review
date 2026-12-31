@@ -19,12 +19,18 @@ func runStart(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	noExecVerify := fs.Bool("no-exec-verify", false, "disable ephemeral execution verification lens")
 	noCache := fs.Bool("no-cache", false, "bypass and clear wave_checkpoint before running Round 1")
 	style := fs.Bool("style", false, "temporarily enable the simplification style lens for this session")
+	tierFlag := fs.String("tier", "", "review tier: base (single heavy hunter) or plus (cross-family dual hunters)")
 	asJSON := fs.Bool("json", false, "output structured JSON session envelope")
 	if err := fs.Parse(args); err != nil {
 		return protocol.ExitRuntimeError
 	}
 	if fs.NArg() > 0 {
 		_, _ = fmt.Fprintf(stderr, "start: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return protocol.ExitRuntimeError
+	}
+	tier := protocol.ReviewTier(strings.TrimSpace(*tierFlag))
+	if !tier.Valid() {
+		_, _ = fmt.Fprintf(stderr, "start: invalid --tier %q (must be base or plus)\n", *tierFlag)
 		return protocol.ExitRuntimeError
 	}
 
@@ -59,6 +65,7 @@ func runStart(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 		NoExecVerify: *noExecVerify,
 		NoCache:      *noCache,
 		Style:        *style,
+		Tier:         tier,
 		Orchestrator: orch,
 		NoTelemetry:  deps.NoTelemetry,
 		Stderr:       stderr,

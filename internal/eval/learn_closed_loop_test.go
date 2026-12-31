@@ -27,9 +27,10 @@ func TestRunLearnCaseRecordsAlreadyCaughtClosedLoopAnchor(t *testing.T) {
 
 	factory := func(c *eval.Case, variant string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
+		hunterJSON := mustMarshalHunterForCase(c)
+		for _, role := range []string{"hunter", "spec_contract", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
-				Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"},
+				Result: protocol.RunResult{JSON: hunterJSON},
 			})
 		}
 		if variant == "learn" {

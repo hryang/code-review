@@ -276,3 +276,12 @@ type RunRequest struct {
 - **安全信号与门禁降噪**：`AnalyzeSecuritySignals` 以纯 Go 封闭 6 域分类激活 `security` 并按命中域动态注入有界清单；`simplification` 默认关闭、`--style` 按需开启；`standards` 仅在 `HasExplicitStandards()` 或匹配 `rule` Precedent 时运行，`README.md` 不再作为显式标准回退。
 - **两段式 `verification` 与防假绿**：阶段 1 Go 侧在 `/tmp/cr-verify-*` 执行确定性基线测试；阶段 2 无原生沙箱 Runner（`qodercli` 保持只读工具锁）走 `SandboxRepoReadOnly` 静态路径反证（`VerificationMode=static_readonly_fallback`），报告强制非实证前缀并剥离 `VERIFICATION_STATUS: pass`；Round 2 保持纯 Go 确定性测试执行，宿主内核沙箱不可用时 `PassedScopes=nil`，静态回退绝不合成假绿。`<cr_static_diagnostics>` 为合并主审第 1 轮提供有界（`<= 15 s`、`<= 4 KiB eff`、零写仓）本地 `go vet` 摘要，并以 `StaticDiagnosticsDigest` 参与波次检查点指纹。
 - **防误伤断路器**：`isHeavyHost` 豁免受意图重模型宿主任务的 routine model breaker；`taskCarriesArchitecture` 统一驱动 `checkArchInlineNoiseBreaker` 与宿主模式对齐的双模式 `checkArchShardCapBreaker`（吸收模式仅校验活跃吸收的 Doc/Production heavy host，其余走独立 `archMaxShards`）。
+
+## 八、`cr v2` 架构重写：四阶段强类型 `Compile -> Hunt -> Falsify -> Prove`（ADR-0015）
+
+在保留零写仓 `TreeSHA` 快照、`*os.Root` 仓外状态隔离、薄 CLI Runtime 与沙箱实证底座的前提下，`cr v2`（详见 [ADR-0015](./adr/0015-clean-slate-v2-compile-hunt-falsify-prove-pipeline.md) 与 [Spec 24](./specs/24-cr-v2-typed-compile-hunt-falsify-prove-engine/spec.md)）以四阶段强类型 JSON 流水线彻底替代 v1 的 7 路 Markdown 透镜与正则预提取架构：
+
+- **Stage 0（`Compile`）**：剥离 Lockfile/生成码噪音，使用纯 Go 多语言词法作用域提取构建逻辑变更单元（LCU），显式标注改动 hunk 与未改 `R0/R1` 参考边界，注入目录级 `AGENTS.override.md > AGENTS.md > CLAUDE.md`、匹配 `Precedents`、`<global_change_map>` 与有界静态诊断。
+- **Stage 1（`Hunt`）**：单一正交强类型猎手融合 Codex 增量因果律、四平面 `[P1..P4]` 架构证伪与单遍负向停机契约，直出 `HunterOutputSchema` JSON；支持 `--tier base` 与跨家族并发 `--tier plus`，多 LCU 且存在规格文档时单跑 `1` 次全局 `spec_contract` 对齐。
+- **Stage 2（`Falsify`）**：`0` 候选 `0` Token 短路 `APPROVED`；`>= 1` 候选经 Go 零 Token 行号、`on_diff` 因果与原子 `exemption` 抑制后，交由举证倒置的敌对证伪器（`MaxTurns = 4` 只读工具）过滤误报并合并跨家族候选。
+- **Stage 3（`Prove`）与 `cr bench`**：保留 `/tmp/cr-verify-*` 包级实跑验证与紧凑 Round 2..N 裁决，并新增 `cr bench` 直接对接 Validation Bench 导出标准 `review.json`。

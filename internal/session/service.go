@@ -38,6 +38,7 @@ type StartOptions struct {
 	NoExecVerify bool
 	NoCache      bool
 	Style        bool
+	Tier         protocol.ReviewTier
 	Orchestrator protocol.ReviewOrchestrator
 	NoTelemetry  bool
 	Stderr       io.Writer
@@ -207,6 +208,17 @@ func runStandardStartFlow(
 		return protocol.SessionEnvelope{}, abortPatchWriteFailed, err
 	}
 
+	tier := opts.Tier
+	if tier == "" {
+		tier = protocol.ReviewTier(strings.TrimSpace(cfg.DefaultTier))
+	}
+	if !tier.Valid() {
+		return protocol.SessionEnvelope{}, "invalid_tier", fmt.Errorf("invalid review tier %q: must be base or plus", tier)
+	}
+	if tier == "" {
+		tier = protocol.ReviewTierBase
+	}
+
 	res, err := opts.Orchestrator.StartRound1(ctx, protocol.Round1Request{
 		RepoRoot:       root,
 		SessionID:      sessionID,
@@ -219,6 +231,7 @@ func runStandardStartFlow(
 		NoExecVerify:   opts.NoExecVerify,
 		NoCache:        opts.NoCache,
 		Style:          opts.Style,
+		Tier:           tier,
 		MaxInputTokens: cfg.MaxInputTokens,
 	})
 	if err != nil {

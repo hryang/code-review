@@ -232,11 +232,24 @@ set -eu
 prompt="$(cat)"
 printf '%s\n' "$*" >> ` + logPath + `
 case "$prompt" in
+  *"<cr_hunter"*|*"<cr_spec_contract"*)
+    printf '%s\n' '{"type":"result","is_error":false,"result":"{\"findings\":[]}","session_id":"cl-sub-h","usage":{"input_tokens":5,"output_tokens":3}}'
+    ;;
+  *"<cr_falsifier"*|*"<cr_reply_verifier"*)
+    printf '%s\n' '{"type":"result","is_error":false,"result":"{\"new_findings\":[],\"suppressed_by_precedent\":[]}","session_id":"cl-sub-1","usage":{"input_tokens":10,"output_tokens":5}}'
+    ;;
   *"[JSON_SCHEMA_CONTRACT]"*)
-    printf '%s\n' '{"type":"result","is_error":false,"result":"{\"candidates\":[],\"new_findings\":[],\"suppressed_by_precedent\":[]}","session_id":"cl-sub-1","usage":{"input_tokens":10,"output_tokens":5}}'
+    printf '%s\n' '{"type":"result","is_error":false,"result":"{\"candidates\":[]}","session_id":"cl-sub-l","usage":{"input_tokens":10,"output_tokens":5}}'
     ;;
   *)
-    printf '%s\n' '{"type":"result","is_error":false,"result":"## Lens\nNo issues found.","session_id":"cl-sub-2","usage":{"input_tokens":5,"output_tokens":3}}'
+    case "$*" in
+      *"--json-schema"*)
+        printf '%s\n' '{"type":"result","is_error":false,"result":"{\"candidates\":[]}","session_id":"cl-sub-l","usage":{"input_tokens":10,"output_tokens":5}}'
+        ;;
+      *)
+        printf '%s\n' '{"type":"result","is_error":false,"result":"## Verification\nNo issues found.","session_id":"cl-sub-2","usage":{"input_tokens":5,"output_tokens":3}}'
+        ;;
+    esac
     ;;
 esac
 `

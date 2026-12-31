@@ -62,7 +62,15 @@ func RunWithSchemaRetry(ctx context.Context, r protocol.Runner, req protocol.Run
 
 	second, err := r.Run(ctx, retryReq)
 	second.Tokens.InputTokens += first.Tokens.InputTokens
+	second.Tokens.UncachedInputTokens += first.Tokens.UncachedInputTokens
+	second.Tokens.CacheWriteTokens += first.Tokens.CacheWriteTokens
+	second.Tokens.CachedInputTokens += first.Tokens.CachedInputTokens
 	second.Tokens.OutputTokens += first.Tokens.OutputTokens
+	second.Tokens.NumTurns += first.Tokens.NumTurns
+	second.Tokens.CostUSD += first.Tokens.CostUSD
+	if second.Tokens.CostAccuracy == "" {
+		second.Tokens.CostAccuracy = first.Tokens.CostAccuracy
+	}
 	second.Duration += first.Duration
 	if shouldCleanOrphans {
 		if first.ResumeToken != "" && first.ResumeToken != second.ResumeToken {

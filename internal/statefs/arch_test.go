@@ -179,7 +179,7 @@ func TestGatedPackageDiscoveryCoversNewPackages(t *testing.T) {
 
 	for _, pkg := range []string{
 		"internal/ctxpack",
-		"internal/replay",
+		"internal/bench",
 		"internal/pricing",
 		"internal/pathglob",
 		"internal/skill",

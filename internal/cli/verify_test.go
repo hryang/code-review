@@ -22,11 +22,9 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 
 		var verifyWorkDir string
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
-			sr.OnRole(role, testutil.ScriptedResponse{
-				Result: protocol.RunResult{Output: "OK\n"},
-			})
-		}
+		sr.OnRole("hunter", testutil.ScriptedResponse{
+			Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)},
+		})
 		sr.OnRoleFunc("verification", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
 			verifyWorkDir = req.WorkDir
 			if req.SandboxMode != protocol.SandboxEphemeralWorktreeExec {
@@ -77,11 +75,9 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 		f.WriteFile("internal/foo/service.go", []byte("package foo\nfunc Run() int { return 1 }\n"))
 
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
-			sr.OnRole(role, testutil.ScriptedResponse{
-				Result: protocol.RunResult{Output: "OK\n"},
-			})
-		}
+		sr.OnRole("hunter", testutil.ScriptedResponse{
+			Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)},
+		})
 		sr.OnRole("verification", testutil.ScriptedResponse{
 			Result: protocol.RunResult{
 				Output: "VERIFICATION_STATUS: env_unavailable (no docker daemon)\n",
@@ -125,11 +121,9 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 		f.WriteFile("internal/foo/service.go", []byte("package foo\nfunc Run() int { return 1 }\n"))
 
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
-			sr.OnRole(role, testutil.ScriptedResponse{
-				Result: protocol.RunResult{Output: "OK\n"},
-			})
-		}
+		sr.OnRole("hunter", testutil.ScriptedResponse{
+			Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)},
+		})
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
 		})

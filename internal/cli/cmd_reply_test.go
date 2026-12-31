@@ -998,9 +998,12 @@ func TestReplyVerificationLevelGatesAndEmpiricalSandbox(t *testing.T) {
 	f.WriteFile("calc/calc.go", []byte("package calc\n\nfunc Double(x int) int { return x + 1 }\n"))
 
 	sr := testutil.NewScriptedRunner()
-	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
-	}
+	sr.OnRole("hunter", testutil.ScriptedResponse{
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.95,"file":"calc/calc.go","start_line":3,"end_line":3,"title":"Double adds 1","summary":"wrong math","evidence":"calc/calc.go:3","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`)},
+	})
+	sr.OnRole("verification", testutil.ScriptedResponse{
+		Result: protocol.RunResult{Output: "OK\n"},
+	})
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
 		Result: protocol.RunResult{
 			JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"calc/calc.go","start_line":3,"end_line":3,"title":"Double adds 1 instead of multiplying","summary":"wrong math","evidence":"calc/calc.go:3","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"suppressed_by_precedent":[]}`),
@@ -1115,18 +1118,16 @@ func TestReplyRevertToOpenedRoundClampsMissingRegressionTest(t *testing.T) {
 	f.WriteFile("calc/calc.go", []byte("package calc\n\nfunc Double(x int) int { return x + 1 /* r1 */ }\n"))
 
 	sr := testutil.NewScriptedRunner()
-	for _, role := range []string{"standards", "correctness", "simplification"} {
-		sr.OnRole(role, testutil.ScriptedResponse{
-			Result: protocol.RunResult{Output: cliTestLensOutput(role)},
-		})
-	}
+	sr.OnRole("hunter", testutil.ScriptedResponse{
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.95,"file":"calc/calc.go","start_line":3,"end_line":3,"title":"wrong math","summary":"bug","evidence":"calc/calc.go:3","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`)},
+	})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{
 			JSON:        []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"fixed","reviewer_note":"looks fixed"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
 			ResumeToken: "tok-rev",
 		},
 	})
-	sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{
+	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
 		Result: protocol.RunResult{
 			JSON:        []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"calc/calc.go","start_line":3,"end_line":3,"title":"wrong math","summary":"bug","evidence":"calc/calc.go:3","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"suppressed_by_precedent":[]}`),
 			ResumeToken: "tok-rev-1",
@@ -1152,7 +1153,7 @@ func TestReplyRevertToOpenedRoundClampsMissingRegressionTest(t *testing.T) {
 	})
 
 	// Round 2: modify test file (still missing fix -> partial).
-	sr.OnRoleCall("lead_reviewer", 2, testutil.ScriptedResponse{
+	sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{
 		Result: protocol.RunResult{
 			JSON:        []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"partial","reviewer_note":"incomplete"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`),
 			ResumeToken: "tok-rev-2",

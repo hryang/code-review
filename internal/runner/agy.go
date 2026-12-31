@@ -201,6 +201,8 @@ func agyEffortArgs(effort protocol.ReasoningEffort, model string) []string {
 		return []string{flagEffort, "medium"}
 	case protocol.ReasoningEffortHigh:
 		return []string{flagEffort, "high"}
+	case protocol.ReasoningEffortXHigh:
+		return []string{flagEffort, "xhigh"}
 	case "":
 		return nil
 	default:

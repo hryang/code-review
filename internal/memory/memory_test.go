@@ -519,3 +519,36 @@ func TestSuggestScopeAndPromotionHint(t *testing.T) {
 		t.Errorf("expected empty promotion hint for local scope, got %q", hint)
 	}
 }
+
+func TestDiscoverScopedInstructions(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "AGENTS.md", "root\n")
+	writeTestFile(t, root, "services/AGENTS.md", "services\n")
+	writeTestFile(t, root, "services/billing/AGENTS.override.md", "override\n")
+	writeTestFile(t, root, "services/billing/AGENTS.md", "billing\n")
+	writeTestFile(t, root, "services/billing/CLAUDE.md", "claude\n")
+	writeTestFile(t, root, "testdata/fake/AGENTS.md", "ignore\n")
+	writeTestFile(t, root, "vendor/lib/AGENTS.md", "ignore\n")
+	writeTestFile(t, root, "fixtures/a/AGENTS.md", "ignore\n")
+
+	got := DiscoverScopedInstructions(nil, root, []string{
+		"services/billing/charge.go",
+		"testdata/fake/x.go",
+		"vendor/lib/y.go",
+		"fixtures/a/z.go",
+	})
+	want := []string{
+		"services/billing/AGENTS.override.md",
+		"services/billing/AGENTS.md",
+		"services/billing/CLAUDE.md",
+		"services/AGENTS.md",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("DiscoverScopedInstructions = %v, want %v", got, want)
+	}
+
+	docs := CanonicalDocs{ScopedInstructions: got}
+	if !docs.HasExplicitStandards() {
+		t.Fatal("expected ScopedInstructions to satisfy HasExplicitStandards")
+	}
+}

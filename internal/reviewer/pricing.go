@@ -1,15 +1,16 @@
 package reviewer
 
 import (
-	"strings"
-
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/pricing"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/telemetry"
 )
 
-func hasTokenUsage(tokens protocol.TokenUsage) bool {
+func hasTokenUsage(tokens *protocol.TokenUsage) bool {
+	if tokens == nil {
+		return false
+	}
 	return tokens.InputTokens > 0 ||
 		tokens.OutputTokens > 0 ||
 		tokens.UncachedInputTokens > 0 ||
@@ -19,17 +20,16 @@ func hasTokenUsage(tokens protocol.TokenUsage) bool {
 		tokens.CostAccuracy != ""
 }
 
-// finalizeInvocationTokens computes end-to-end USD cost and billing accuracy for
-// an invocation using the role tier, optional models.<tier>.pricing override,
-// and public/tier-reference rates. Legacy runners that only report totals are
-// treated as uncached input.
-func finalizeInvocationTokens(cfg *config.Config, role, runnerName, model string, tokens protocol.TokenUsage) protocol.TokenUsage {
-	if !hasTokenUsage(tokens) {
+func finalizeInvocationTokens(
+	cfg *config.Config,
+	tier, runnerName, model string,
+	override *pricing.Rates,
+	tokens protocol.TokenUsage,
+) protocol.TokenUsage {
+	if !hasTokenUsage(&tokens) {
 		return tokens
 	}
-	tier := roleModelTier(cfg, role, runnerName, model)
-	var override *pricing.Rates
-	if cfg != nil {
+	if override == nil && cfg != nil {
 		if tier == pricing.TierHeavy {
 			override = cfg.Models.Heavy.Pricing
 		} else {
@@ -49,45 +49,36 @@ func finalizeInvocationTokens(cfg *config.Config, role, runnerName, model string
 	return tokens
 }
 
-func roleModelTier(cfg *config.Config, role, runnerName, model string) string {
-	lensID := strings.TrimPrefix(role, "lens:")
-	if lensID == leadRoleName {
-		return leadModelTier(cfg, runnerName, model)
+func fillTokenTelemetry(payload *telemetry.RunnerInvocationPayload, tokens *protocol.TokenUsage) {
+	if payload == nil || tokens == nil {
+		return
 	}
-	if cfg != nil {
-		if lensCfg, ok := cfg.Lenses[lensID]; ok {
-			return config.LensTier(lensID, lensCfg.Tier)
-		}
+	if tokens.InputTokens > 0 {
+		v := tokens.InputTokens
+		payload.InputTokens = &v
 	}
-	return config.LensTier(lensID, "")
-}
-
-func leadModelTier(cfg *config.Config, runnerName, model string) string {
-	if cfg == nil || model == "" {
-		return pricing.TierHeavy
+	if tokens.OutputTokens > 0 {
+		v := tokens.OutputTokens
+		payload.OutputTokens = &v
 	}
-	if model == config.DefaultLensModel {
-		return pricing.TierLight
-	}
-	if model == cfg.Models.Light.Model &&
-		config.CanonicalRunnerName(runnerName) == config.CanonicalRunnerName(cfg.Models.Light.Runner) {
-		return pricing.TierLight
-	}
-	return pricing.TierHeavy
-}
-
-func fillTokenTelemetry(payload *telemetry.RunnerInvocationPayload, tokens protocol.TokenUsage) {
-	payload.InputTokens = optionalTokenPtr(tokens.InputTokens)
-	payload.OutputTokens = optionalTokenPtr(tokens.OutputTokens)
 	if !hasTokenUsage(tokens) {
 		return
 	}
-	payload.UncachedInputTokens = optionalTokenPtr(tokens.UncachedInputTokens)
-	payload.CacheWriteTokens = optionalTokenPtr(tokens.CacheWriteTokens)
-	payload.CachedTokens = optionalTokenPtr(tokens.CachedInputTokens)
+	if tokens.UncachedInputTokens > 0 {
+		v := tokens.UncachedInputTokens
+		payload.UncachedInputTokens = &v
+	}
+	if tokens.CacheWriteTokens > 0 {
+		v := tokens.CacheWriteTokens
+		payload.CacheWriteTokens = &v
+	}
+	if tokens.CachedInputTokens > 0 {
+		v := tokens.CachedInputTokens
+		payload.CachedTokens = &v
+	}
 	if tokens.NumTurns > 0 {
-		turns := tokens.NumTurns
-		payload.NumTurns = &turns
+		t := tokens.NumTurns
+		payload.NumTurns = &t
 	}
 	if tokens.CostAccuracy != "" {
 		cost := tokens.CostUSD

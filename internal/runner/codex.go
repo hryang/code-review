@@ -72,6 +72,9 @@ func (r *CodexRunner) Run(ctx context.Context, req protocol.RunRequest) (protoco
 	}
 
 	result := parseCodexOutput(out.Stdout, lastMsgBytes, hasSchema)
+	if req.Ephemeral && strings.TrimSpace(req.ResumeToken) == "" {
+		result.ResumeToken = ""
+	}
 	result.Duration = out.Duration
 	if err != nil {
 		if errors.Is(err, ErrNonZeroExit) && strings.TrimSpace(string(out.Stderr)) == "" {
@@ -90,21 +93,29 @@ func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, 
 		codexSandbox = "workspace-write"
 	}
 
-	// Place sandbox/workspace flags before the optional "resume" subcommand so both
-	// fresh and resumed invocations satisfy `codex exec [OPTIONS] <COMMAND>`.
-	// In repo-read-only mode, `-s read-only` enforces read-only access while --add-dir
-	// exposes mounted reference directories.
-	args := []string{"exec", "--skip-git-repo-check", "-s", codexSandbox}
+	// Place sandbox/workspace and headless review isolation flags before the optional
+	// "resume" subcommand so both fresh and resumed invocations satisfy
+	// `codex exec [OPTIONS] <COMMAND>`.
+	// Do NOT pass --add-dir for ReadOnlyDirs: codex-rs maps --add-dir to
+	// additional_writable_roots, which would grant write access under workspace-write.
+	args := []string{
+		"exec",
+		"--skip-git-repo-check",
+		"-s", codexSandbox,
+		"-c", `approval_policy="never"`,
+		"-c", `web_search="disabled"`,
+		"--disable", "collab",
+		"--disable", "multi_agent_v2",
+	}
 	if workDir := strings.TrimSpace(req.WorkDir); workDir != "" {
 		args = append(args, "-C", workDir)
-	}
-	for _, dir := range nonEmptyDirs(req.ReadOnlyDirs) {
-		args = append(args, "--add-dir", dir)
 	}
 
 	resumeToken := strings.TrimSpace(req.ResumeToken)
 	if resumeToken != "" {
 		args = append(args, "resume")
+	} else if req.Ephemeral {
+		args = append(args, "--ephemeral")
 	}
 	if model := strings.TrimSpace(req.Model); model != "" {
 		args = append(args, "-m", model)
@@ -129,6 +140,8 @@ func codexEffortArgs(effort protocol.ReasoningEffort) []string {
 		return []string{"-c", `model_reasoning_effort="medium"`}
 	case protocol.ReasoningEffortHigh:
 		return []string{"-c", `model_reasoning_effort="high"`}
+	case protocol.ReasoningEffortXHigh:
+		return []string{"-c", `model_reasoning_effort="xhigh"`}
 	case "":
 		return nil
 	default:
@@ -176,13 +189,22 @@ func parseCodexOutput(stdout, lastMsg []byte, expectJSON bool) protocol.RunResul
 				res.ResumeToken = token
 			}
 		}
+		if ev.Type == "turn.completed" {
+			res.Tokens.NumTurns++
+		}
 		if ev.Usage != nil {
 			res.Tokens.InputTokens += ev.Usage.InputTokens
+			res.Tokens.CachedInputTokens += max(ev.Usage.CachedInputTokens, ev.Usage.CachedTokens)
+			res.Tokens.CacheWriteTokens += ev.Usage.CacheWriteInputTokens
 			res.Tokens.OutputTokens += ev.Usage.OutputTokens
 		}
 		if text := extractCodexEventText(&ev); text != "" {
 			lastEventText = text
 		}
+	}
+
+	if res.Tokens.InputTokens > 0 || res.Tokens.CachedInputTokens > 0 || res.Tokens.CacheWriteTokens > 0 {
+		res.Tokens.UncachedInputTokens = max(int64(0), res.Tokens.InputTokens-res.Tokens.CachedInputTokens-res.Tokens.CacheWriteTokens)
 	}
 
 	lastMsgText := strings.TrimSpace(string(lastMsg))
@@ -199,10 +221,27 @@ func parseCodexOutput(stdout, lastMsg []byte, expectJSON bool) protocol.RunResul
 
 	if expectJSON {
 		if trimmed := strings.TrimSpace(res.Output); trimmed != "" {
-			res.JSON = []byte(trimmed)
+			cleaned := cleanJSONPayload([]byte(trimmed))
+			res.JSON = extractJSONObjectBytes(cleaned)
 		}
 	}
 	return res
+}
+
+func extractJSONObjectBytes(raw []byte) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || json.Valid(trimmed) {
+		return trimmed
+	}
+	start := bytes.IndexByte(trimmed, '{')
+	end := bytes.LastIndexByte(trimmed, '}')
+	if start >= 0 && end > start {
+		candidate := bytes.TrimSpace(trimmed[start : end+1])
+		if json.Valid(candidate) {
+			return candidate
+		}
+	}
+	return trimmed
 }
 
 func extractCodexEventText(ev *codexEvent) string {

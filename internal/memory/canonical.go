@@ -3,7 +3,9 @@
 package memory
 
 import (
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,6 +22,7 @@ type CanonicalDocs struct {
 	ADRs                  []string `json:"adrs,omitempty"`
 	Readme                string   `json:"readme,omitempty"`
 	ArchitectureBlueprint string   `json:"architecture_blueprint,omitempty"`
+	ScopedInstructions    []string `json:"scoped_instructions,omitempty"`
 }
 
 // HasExplicitStandards reports whether the repository declares at least one
@@ -29,7 +32,7 @@ func (d *CanonicalDocs) HasExplicitStandards() bool {
 	if d == nil {
 		return false
 	}
-	return d.CodingStandards != "" || d.Agents != "" || d.Claude != "" || d.Glossary != "" || len(d.ADRs) > 0
+	return d.CodingStandards != "" || d.Agents != "" || d.Claude != "" || d.Glossary != "" || len(d.ADRs) > 0 || len(d.ScopedInstructions) > 0
 }
 
 // All returns all discovered canonical document paths in priority order.
@@ -105,4 +108,90 @@ func discoverADRs(repoRoot string) []string {
 	}
 	slices.Sort(adrs)
 	return adrs
+}
+
+var (
+	scopedInstructionNames = []string{"AGENTS.override.md", "AGENTS.md", "CLAUDE.md"}
+	ignoredScopedDirs      = map[string]bool{
+		"testdata":     true,
+		"fixtures":     true,
+		"__fixtures__": true,
+		"mocks":        true,
+		"__mocks__":    true,
+		"vendor":       true,
+		"node_modules": true,
+	}
+)
+
+// DiscoverScopedInstructions probes ancestor directories of changedFiles
+// (excluding the repository root and test/fixture/vendor subtrees) for
+// AGENTS.override.md, AGENTS.md, and CLAUDE.md, ordered deepest-first with
+// AGENTS.override.md before AGENTS.md before CLAUDE.md within each directory.
+func DiscoverScopedInstructions(src fs.FS, repoRoot string, changedFiles []string) []string {
+	if len(changedFiles) == 0 {
+		return nil
+	}
+	dirSet := make(map[string]bool)
+	for _, raw := range changedFiles {
+		norm := path.Clean(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+		norm = strings.TrimPrefix(norm, "./")
+		norm = strings.TrimPrefix(norm, "/")
+		if norm == "" || norm == "." || strings.HasPrefix(norm, "../") {
+			continue
+		}
+		dir := path.Dir(norm)
+		for dir != "." && dir != "/" && dir != "" {
+			if !hasIgnoredScopedSegment(dir) {
+				dirSet[dir] = true
+			}
+			next := path.Dir(dir)
+			if next == dir {
+				break
+			}
+			dir = next
+		}
+	}
+	dirs := make([]string, 0, len(dirSet))
+	for dir := range dirSet {
+		dirs = append(dirs, dir)
+	}
+	slices.SortFunc(dirs, func(a, b string) int {
+		da := strings.Count(a, "/")
+		db := strings.Count(b, "/")
+		if da != db {
+			return db - da
+		}
+		return strings.Compare(a, b)
+	})
+
+	var found []string
+	for _, dir := range dirs {
+		for _, name := range scopedInstructionNames {
+			rel := path.Join(dir, name)
+			if scopedFileExists(src, repoRoot, rel) {
+				found = append(found, rel)
+			}
+		}
+	}
+	return found
+}
+
+func hasIgnoredScopedSegment(dir string) bool {
+	for seg := range strings.SplitSeq(dir, "/") {
+		if ignoredScopedDirs[strings.ToLower(seg)] {
+			return true
+		}
+	}
+	return false
+}
+
+func scopedFileExists(src fs.FS, repoRoot, rel string) bool {
+	if src != nil {
+		info, err := fs.Stat(src, rel)
+		return err == nil && info != nil && !info.IsDir()
+	}
+	if strings.TrimSpace(repoRoot) == "" {
+		return false
+	}
+	return existingFileRel(filepath.Clean(repoRoot), rel) != ""
 }

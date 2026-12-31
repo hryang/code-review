@@ -1,6 +1,3 @@
-// Package reviewer implements four-tier repo-wide spec discovery,
-// tailored <cr_context> prompt compilation, bounded parallel Review Lens
-// execution, and stateful schema-validated Lead Reviewer arbitration.
 package reviewer
 
 import (
@@ -530,4 +527,34 @@ func dedupeStrings(in []string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+const tripleDash = "---"
+
+func isADRPath(relPath string) bool {
+	lower := strings.ToLower(normalizeRepoPath(relPath))
+	if strings.Contains(lower, "/adr/") || strings.HasPrefix(lower, "adr/") || strings.Contains(lower, "docs/adr/") {
+		return true
+	}
+	base := path.Base(lower)
+	return strings.HasPrefix(base, "adr-") || strings.HasPrefix(base, "adr_")
+}
+
+func readBoundedFile(fullPath string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	f, err := os.Open(filepath.Clean(fullPath))
+	if err != nil {
+		return ""
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	buf := make([]byte, maxBytes)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return ""
+	}
+	return string(buf[:n])
 }

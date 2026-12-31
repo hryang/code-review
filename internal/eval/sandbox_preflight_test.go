@@ -91,8 +91,8 @@ func TestRunCaseWithOptionsSandboxProbeInjectionPreflightsCases(t *testing.T) {
 	factory := func(_ *Case, _ string) protocol.Runner {
 		calls++
 		sr := testutil.NewScriptedRunner()
-		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
+		for _, role := range []string{"hunter", "spec_contract", "verification"} {
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":2,"confidence":0.5,"file":"pkg/a.go","start_line":1,"end_line":1,"title":"probe","summary":"probe","evidence":"pkg/a.go:1","rule_or_spec_ref":"","verification_level":"none"}]}`)}})
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
 		return sr
@@ -197,7 +197,7 @@ runners:
 		crHome:  f.CRHome,
 	}
 	sr := testutil.NewScriptedRunner()
-	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
+	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"pkg/a.go","start_line":1,"end_line":1,"title":"probe","summary":"probe","evidence":"pkg/a.go:1","rule_or_spec_ref":"","verification_level":"none"}]}`)}})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
 	})
@@ -220,8 +220,8 @@ runners:
 	if len(leadReqs) != 1 || leadReqs[0].Model != "custom-heavy-model" {
 		t.Fatalf("lead_reviewer requests = %+v, want Model=custom-heavy-model", leadReqs)
 	}
-	corrReqs := sr.RequestsForRole("correctness")
+	corrReqs := sr.RequestsForRole("hunter")
 	if len(corrReqs) != 1 || corrReqs[0].Model != "custom-heavy-model" {
-		t.Fatalf("merged heavy-host correctness requests = %+v, want Model=custom-heavy-model", corrReqs)
+		t.Fatalf("heavy hunter requests = %+v, want Model=custom-heavy-model", corrReqs)
 	}
 }
