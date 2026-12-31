@@ -19,7 +19,7 @@ import (
 func spec22LensRunner() *testutil.ScriptedRunner {
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	return sr
 }
@@ -240,7 +240,7 @@ func TestSpec22TimeoutZeroToolRetryUnifiedAcrossSkillLenses(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "architecture", "simplification", "security", "verification"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	standardsCalls := 0
 	sr.OnRoleFunc("standards", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {

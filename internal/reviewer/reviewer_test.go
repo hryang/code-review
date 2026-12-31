@@ -185,7 +185,7 @@ diff --git a/go.mod b/go.mod
 	}
 
 	// Place external ponytail-review + companion ponytail dir in isolated HOME and opt in via skill:.
-	f.WriteConfig("lenses:\n  simplification:\n    skill: ponytail-review\n")
+	f.WriteConfig("lenses:\n  simplification:\n    enabled: true\n    skill: ponytail-review\n  correctness:\n    tier: light\n")
 	ponytailReviewDir := filepath.Join(f.HomeDir, ".agents", "skills", "ponytail-review")
 	ponytailCompDir := filepath.Join(f.HomeDir, ".agents", "skills", "ponytail")
 	for _, d := range []string{ponytailReviewDir, ponytailCompDir} {
@@ -206,6 +206,7 @@ diff --git a/go.mod b/go.mod
 			Result: protocol.RunResult{Output: "## " + role + "\nAll findings inspected.\n"},
 		})
 	}
+	sr.OnRole("correctness", testutil.ScriptedResponse{Result: protocol.RunResult{Output: "- [blocking] auth/handler.go:2-2 | stub check | Evidence: handler always returns true | Rule: - | Boundary: -\n"}})
 	round1JSON := `{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"auth/handler.go","start_line":2,"end_line":2,"title":"Stub check","summary":"Always returns true","evidence":"auth/handler.go:2","rule_or_spec_ref":"rfcs/auth-design.md","requires_verification":true}],"suppressed_by_precedent":[{"precedent_id":"allow-auth-log","lens":"security","reason":"exempted"}]}`
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{
@@ -408,6 +409,7 @@ func TestOrchestratorSkipsAbsentSpecAndSecurityOnDocChange(t *testing.T) {
 
 func TestOrchestratorPartialTimeoutAndAllFailed(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nUse clear names.\n"))
 	f.WriteFile("pkg/a.go", []byte("package pkg\n"))
 	f.CommitAll("add a.go")
 
@@ -480,7 +482,7 @@ func TestOrchestratorLeadSchemaRetryAndRound2ResumeToken(t *testing.T) {
 
 	cfg := config.Default()
 	sr := testutil.NewScriptedRunner()
-	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "Review OK.\n"}})
+	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "- [blocking] pkg/a.go:1-1 | bug | Evidence: package declaration always broken | Rule: - | Boundary: -\n"}})
 
 	// First Lead Reviewer Round 1 call returns malformed JSON; retry succeeds.
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
@@ -693,6 +695,7 @@ func TestOrchestratorVerificationSkippedWhenNilOrFlagged(t *testing.T) {
 
 func TestStartRound1AllLensesFailedIncludesDetails(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nUse clear names.\n"))
 	f.WriteFile("pkg/a.go", []byte("package pkg\n"))
 	f.CommitAll("seed")
 
@@ -794,7 +797,7 @@ func TestOrchestratorEphemeralLensesAndKeepRunnerSessions(t *testing.T) {
 					mu.Lock()
 					seenLensEphemeral = append(seenLensEphemeral, req.Ephemeral)
 					mu.Unlock()
-					return protocol.RunResult{Output: "ok"}, nil
+					return protocol.RunResult{Output: "- [blocking] pkg/a.go:1-1 | bug | Evidence: package declaration always broken | Rule: - | Boundary: -\n"}, nil
 				},
 			}
 			vExec := &capturingVerifyExecutor{onRun: func(req *VerificationRequest) {
@@ -946,14 +949,14 @@ func TestOrchestratorSpecPinnedAndFourTierDiffPack(t *testing.T) {
 	if resPinned.ResolvedSpecPath != "docs/specs/main.md" {
 		t.Fatalf("expected ResolvedSpecPath=docs/specs/main.md, got %q", resPinned.ResolvedSpecPath)
 	}
-	archReqs := sr.RequestsForRole("architecture")
-	if len(archReqs) != 1 {
-		t.Fatalf("expected 1 arch call, got %d", len(archReqs))
+	corrReqs := sr.RequestsForRole("correctness")
+	if len(corrReqs) != 1 {
+		t.Fatalf("expected 1 merged correctness call carrying architecture, got %d", len(corrReqs))
 	}
-	p := archReqs[0].Prompt
+	p := corrReqs[0].Prompt
 	for _, sentinel := range []string{"UNCOVERED_CODE", "MAIN_SENTINEL", "OTHER_SENTINEL"} {
 		if !strings.Contains(p, sentinel) {
-			t.Fatalf("expected %s in architecture prompt", sentinel)
+			t.Fatalf("expected %s in merged correctness prompt", sentinel)
 		}
 	}
 

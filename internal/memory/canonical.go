@@ -22,6 +22,16 @@ type CanonicalDocs struct {
 	ArchitectureBlueprint string   `json:"architecture_blueprint,omitempty"`
 }
 
+// HasExplicitStandards reports whether the repository declares at least one
+// explicit standards/governance document. README, CONTRIBUTING, and the
+// architecture blueprint are intentionally excluded.
+func (d *CanonicalDocs) HasExplicitStandards() bool {
+	if d == nil {
+		return false
+	}
+	return d.CodingStandards != "" || d.Agents != "" || d.Claude != "" || d.Glossary != "" || len(d.ADRs) > 0
+}
+
 // All returns all discovered canonical document paths in priority order.
 func (d *CanonicalDocs) All() []string {
 	var paths []string

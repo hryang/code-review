@@ -219,7 +219,7 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 	factory := func(c *eval.Case, variant string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"}})
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
 		}
 		registerCaseLeadResponses(sr, c, variant)
 		return sr
@@ -244,7 +244,7 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 	earlyStopFactory := func(_ *eval.Case, _ string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"}})
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{
 			JSON: mustMarshalRound1([]eval.Anchor{highDensity.MustCatch[0]}, nil),
@@ -266,7 +266,7 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 	dupFactory := func(_ *eval.Case, _ string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"}})
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
 		}
 		payload := map[string]any{
 			"new_findings": []map[string]any{
@@ -308,7 +308,7 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 	altFactory := func(_ *eval.Case, _ string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"}})
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
 		}
 		payload := map[string]any{
 			"new_findings": []map[string]any{

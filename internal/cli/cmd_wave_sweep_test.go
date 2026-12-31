@@ -37,7 +37,7 @@ func newWaveSweepCleanRunner(leadJSON string) *testutil.ScriptedRunner {
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
 			Result: protocol.RunResult{
-				Output: "## " + role + "\nNo issues found.\n",
+				Output: cliTestLensOutput(role),
 				Tokens: protocol.TokenUsage{InputTokens: 1200, OutputTokens: 150},
 			},
 		})
@@ -102,7 +102,7 @@ func TestWaveSweepSingleRoundShardsPureDocSkipAndBaselineVerify(t *testing.T) {
 	t.Run("runs single-round shards with pure-doc skips, 1x global lenses, baseline verify, and stateless heavy-tier lead", func(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
 		seedWaveSweepBaseRepo(t, f)
-		f.WriteConfig("session:\n  shard_max_files: 3\n")
+		f.WriteConfig("session:\n  shard_max_files: 3\nlenses:\n  architecture:\n    model: gemini-4-carbon-high\n  simplification:\n    enabled: true\n")
 
 		leadJSON := `{
 			"new_findings": [{
@@ -419,7 +419,7 @@ func TestStatelessLeadReviewerFoldingHistoryAndRiskRouting(t *testing.T) {
 				mutate: func(f *testutil.RepoFixture) {
 					f.WriteFile("pkg/beta/beta.go", []byte("package beta\n\nfunc Sum(a, b int) int { return a + b + 0 }\n"))
 				},
-				wantModel: "gemini-helium-high",
+				wantModel: "gemini-4-carbon-high",
 			},
 			{
 				name: "tier0 doc touch routes to models.heavy",
@@ -508,6 +508,7 @@ func TestStatelessLeadReviewerFoldingHistoryAndRiskRouting(t *testing.T) {
 func seedLargeScaleWaveRepo(t *testing.T, f *testutil.RepoFixture) {
 	t.Helper()
 	f.WriteFile("go.mod", []byte("module example.com/bigscale\n\ngo 1.24\n"))
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\n\nKeep state atomic.\n"))
 	f.WriteFile("docs/specs/18-big/spec.md", []byte("# Big Spec\n\nBase.\n"))
 	f.WriteFile("README.md", []byte("# Big Scale\n\nBase readme.\n"))
 	f.WriteFile("docs/user-guide-zh.md", []byte("# Guide\n\nBase guide.\n"))
@@ -532,6 +533,7 @@ func seedLargeScaleWaveRepo(t *testing.T, f *testutil.RepoFixture) {
 func TestLargeScaleConcurrentArchShardsAndLeadChunkedArbitration(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	seedLargeScaleWaveRepo(t, f)
+	f.WriteConfig("lenses:\n  architecture:\n    model: gemini-4-carbon-high\n  spec:\n    model: gemini-helium-high\n  simplification:\n    enabled: true\n")
 
 	sr := testutil.NewScriptedRunner()
 	verboseLines := strings.Repeat("Detailed evidence line for scaling test.\n", 850) // ~34 KiB each
@@ -746,7 +748,7 @@ func TestLargeScaleConcurrentArchShardsAndLeadChunkedArbitration(t *testing.T) {
 func TestWaveCheckpointSameSnapshotResumeInvalidationAndNoCache(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	seedWaveSweepBaseRepo(t, f)
-	f.WriteConfig("concurrency: 1\nsession:\n  shard_max_files: 3\n")
+	f.WriteConfig("concurrency: 1\nsession:\n  shard_max_files: 3\nlenses:\n  architecture:\n    model: gemini-4-carbon-high\n  spec:\n    model: gemini-helium-high\n  simplification:\n    enabled: true\n")
 
 	// Run 1: correctness shard 1 fails through its unified timeout retry and
 	// lead_reviewer fails -> exit 1, leaving successful shard/lens entries in
@@ -895,7 +897,7 @@ func TestPreExecCircuitBreakersAmplificationWarningAndTokenBudgetEscalation(t *t
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
 				Result: protocol.RunResult{
-					Output: "## " + role + "\nNo issues.\n",
+					Output: cliTestLensOutput(role),
 					Tokens: protocol.TokenUsage{InputTokens: 3000, OutputTokens: 100},
 				},
 			})

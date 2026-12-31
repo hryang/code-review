@@ -18,6 +18,7 @@ func runStart(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	specPath := fs.String("spec", "", "explicit spec document path")
 	noExecVerify := fs.Bool("no-exec-verify", false, "disable ephemeral execution verification lens")
 	noCache := fs.Bool("no-cache", false, "bypass and clear wave_checkpoint before running Round 1")
+	style := fs.Bool("style", false, "temporarily enable the simplification style lens for this session")
 	asJSON := fs.Bool("json", false, "output structured JSON session envelope")
 	if err := fs.Parse(args); err != nil {
 		return protocol.ExitRuntimeError
@@ -57,6 +58,7 @@ func runStart(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 		SpecPath:     *specPath,
 		NoExecVerify: *noExecVerify,
 		NoCache:      *noCache,
+		Style:        *style,
 		Orchestrator: orch,
 		NoTelemetry:  deps.NoTelemetry,
 		Stderr:       stderr,

@@ -121,7 +121,7 @@ func TestSpec21AdvisorySessionCapAndRound2LedgerRemoval(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "architecture", "verification"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: lead1JSON}})
 	sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: makeLead2Output(protocol.FindingStatusPartial, "Round2 dropped advisory")}})
@@ -293,7 +293,7 @@ func TestSpec21ReplyStillRejectsAdvisoryResponse(t *testing.T) {
 	seedSpec21TelemetryRepo(t, f)
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "architecture", "verification"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{
 		JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"pkg/a/a.go","start_line":1,"end_line":1,"title":"Blocking","summary":"note","evidence":"pkg/a/a.go:1","rule_or_spec_ref":"","requires_verification":false,"verification_level":"none"},{"lenses":["simplification"],"severity":"advisory","file":"pkg/a/a.go","start_line":1,"end_line":1,"title":"Advisory","summary":"note","evidence":"pkg/a/a.go:1","rule_or_spec_ref":"","requires_verification":false,"verification_level":"none"}],"suppressed_by_precedent":[]}`),

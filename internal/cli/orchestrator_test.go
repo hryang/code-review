@@ -13,14 +13,19 @@ import (
 
 func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
+	f.WriteConfig("lenses:\n  spec:\n    model: gemini-helium-high\n  architecture:\n    model: gemini-4-carbon-high\n  security:\n    model: gemini-helium-high\n")
 	f.WriteFile("rfcs/auth-flow.md", []byte("# Auth Flow Spec\nValidate tokens.\n"))
 	f.WriteFile("auth/token.go", []byte("package auth\n\n// Valid reports whether t is a non-empty token.\nfunc Valid(t string) bool {\n\treturn true\n}\n"))
 	realState := f.SnapshotRealGitState()
 
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
+		out := "## " + role + "\nChecked auth/token.go.\n"
+		if role == "correctness" {
+			out += "- [blocking] auth/token.go:5-5 | stub token validation | Evidence: validation always returns true | Rule: - | Boundary: -\n"
+		}
 		sr.OnRole(role, testutil.ScriptedResponse{
-			Result: protocol.RunResult{Output: "## " + role + "\nChecked auth/token.go.\n"},
+			Result: protocol.RunResult{Output: out},
 		})
 	}
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{

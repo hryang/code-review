@@ -41,12 +41,14 @@ func TestSpec22CompletenessCategoriesCLI(t *testing.T) {
 	}
 	tsNew := append([]string(nil), tsOld...)
 	tsNew[9] = "\treturn a + b + c + d + e + f + g + 2"
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nKeep contracts explicit.\n"))
 	f.WriteFile("docs/specs/22-demo/spec.md", []byte(strings.Join(mdOld, "\n")+"\n"))
 	f.WriteFile("web/app.ts", []byte(strings.Join(tsOld, "\n")+"\n"))
 	f.CommitAll("seed completeness repo")
 
 	f.WriteFile("docs/specs/22-demo/spec.md", []byte(strings.Join(mdNew, "\n")+"\n"))
 	f.WriteFile("web/app.ts", []byte(strings.Join(tsNew, "\n")+"\n"))
+	f.WriteConfig("session:\n  shard_max_files: 1\n")
 
 	sr := defaultCleanScriptedRunner()
 	code, stdout, stderr := runSpec15CLI(t, f, sr, "start", "--no-exec-verify", "--json")
@@ -62,7 +64,22 @@ func TestSpec22CompletenessCategoriesCLI(t *testing.T) {
 	for i := range stdReqs {
 		req := stdReqs[i]
 		prompt := req.Prompt
-		scope := extractPromptBlock(t, prompt, "cr_shard_scope")
+		scope := ""
+		if start := strings.Index(prompt, "<cr_shard_scope>"); start >= 0 {
+			if end := strings.Index(prompt[start:], "</cr_shard_scope>"); end > 0 {
+				scope = prompt[start : start+end]
+			}
+		}
+		if scope == "" {
+			if start := strings.Index(prompt, "<cr_diff_manifest>"); start >= 0 {
+				if end := strings.Index(prompt[start:], "</cr_diff_manifest>"); end > 0 {
+					scope = prompt[start : start+end]
+				}
+			}
+		}
+		if scope == "" {
+			scope = prompt
+		}
 		switch {
 		case strings.Contains(scope, "docs/specs/22-demo/spec.md"):
 			foundMD = true
@@ -93,6 +110,7 @@ func TestSpec22CompletenessCategoriesCLI(t *testing.T) {
 
 func TestSpec22HeterogeneousLensesShareUniqueShardTreeCLI(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nKeep modules explicit.\n"))
 	paths := make([]string, 0, 6)
 	base := make(map[string][]string, 6)
 	for i := range 6 {

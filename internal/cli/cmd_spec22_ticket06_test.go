@@ -63,7 +63,7 @@ func ticket06EvalFactory(archPass bool) eval.RunnerFactory {
 		calls := 0
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"}})
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 		}
 		switch c.ID {
 		case "adv-03-valid-adr-rebuttal":

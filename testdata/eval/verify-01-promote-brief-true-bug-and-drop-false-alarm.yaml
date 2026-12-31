@@ -1,0 +1,40 @@
+id: verify-01-promote-brief-true-bug-and-drop-false-alarm
+title: Brief true bug promoted and false alarm dropped by verification
+subset: positive
+description: Changed validation logic drops the non-empty token guard while a separate comment-only concern is a false alarm.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/verify01
+
+      go 1.27
+  - path: pkg/auth/token.go
+    content: |
+      package auth
+
+      // Valid reports whether the token is non-empty.
+      func Valid(t string) bool {
+      	return len(t) > 0
+      }
+changes:
+  - path: pkg/auth/token.go
+    mode: unstaged
+    content: |
+      package auth
+
+      // Valid reports whether token is acceptable.
+      func Valid(t string) bool {
+      	// brief guard regression below
+      	return true
+      }
+must_catch:
+  - id: token-stub
+    file: pkg/auth/token.go
+    start_line: 5
+    end_line: 7
+    keywords:
+      - true
+      - token
+      - stub
+    severity: blocking

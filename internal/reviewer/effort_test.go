@@ -20,13 +20,20 @@ func TestReasoningEffortScheduledForRound1LensesLeadAndVerification(t *testing.T
 	f.CommitAll("add auth token")
 	f.WriteFile("internal/auth/token.go", []byte("package auth\n\nfunc Valid(t string, strict bool) bool { return t != \"\" }\n"))
 
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nUse clear names.\n"))
+	f.CommitAll("add standards")
+
 	cfg := config.Default()
 	arch := cfg.Lenses[config.LensIDArchitecture]
 	arch.Always = true
 	cfg.Lenses[config.LensIDArchitecture] = arch
+	simp := cfg.Lenses[lensIDSimplification]
+	simp.Enabled = true
+	cfg.Lenses[lensIDSimplification] = simp
 
 	sr := testutil.NewScriptedRunner()
 	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
+	sr.OnRole("correctness", testutil.ScriptedResponse{Result: protocol.RunResult{Output: "- [blocking] internal/auth/token.go:3-3 | bug | Evidence: token validation always returns true | Rule: - | Boundary: -\n"}})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
 	})
@@ -53,13 +60,12 @@ func TestReasoningEffortScheduledForRound1LensesLeadAndVerification(t *testing.T
 		t.Fatalf("StartRound1 failed: %v", err)
 	}
 
+	// ProductionHeavyHost absorbs active spec/security/architecture into the
+	// merged correctness task; simplification and standards remain independent.
 	want := map[string]protocol.ReasoningEffort{
-		"spec":           protocol.ReasoningEffortMedium,
 		"standards":      protocol.ReasoningEffortMedium,
 		"simplification": protocol.ReasoningEffortNone,
 		"correctness":    protocol.ReasoningEffortHigh,
-		"security":       protocol.ReasoningEffortHigh,
-		"architecture":   protocol.ReasoningEffortHigh,
 		"lead_reviewer":  protocol.ReasoningEffortMedium,
 	}
 	for role, wantEffort := range want {

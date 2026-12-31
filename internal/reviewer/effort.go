@@ -43,12 +43,11 @@ func lensReasoningEffort(l *lens.ResolvedLens, ctx *RepoContextSummary, simplifi
 // standardsReasoningEffort implements the standards dispatch matrix:
 // zero-canonical-doc fallback (simplification disabled) and non-T0 ordinary
 // doc/config shards use None; T0 design and code shards use Medium.
-func standardsReasoningEffort(ctx *RepoContextSummary, simplificationEnabled bool) protocol.ReasoningEffort {
+func standardsReasoningEffort(ctx *RepoContextSummary, _ bool) protocol.ReasoningEffort {
 	if ctx == nil {
 		return protocol.ReasoningEffortMedium
 	}
-	hasCanonicalDocs := len(ctx.CanonicalDocs.All()) > 0
-	if !hasCanonicalDocs && !simplificationEnabled {
+	if !ctx.CanonicalDocs.HasExplicitStandards() && !shardMatchesRulePrecedent(ctx.MatchedPrecedents, shardFilesForEffort(ctx)) {
 		return protocol.ReasoningEffortNone
 	}
 	if standardsShardNeedsMedium(ctx) {

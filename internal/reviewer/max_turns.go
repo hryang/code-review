@@ -16,9 +16,20 @@ const (
 
 // lensMaxTurns returns the classified hard turn cap for a skill-based Review Lens.
 // 0 means unbounded. Verification and Lead Reviewer are intentionally unbounded.
+//
+//nolint:gocognit // classified lens turn-budget switch
 func lensMaxTurns(l *lens.ResolvedLens, repoCtx *RepoContextSummary) int {
 	if l == nil {
 		return 0
+	}
+	if l.HeavyHost {
+		if l.ID == lensIDArchitecture {
+			return maxTurnsArchComplete
+		}
+		return 10
+	}
+	if l.ZeroTool {
+		return 1
 	}
 	switch l.ID {
 	case lensIDVerification:

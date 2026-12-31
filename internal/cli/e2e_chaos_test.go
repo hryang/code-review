@@ -20,6 +20,7 @@ import (
 
 func TestE2EFullNineStepJourney(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
+	f.WriteConfig("lenses:\n  spec:\n    model: gemini-helium-high\n  architecture:\n    model: gemini-4-carbon-high\n  security:\n    model: gemini-helium-high\n")
 
 	// Prepare isolated HOME with .gemini/config and pre-existing third-party /code-review skill.
 	geminiConfigDir := filepath.Join(f.HomeDir, ".gemini", "config")
@@ -67,8 +68,12 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 			if req.JSONSchema != "" {
 				t.Errorf("lens %q must not receive JSONSchema", roleName)
 			}
+			out := fmt.Sprintf("## %s\nReviewed changed files.\n", roleName)
+			if roleName == "correctness" {
+				out += "- [blocking] src/hot-path/query.go:3-5 | manual sql concat | Evidence: raw SQL concatenation in hot path | Rule: - | Boundary: -\n"
+			}
 			return protocol.RunResult{
-				Output: fmt.Sprintf("## %s\nReviewed changed files.\n", roleName),
+				Output: out,
 				Tokens: protocol.TokenUsage{InputTokens: 120, OutputTokens: 40},
 			}, nil
 		})
@@ -566,12 +571,13 @@ func TestChaosFaultInjections(t *testing.T) {
 
 	t.Run("4_partial_lens_failure_vs_all_failed", func(t *testing.T) {
 		f := testutil.NewRepoFixture(t)
+		f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nKeep packages cohesive.\n"))
 		f.WriteFile("pkg/a/a.go", []byte("package a\nfunc Run() {}\n"))
 
 		// 1 of N fails -> warning recorded, arbitration still succeeds.
 		srPartial := testutil.NewScriptedRunner()
 		for _, role := range []string{"standards", "correctness", "simplification", "verification"} {
-			srPartial.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
+			srPartial.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 		}
 		srPartial.OnRole("standards", testutil.ScriptedResponse{Err: context.DeadlineExceeded})
 		srPartial.OnRole("lead_reviewer", testutil.ScriptedResponse{
@@ -718,7 +724,7 @@ func mustReply(t *testing.T, sessionID string, payload protocol.ReplyPayload, de
 func registerOkLenses(sr *testutil.ScriptedRunner) {
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
-			Result: protocol.RunResult{Output: "## " + role + "\nOK.\n"},
+			Result: protocol.RunResult{Output: cliTestLensOutput(role)},
 		})
 	}
 }
@@ -739,4 +745,11 @@ func hasWarningCode(warnings []protocol.Warning, code string) bool {
 		}
 	}
 	return false
+}
+
+func cliTestLensOutput(role string) string {
+	if role == "correctness" {
+		return "## correctness\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed production code violates invariant | Rule: - | Boundary: -\n"
+	}
+	return "## " + role + "\nNo issues found.\n"
 }

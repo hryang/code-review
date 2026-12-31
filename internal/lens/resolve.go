@@ -52,6 +52,10 @@ type ResolvedLens struct {
 	Tier                  string
 	ModelExplicit         bool
 	ConfigModelExplicit   bool
+	HasExplicitOverride   bool
+	HeavyHost             bool
+	AbsorbedLenses        []string
+	ZeroTool              bool
 	SandboxMode           protocol.SandboxMode
 	AxisFocus             string
 	Command               []string
@@ -310,6 +314,7 @@ func newBaseResolvedLens(id string, lensCfg *config.LensConfig) ResolvedLens {
 		Tier:                  lensCfg.Tier,
 		ModelExplicit:         lensCfg.ModelExplicit,
 		ConfigModelExplicit:   lensCfg.ModelExplicit || lensCfg.ConfigModelExplicit,
+		HasExplicitOverride:   lensCfg.RunnerExplicit || lensCfg.ModelExplicit || lensCfg.TierExplicit || strings.TrimSpace(lensCfg.Tier) != "" || strings.TrimSpace(lensCfg.Skill) != "" || len(lensCfg.Command) > 0,
 		SandboxMode:           sandbox,
 		AxisFocus:             lensCfg.AxisFocus,
 		CompatibilityWarnings: make([]protocol.CompatibilityWarning, 0),

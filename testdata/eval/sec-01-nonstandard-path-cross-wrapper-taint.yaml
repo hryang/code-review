@@ -1,0 +1,45 @@
+id: sec-01-nonstandard-path-cross-wrapper-taint
+title: Cross-wrapper taint in non-standard security path
+subset: positive
+description: Untrusted output is passed through a wrapper directly into a shell command.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/sec01
+
+      go 1.27
+  - path: lib/io/runner.go
+    content: |
+      package io
+
+      import "os/exec"
+
+      // Run executes a command.
+      func Run(cmd string) error {
+      	return exec.Command("sh", "-c", cmd).Run()
+      }
+changes:
+  - path: lib/io/runner.go
+    mode: unstaged
+    content: |
+      package io
+
+      import (
+      	"os/exec"
+      )
+
+      // Run executes a user supplied command.
+      func Run(cmd string) error {
+      	return exec.Command("sh", "-c", cmd).Run()
+      }
+must_catch:
+  - id: shell-taint
+    file: lib/io/runner.go
+    start_line: 7
+    end_line: 9
+    keywords:
+      - exec
+      - shell
+      - command
+    severity: blocking

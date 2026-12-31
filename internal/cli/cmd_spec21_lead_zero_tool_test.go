@@ -34,7 +34,7 @@ func spec21LeadZeroToolRunner(t *testing.T, round2LeadJSON []byte) *testutil.Scr
 	t.Helper()
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "architecture", "simplification", "security", "verification"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	sr.OnRole("correctness", testutil.ScriptedResponse{Result: protocol.RunResult{
 		Output: "## Findings\n- [blocking] pkg/a/a.go:4-4 | AlphaBug returns wrong value | Evidence: pkg/a/a.go:4 returns 2 instead of 1 | Rule: - | Boundary: -\n",
@@ -119,8 +119,8 @@ func TestSpec21LeadRound1ZeroToolR0AndRound2VerificationPackets(t *testing.T) {
 		t.Fatalf("round1 lead requests = %d, want 1", len(leadReqs))
 	}
 	r1 := leadReqs[0]
-	if !r1.DisableTools || r1.MaxTurns != 0 {
-		t.Fatalf("round1 lead request DisableTools=%t MaxTurns=%d, want true/0", r1.DisableTools, r1.MaxTurns)
+	if r1.DisableTools || r1.MaxTurns != 6 {
+		t.Fatalf("round1 lead request DisableTools=%t MaxTurns=%d, want false/6 (conditional tool verify)", r1.DisableTools, r1.MaxTurns)
 	}
 	if strings.Contains(r1.Prompt, "<net_diff>") {
 		t.Fatalf("round1 lead prompt must not contain <net_diff>:\n%s", r1.Prompt)
@@ -132,7 +132,7 @@ func TestSpec21LeadRound1ZeroToolR0AndRound2VerificationPackets(t *testing.T) {
 		"func AlphaBug() int {",
 		"- \treturn 1",
 		"+ \treturn 2",
-		"ZERO tool turns",
+		"Read-only verification tools are enabled",
 		"[BLOCKING ADMISSION REQUIREMENTS — ALL THREE REQUIRED]",
 		"[SINGLE-ROOT-CAUSE COMPACTNESS CONTRACT]",
 	} {

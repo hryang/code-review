@@ -45,7 +45,10 @@ const (
 	// PackingTierB identifies the 64k static packing tier.
 	PackingTierB = "B"
 	// PackingTierC identifies the <64k light static packing tier.
-	PackingTierC = "C"
+	PackingTierC      = "C"
+	tierNameHeavy     = "heavy"
+	pyprojectManifest = "pyproject.toml"
+	gitlabCIPath      = ".gitlab-ci.yml"
 )
 
 // PackingProfile is the capability-clamped static shard packing waterline for a
@@ -175,5 +178,96 @@ func inlineCapForModel(model string) int {
 		return lightShardCap64K
 	default:
 		return lightShardCapSmall
+	}
+}
+
+// clampPackingProfileSession applies explicit session byte/file caps one-way
+// downward to profile.
+func clampPackingProfileSession(profile PackingProfile, session config.SessionConfig) PackingProfile { //nolint:gocritic // concise value SessionConfig API matches SharedPackingProfile
+	if session.ShardMaxDiffBytes > 0 &&
+		(session.ShardMaxDiffBytesExplicit || session.ShardMaxDiffBytes != config.DefaultShardMaxDiffBytes) {
+		profile = profile.clampDownwards(session.ShardMaxDiffBytes)
+	}
+	if session.ShardMaxFiles > 0 && session.ShardMaxFiles < profile.SoftFiles {
+		profile.SoftFiles = session.ShardMaxFiles
+	}
+	return profile
+}
+
+// HeavyPackingProfile returns the capability-clamped heavy-pool packing profile
+// with explicit session shard caps applied downward.
+func HeavyPackingProfile(heavyModel string, session config.SessionConfig) PackingProfile { //nolint:gocritic // concise value SessionConfig API matches SharedPackingProfile
+	return clampPackingProfileSession(PackingProfileForModel(heavyModel), session)
+}
+
+// LightPackingProfile returns the light-pool packing profile: the minimum
+// HardBytes among the light model and all enabled non-absorbed non-global
+// static lenses, clamped downward by explicit session caps.
+func LightPackingProfile(lightModel string, nonAbsorbedStaticLenses []lens.ResolvedLens, session config.SessionConfig) PackingProfile { //nolint:gocritic // concise value SessionConfig API matches SharedPackingProfile
+	profile := PackingProfileForModel(lightModel)
+	for i := range nonAbsorbedStaticLenses {
+		l := &nonAbsorbedStaticLenses[i]
+		if !l.Enabled || isGlobalWaveLens(l.ID) || len(l.Command) > 0 {
+			continue
+		}
+		p := PackingProfileForModel(l.Model)
+		if p.HardBytes < profile.HardBytes {
+			profile = p
+		}
+	}
+	return clampPackingProfileSession(profile, session)
+}
+
+// LensPackingProfile returns the packing profile for one static/independent lens.
+func LensPackingProfile(l *lens.ResolvedLens, session config.SessionConfig) PackingProfile { //nolint:gocritic // concise value SessionConfig API matches SharedPackingProfile
+	if l == nil {
+		return clampPackingProfileSession(PackingProfileForModel(config.DefaultLensModel), session)
+	}
+	return clampPackingProfileSession(PackingProfileForModel(l.Model), session)
+}
+
+// singleSessionFileCap returns the branch-4 whole-package file cap.
+func singleSessionFileCap(profile PackingProfile) int {
+	switch profile.Tier {
+	case PackingTierS:
+		// Tier S default SoftFiles is 12, but the branch-4 whole-package cap
+		// is 15 unless an explicit session.shard_max_files clamps it lower.
+		if profile.SoftFiles > 0 && profile.SoftFiles != 12 && profile.SoftFiles < 15 {
+			return profile.SoftFiles
+		}
+		return 15
+	case PackingTierA:
+		if profile.SoftFiles > 0 && profile.SoftFiles < 8 {
+			return profile.SoftFiles
+		}
+		return 8
+	case PackingTierB:
+		if profile.SoftFiles > 0 && profile.SoftFiles < 5 {
+			return profile.SoftFiles
+		}
+		return 5
+	default:
+		return 3
+	}
+}
+
+// archRefT0CapsForModel returns the dedicated reference-T0 architecture caps
+// (24/36, 16/24, 8/12 KiB effective/raw for Tier S/A/B).
+func archRefT0CapsForModel(model string) archInlineCaps {
+	window := runner.ResolveModelContextWindow("", model)
+	eff, raw := 8*kib, 12*kib
+	switch {
+	case window >= window200K:
+		eff, raw = 24*kib, 36*kib
+	case window >= window128K:
+		eff, raw = 16*kib, 24*kib
+	}
+	return archInlineCaps{
+		InlineEff:    eff,
+		InlineRaw:    raw,
+		ShardEff:     eff,
+		ShardRaw:     raw,
+		AuthorityEff: eff,
+		AuthorityRaw: raw,
 	}
 }

@@ -33,12 +33,16 @@ var (
 
 // LensReport is one redacted raw Review Lens report persisted for offline replay.
 type LensReport struct {
-	SchemaVersion   int    `json:"schema_version,omitempty"`
-	Round           int    `json:"round,omitempty"`
-	LensID          string `json:"lens_id"`
-	Source          string `json:"source,omitempty"`
-	Report          string `json:"report"`
-	UnverifiedRetry bool   `json:"unverified_retry,omitempty"`
+	SchemaVersion   int      `json:"schema_version,omitempty"`
+	Round           int      `json:"round,omitempty"`
+	LensID          string   `json:"lens_id"`
+	Source          string   `json:"source,omitempty"`
+	Report          string   `json:"report"`
+	UnverifiedRetry bool     `json:"unverified_retry,omitempty"`
+	ZeroTool        bool     `json:"zero_tool,omitempty"`
+	LensTier        string   `json:"lens_tier,omitempty"`
+	AbsorbedLenses  []string `json:"absorbed_lenses,omitempty"`
+	SecuritySignals []string `json:"security_signals,omitempty"`
 }
 
 // LeadExchange pairs one captured Lead Reviewer prompt with its structured output.

@@ -37,6 +37,7 @@ type StartOptions struct {
 	SpecPath     string
 	NoExecVerify bool
 	NoCache      bool
+	Style        bool
 	Orchestrator protocol.ReviewOrchestrator
 	NoTelemetry  bool
 	Stderr       io.Writer
@@ -217,6 +218,7 @@ func runStandardStartFlow(
 		ChangedFiles:   diff.ChangedPaths(),
 		NoExecVerify:   opts.NoExecVerify,
 		NoCache:        opts.NoCache,
+		Style:          opts.Style,
 		MaxInputTokens: cfg.MaxInputTokens,
 	})
 	if err != nil {
@@ -413,6 +415,7 @@ func assignRound1Findings(raw []protocol.LeadNewFinding, startSeq, openRound int
 			RequiresVerification: reqVerify,
 			VerificationLevel:    lvl,
 			OpenedRound:          effRound,
+			LensTier:             item.LensTier,
 		})
 		seq++
 	}

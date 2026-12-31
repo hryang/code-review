@@ -16,6 +16,7 @@ import (
 
 func TestSpec20ClassifiedMaxTurns(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nUse explicit interfaces.\n"))
 	f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 1 }\n"))
 	f.CommitAll("base")
 	f.WriteFile("pkg/a/a.go", []byte("package a\ntype A interface { Run() int }\n"))
@@ -23,26 +24,33 @@ func TestSpec20ClassifiedMaxTurns(t *testing.T) {
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
-			Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"},
+			Result: protocol.RunResult{Output: cliTestLensOutput(role)},
 		})
 	}
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
 	})
 
-	code, stdout, stderr := runSpec15CLI(t, f, sr, "start", "--json")
+	code, stdout, stderr := runSpec15CLI(t, f, sr, "start", "--style", "--json")
 	if code != protocol.ExitApproved {
 		t.Fatalf("start exit=%d stderr=%s stdout=%s", code, stderr, stdout)
 	}
-	for _, role := range []string{"correctness", "standards"} {
-		reqs := sr.RequestsForRole(role)
-		if len(reqs) == 0 {
-			t.Fatalf("expected at least one %s invocation", role)
+	stdReqs := sr.RequestsForRole("standards")
+	if len(stdReqs) == 0 {
+		t.Fatalf("expected at least one standards invocation")
+	}
+	for i := range stdReqs {
+		if !stdReqs[i].DisableTools || stdReqs[i].MaxTurns != 1 {
+			t.Errorf("standards[%d] complete-context DisableTools=%t MaxTurns=%d, want true/1", i, stdReqs[i].DisableTools, stdReqs[i].MaxTurns)
 		}
-		for i := range reqs {
-			if !reqs[i].DisableTools || reqs[i].MaxTurns != 1 {
-				t.Errorf("%s complete-context DisableTools=%t MaxTurns=%d, want true/1", role, reqs[i].DisableTools, reqs[i].MaxTurns)
-			}
+	}
+	corrReqs := sr.RequestsForRole("correctness")
+	if len(corrReqs) == 0 {
+		t.Fatalf("expected at least one correctness invocation")
+	}
+	for i := range corrReqs {
+		if corrReqs[i].DisableTools || corrReqs[i].MaxTurns != 10 {
+			t.Errorf("correctness[%d] heavy-host DisableTools=%t MaxTurns=%d, want false/10", i, corrReqs[i].DisableTools, corrReqs[i].MaxTurns)
 		}
 	}
 	simpReqs := sr.RequestsForRole("simplification")
@@ -55,15 +63,18 @@ func TestSpec20ClassifiedMaxTurns(t *testing.T) {
 		}
 	}
 	for i, req := range sr.RequestsForRole("architecture") {
-		if req.MaxTurns != 2 {
-			t.Errorf("architecture[%d] complete-context MaxTurns=%d, want 2", i, req.MaxTurns)
+		if req.MaxTurns != 1 || !req.DisableTools {
+			t.Errorf("architecture[%d] complete-context MaxTurns=%d DisableTools=%t, want 1/true", i, req.MaxTurns, req.DisableTools)
 		}
 	}
-	for _, role := range []string{"verification", "lead_reviewer"} {
-		for i, req := range sr.RequestsForRole(role) {
-			if req.MaxTurns != 0 {
-				t.Errorf("%s[%d] MaxTurns=%d, want 0 (unbounded)", role, i, req.MaxTurns)
-			}
+	for i, req := range sr.RequestsForRole("verification") {
+		if req.MaxTurns != 0 {
+			t.Errorf("verification[%d] MaxTurns=%d, want 0 (unbounded)", i, req.MaxTurns)
+		}
+	}
+	for i, req := range sr.RequestsForRole("lead_reviewer") {
+		if req.MaxTurns != 6 || req.DisableTools {
+			t.Errorf("lead_reviewer[%d] MaxTurns=%d DisableTools=%t, want 6/false (conditional tool verify)", i, req.MaxTurns, req.DisableTools)
 		}
 	}
 }
@@ -78,7 +89,7 @@ func TestSpec20MaxTurnsTriggersZeroToolRetry(t *testing.T) {
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"standards", "simplification", "security", "verification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
-			Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"},
+			Result: protocol.RunResult{Output: cliTestLensOutput(role)},
 		})
 	}
 	correctnessCalls := 0
@@ -128,8 +139,8 @@ func TestSpec20MaxTurnsTriggersZeroToolRetry(t *testing.T) {
 	if len(correctnessReqs) != 2 {
 		t.Fatalf("correctness calls=%d, want 2", len(correctnessReqs))
 	}
-	if correctnessReqs[0].MaxTurns != 8 {
-		t.Fatalf("first correctness MaxTurns=%d, want 8", correctnessReqs[0].MaxTurns)
+	if correctnessReqs[0].MaxTurns != 10 {
+		t.Fatalf("first correctness MaxTurns=%d, want 10", correctnessReqs[0].MaxTurns)
 	}
 	if correctnessReqs[0].DisableTools {
 		t.Fatal("first correctness call must not disable tools")
@@ -138,7 +149,7 @@ func TestSpec20MaxTurnsTriggersZeroToolRetry(t *testing.T) {
 	if len(events) < 2 {
 		t.Fatalf("expected >=2 correctness events, got %+v", events)
 	}
-	if events[0].Status != string(telemetry.RunnerStatusError) || events[0].SkipOrErrorCode != "max_turns_exceeded" || events[0].MaxTurns != 8 {
+	if events[0].Status != string(telemetry.RunnerStatusError) || events[0].SkipOrErrorCode != "max_turns_exceeded" || events[0].MaxTurns != 10 {
 		t.Fatalf("first correctness event mismatch: %+v", events[0])
 	}
 	if events[0].InputTokens == nil || *events[0].InputTokens != 50 || events[0].NumTurns == nil || *events[0].NumTurns != 4 {
@@ -161,7 +172,7 @@ func TestSpec20MaxTurnsRetryFailureRecordsLensFailed(t *testing.T) {
 			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
 			continue
 		}
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	correctnessCalls := 0
 	sr.OnRoleFunc("correctness", func(_ context.Context, _ protocol.RunRequest, _ int) (protocol.RunResult, error) {

@@ -78,6 +78,18 @@ func resolvedSpecLensModel(lensesList []lens.ResolvedLens) string {
 	return ""
 }
 
+func writeSpecDocsOnly(b *strings.Builder, ctx *RepoContextSummary) {
+	if ctx == nil {
+		return
+	}
+	if ctx.SpecDocsBlock != "" {
+		b.WriteString(ctx.SpecDocsBlock)
+	}
+	if len(ctx.OmittedSpecDocs) > 0 {
+		writeStringList(b, "omitted_spec_docs", ctx.OmittedSpecDocs)
+	}
+}
+
 func writeSpecDocsAndDiff(b *strings.Builder, ctx *RepoContextSummary) {
 	if ctx == nil {
 		return

@@ -422,6 +422,7 @@ func writeCandidateOutputContract(b *strings.Builder, l *lens.ResolvedLens) {
 	b.WriteString("  `- [blocking|advisory] path/to/file:start-end | <short title> | Evidence: <quoted code or trigger trace> | Rule: <rule/spec/precedent ref or -> | Boundary: <boundary crossed or ->`\n")
 	b.WriteString("- A Markdown heading or list item may instead carry `path:line` with evidence on its continuation lines; Go-side normalization accepts both forms.\n")
 	b.WriteString("- External mounted `SKILL.md` and native command lenses keep their native free-form Markdown; Go extracts Markdown headings, list items, and `path:line` anchors without changing their source files.\n")
+	b.WriteString("- A merged primary review may prefix a finding with one optional primary dimension tag `[correctness]`, `[security]`, `[spec]`, or `[architecture]`; omit it to default to the lens id.\n")
 	b.WriteString("- Never silently omit a substantive finding without a file location: place it in a paragraph under a heading so it becomes a module-level fallback candidate.\n")
 }
 

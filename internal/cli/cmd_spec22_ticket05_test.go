@@ -88,7 +88,7 @@ func ticket05RegisterRoles(sr *testutil.ScriptedRunner, reports map[string]strin
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 		report := reports[role]
 		if strings.TrimSpace(report) == "" {
-			report = "## " + role + "\nNo issues found.\n"
+			report = cliTestLensOutput(role)
 		}
 		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: report}})
 	}
@@ -168,7 +168,7 @@ func TestSpec22Ticket05CLIProtectedAdvisoryFunnelDeliversProtectedClusters(t *te
 	for _, path := range []string{"pkg/bug/bug.go", "pkg/two/two.go"} {
 		f.WriteFile(path, []byte("package bug\n\nfunc Value() *int {\n\tvar p *int\n\treturn p\n}\n"))
 	}
-	f.WriteConfig("session:\n  shard_max_files: 200\n  shard_max_diff_bytes: 1048576\n  heavy_rewrite_ratio: 1.0\nlenses:\n  security:\n    always: true\n")
+	f.WriteConfig("session:\n  shard_max_files: 200\n  shard_max_diff_bytes: 1048576\n  heavy_rewrite_ratio: 1.0\nlenses:\n  security:\n    always: true\n  simplification:\n    enabled: true\n")
 
 	var noise strings.Builder
 	noise.WriteString("## Findings\n")
@@ -228,7 +228,7 @@ func TestSpec22Ticket05CLIMixedAnchorExemptionIsolation(t *testing.T) {
 	f.WriteFile("go.mod", []byte("module example.com/t05mixed\n\ngo 1.24\n"))
 	f.CommitAll("seed")
 	f.WriteFile("pkg/a/a.go", []byte(ticket05GoFile(220)))
-	f.WriteConfig("session:\n  shard_max_files: 200\nlenses:\n  security:\n    always: true\n")
+	f.WriteConfig("session:\n  shard_max_files: 200\nlenses:\n  security:\n    always: true\n    model: gemini-helium-high\n")
 	f.WritePrecedent(memory.Precedent{
 		ID: "exempt-45", Kind: protocol.PrecedentKindExemption,
 		Scope: []string{"pkg/a/a.go"}, LineStart: 40, LineEnd: 50,

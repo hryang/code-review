@@ -7,11 +7,13 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/hryang/code-review/internal/ctxpack"
 	"github.com/hryang/code-review/internal/diffpack"
+	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/memory"
 )
 
@@ -205,10 +207,20 @@ func archPromptComplete(ctx *RepoContextSummary, model string) bool {
 	if ctx == nil || ctx.ArchShardPath || ctx.TotalShards > 1 || !archPayloadComplete(ctx, model) {
 		return false
 	}
+	if slices.Contains(ctx.AbsorbedLenses, lensIDSpec) && !ctx.SpecDocsComplete {
+		return false
+	}
 	if ctx.NetDiff != "" && len(ctx.NetDiff) > archSingleCallMaxDiffBytes {
 		return false
 	}
 	return archAuthorityComplete(ctx, archInlineCapsForModel(model))
+}
+
+func archPromptCompleteForLens(l *lens.ResolvedLens, ctx *RepoContextSummary, model string) bool {
+	if l != nil && slices.Contains(l.AbsorbedLenses, lensIDSpec) && (ctx == nil || !ctx.SpecDocsComplete) {
+		return false
+	}
+	return archPromptComplete(ctx, model)
 }
 
 func buildArchGlobalSkeleton(

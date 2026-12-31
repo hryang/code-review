@@ -44,7 +44,7 @@ func ticket04Filler(n int) string {
 func ticket04LensRunnerWithLead(sr *testutil.ScriptedRunner, leadFn testutil.ScriptedFunc) {
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{
-			Output: "## " + role + "\nNo issues found.\n",
+			Output: cliTestLensOutput(role),
 			Tokens: protocol.TokenUsage{InputTokens: 10, OutputTokens: 2},
 		}})
 	}
@@ -197,8 +197,8 @@ func TestSpec22Ticket04MultiBatchOneXEmitPerBatchRouteMergeTelemetryAndLedgerIso
 	if !r2a.DisableTools || r2a.MaxTurns != 0 || !r2b.DisableTools || r2b.MaxTurns != 0 {
 		t.Fatalf("normal multi-batch requests must be zero-tool: a=%+v b=%+v", r2a, r2b)
 	}
-	if r2a.Model != "light-t04" || r2a.Effort != protocol.ReasoningEffortMedium {
-		t.Errorf("batch1 route/effort = %q/%q, want light-t04/medium", r2a.Model, r2a.Effort)
+	if r2a.Model != "heavy-t04" || r2a.Effort != protocol.ReasoningEffortMedium {
+		t.Errorf("batch1 route/effort = %q/%q, want heavy-t04/medium", r2a.Model, r2a.Effort)
 	}
 	if r2b.Model != "heavy-t04" || r2b.Effort != protocol.ReasoningEffortHigh {
 		t.Errorf("batch2 route/effort = %q/%q, want heavy-t04/high", r2b.Model, r2b.Effort)
@@ -304,8 +304,8 @@ func TestSpec22Ticket04MultiBatchOneXEmitPerBatchRouteMergeTelemetryAndLedgerIso
 	if len(lead2Events) != 2 {
 		t.Fatalf("round2 lead telemetry events = %d, want 2 (per-batch)", len(lead2Events))
 	}
-	if lead2Events[0].Model != "light-t04" || lead2Events[1].Model != "heavy-t04" {
-		t.Errorf("per-batch telemetry models = %q,%q, want light-t04,heavy-t04", lead2Events[0].Model, lead2Events[1].Model)
+	if lead2Events[0].Model != "heavy-t04" || lead2Events[1].Model != "heavy-t04" {
+		t.Errorf("per-batch telemetry models = %q,%q, want heavy-t04,heavy-t04", lead2Events[0].Model, lead2Events[1].Model)
 	}
 	for idx, ev := range lead2Events {
 		if ev.PromptLedgerBytes == nil || ev.PromptSharedEvidenceBytes == nil || ev.PromptVerificationPacketsBytes == nil {

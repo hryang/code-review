@@ -40,7 +40,7 @@ var exactLinterConfigs = map[string]bool{
 	"tsconfig.json":        true,
 	"ruff.toml":            true,
 	".ruff.toml":           true,
-	"pyproject.toml":       true,
+	pyprojectManifest:      true,
 	"setup.cfg":            true,
 	".flake8":              true,
 	"rustfmt.toml":         true,
@@ -95,7 +95,7 @@ var exactDependencyManifests = map[string]bool{
 	"yarn.lock":         true,
 	"cargo.toml":        true,
 	"cargo.lock":        true,
-	"pyproject.toml":    true,
+	pyprojectManifest:   true,
 	"poetry.lock":       true,
 	"uv.lock":           true,
 }
@@ -161,6 +161,8 @@ type RepoContextSummary struct {
 	StandardsOmittedAuthorityDocs []string
 	StandardsAuthorityPrepared    bool
 	ArchGlobalSkeleton            string
+	StaticDiagnostics             string
+	StaticDiagnosticsDigest       string
 	ArchAuthorityBlock            string
 	ArchOmittedAuthorityDocs      []string
 	ArchAuthorityCapsEff          int
@@ -168,6 +170,8 @@ type RepoContextSummary struct {
 	ArchCrossShardR1              string
 	ArchHubSummaries              []string
 	ArchShardPath                 bool
+	AbsorbedLenses                []string
+	SecuritySignals               []string
 }
 
 // LensPromptInput carries the data required to render a tailored <cr_context> lens prompt.
@@ -394,7 +398,13 @@ func writeArchitectureLensPrompt(b *strings.Builder, in *LensPromptInput) {
 		skeleton = buildArchGlobalSkeleton(nil, caps, nil, nil)
 	}
 	authComplete := len(omittedAuthDocs) == 0
-	zeroTool := ctx != nil && !ctx.ArchShardPath && archPacked.Complete && len(archPacked.Omitted) == 0 && authComplete && ctx.TotalShards <= 1
+	specAbsorbedComplete := true
+	if ctx != nil {
+		if slices.Contains(in.Lens.AbsorbedLenses, lensIDSpec) || slices.Contains(ctx.AbsorbedLenses, lensIDSpec) {
+			specAbsorbedComplete = ctx.SpecDocsComplete
+		}
+	}
+	zeroTool := in.Lens.ZeroTool || (ctx != nil && !ctx.ArchShardPath && archPacked.Complete && len(archPacked.Omitted) == 0 && authComplete && specAbsorbedComplete && ctx.TotalShards <= 1)
 
 	b.WriteString("<cr_context>\n")
 	// Layer 1 + Layer 2: byte-identical shared prefix before snapshot/staging
@@ -439,6 +449,7 @@ func writeArchitectureLensPrompt(b *strings.Builder, in *LensPromptInput) {
 	writeExecutionOverride(b, in.Lens, ctx, true, zeroTool, nil, false, false, false)
 }
 
+//nolint:gocognit,nestif // prompt assembly keeps XML sections in contract order
 func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
 	ctx := in.Context
 	isSpec := in.Lens.ID == lensIDSpec
@@ -450,6 +461,20 @@ func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
 	b.WriteString("<cr_context>\n")
 	if !isSpec {
 		b.WriteString(globalHeaderForPrompt(ctx))
+		if ctx != nil {
+			if ctx.ArchGlobalSkeleton != "" {
+				b.WriteString(ctx.ArchGlobalSkeleton)
+				if !strings.HasSuffix(ctx.ArchGlobalSkeleton, "\n") {
+					b.WriteByte('\n')
+				}
+			}
+			if ctx.ArchAuthorityBlock != "" {
+				b.WriteString(ctx.ArchAuthorityBlock)
+				if !strings.HasSuffix(ctx.ArchAuthorityBlock, "\n") {
+					b.WriteByte('\n')
+				}
+			}
+		}
 	}
 	writeContextPathLines(b, ctx)
 	if isSpec {
@@ -479,6 +504,9 @@ func writeRegularLensPrompt(b *strings.Builder, in *LensPromptInput) {
 	}
 	if ctx != nil {
 		writeTailoredKnowledgePack(b, in.Lens, ctx)
+		if slices.Contains(in.Lens.AbsorbedLenses, lensIDArchitecture) {
+			writeAbsorbedArchitecturePayload(b, in.Lens, ctx)
+		}
 	}
 	b.WriteString("</cr_context>\n")
 	writePromptInstructions(b, in.Lens)
@@ -660,26 +688,37 @@ func writeShardScopeContext(b *strings.Builder, shardIndex, totalShards int, sha
 }
 
 func writeDiffManifest(b *strings.Builder, m *DiffManifest) {
-	b.WriteString("\n<cr_diff_manifest>\n")
+	var local strings.Builder
+	local.WriteString("\n<cr_diff_manifest>\n")
 	if len(m.Domains) > 0 {
-		_, _ = fmt.Fprintf(b, "domains: %s\n", strings.Join(m.Domains, ", "))
+		_, _ = fmt.Fprintf(&local, "domains: %s\n", strings.Join(m.Domains, ", "))
 	}
+	const closing = "</cr_diff_manifest>\n"
 	for i := range m.Files {
 		f := &m.Files[i]
 		domainStr := strings.Join(f.Domains, ",")
 		if domainStr == "" {
 			domainStr = "general"
 		}
-		_, _ = fmt.Fprintf(b, "- [%s] %s (+%d/-%d) domains=[%s]",
+		line := fmt.Sprintf("- [%s] %s (+%d/-%d) domains=[%s]",
 			f.Status, f.Path, f.AddedLines, f.DeletedLines, domainStr)
 		if len(f.FocusRanges) > 0 {
-			_, _ = fmt.Fprintf(b, " ranges=[%s]", strings.Join(f.FocusRanges, ", "))
+			line += fmt.Sprintf(" ranges=[%s]", strings.Join(f.FocusRanges, ", "))
 		}
-		b.WriteByte('\n')
+		if diffpack.EffectivePromptBytes(local.String()+line+"\n"+closing) > 4*1024 {
+			break
+		}
+		local.WriteString(line)
+		local.WriteByte('\n')
 	}
-	b.WriteString("</cr_diff_manifest>\n")
+	local.WriteString(closing)
+	if diffpack.EffectivePromptBytes(local.String()) > 4*1024 {
+		return
+	}
+	b.WriteString(local.String())
 }
 
+//nolint:gocognit,gocyclo // deterministic per-lens knowledge pack switch
 func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *RepoContextSummary) {
 	b.WriteString("\n<cr_knowledge_pack>\n")
 	switch l.ID {
@@ -732,12 +771,52 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 			b.WriteString("rule: Unchanged ADR trade-off immunity: an unchanged ADR that explicitly chooses a trade-off within its stated envelope is binding authority; do NOT report inherent downsides of that declared trade-off as findings.\n")
 		}
 		writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, true, true)
+		if slices.Contains(l.AbsorbedLenses, lensIDSpec) {
+			writeSpecDocsOnly(b, ctx)
+			b.WriteString("rule: Cite verbatim spec excerpts for every gap, semantic mismatch, or out-of-scope addition.\n")
+		}
 
 	case "correctness":
 		writeCommitLogSection(b, ctx.CommitLog)
 		writePrecedentsSection(b, ctx.MatchedPrecedents, protocol.PrecedentKindRule)
 		writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, false, true)
 		b.WriteString("note: This SKILL.md compiles the complete checklist rules; execute Pass 1, Pass 2, Severity Calibration, and Pre-clean checks directly without calling Read on checklist.md, and bound any tool inspection on incomplete packs strictly to shard_files, inlined R0/R1 callers, and <cr_unexpanded> items.\n")
+		for _, dim := range l.AbsorbedLenses {
+			switch dim {
+			case lensIDSecurity:
+				writeBoundedTextSection(b, "project_trust_boundary", ctx.TrustBoundary, 1024)
+				writeBoundedStringList(b, "sensitive_files", filterSensitiveFiles(ctx.DiffManifest.Files))
+				writeBoundedStringList(b, "security_signals", ctx.SecuritySignals)
+				writeSecurityDomainChecklist(b, ctx.SecuritySignals)
+				writeDepHighlights(b, &ctx.DiffManifest)
+				writePrecedentsSection(b, ctx.MatchedPrecedents, protocol.PrecedentKindExemption)
+				writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, true, false)
+				b.WriteString("rule: Report blocking findings only with a concrete Untrusted Source -> unescaped -> Sensitive Sink reachable dataflow or hardcoded secret.\n")
+			case lensIDArchitecture:
+				signals := ctx.Architecture.Signals
+				if len(signals) == 0 {
+					signals = []string{archExplicitConfigFallback}
+				}
+				writeBoundedStringList(b, "architecture_signals", signals)
+				writeBoundedStringList(b, "unchanged_adrs", ctx.Architecture.UnchangedADRs)
+				writeBoundedStringList(b, "modified_design_docs", ctx.Architecture.ModifiedDesignDocs)
+				writeBoundedStringList(b, "canonical_docs", ctx.Architecture.UnchangedCanonicalDocs)
+				if len(ctx.SpecPaths) > 0 {
+					writeBoundedStringList(b, "spec_paths", ctx.SpecPaths)
+				}
+				writeBoundedTextSection(b, "project_trust_boundary", ctx.TrustBoundary, 1024)
+				writeDepHighlights(b, &ctx.DiffManifest)
+				writePrecedentsSection(b, ctx.MatchedPrecedents, "")
+				writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, true, true)
+				b.WriteString("rule: unchanged_adrs, canonical_docs, and active Precedents are binding authority. modified_design_docs are subjects under audit and MUST NOT self-exempt broken invariants or falsified [P1..P4] flaws.\n")
+				if len(ctx.Architecture.UnchangedADRs) > 0 {
+					b.WriteString("rule: Unchanged ADR trade-off immunity: an unchanged ADR that explicitly chooses a trade-off within its stated envelope is binding authority; do NOT report inherent downsides of that declared trade-off as findings.\n")
+				}
+			case lensIDSpec:
+				writeSpecDocsOnly(b, ctx)
+				b.WriteString("rule: Cite verbatim spec excerpts for every gap, semantic mismatch, or out-of-scope addition.\n")
+			}
+		}
 
 	case "simplification":
 		writeStringList(b, "focus_ranges", ctx.DiffManifest.FocusRanges)
@@ -774,6 +853,38 @@ func writeTailoredKnowledgePack(b *strings.Builder, l *lens.ResolvedLens, ctx *R
 		writePrecedentGuidanceRules(b, ctx.MatchedPrecedents, true, true)
 	}
 	b.WriteString("</cr_knowledge_pack>\n")
+}
+
+func writeSecurityDomainChecklist(b *strings.Builder, domains []string) {
+	if len(domains) == 0 {
+		return
+	}
+	summaries := map[string]string{
+		string(SecurityDomainAuthSession):             "auth_session: verify session fixation, missing/weak authentication, credential comparison, logout state, and privilege checks on every protected path.",
+		string(SecurityDomainWebHTTPHeadersCORS):      "web_http_headers_cors: verify CORS origins/credentials, CSRF protection, framing/CSP headers, and open-redirect handling.",
+		string(SecurityDomainInjectionSQLExec):        "injection_sql_exec: verify untrusted input reaches SQL/shell/template/eval sinks only through parameterization or strict escaping.",
+		string(SecurityDomainFilesystemPathTraversal): "filesystem_path_traversal: verify user-controlled paths are normalized and confined to an allowed root before filesystem access.",
+		string(SecurityDomainTLSCryptoSecrets):        "tls_crypto_secrets: verify TLS verification, approved crypto primitives, secret redaction, and no hardcoded credentials.",
+		string(SecurityDomainDependencySupplyChainCI): "dependency_supply_chain_ci: verify dependency pins, install hooks, workflow permissions, and untrusted pull_request_target checkout safety.",
+	}
+	written := 0
+	b.WriteString("security_checklist:\n")
+	for _, domain := range domains {
+		entry, ok := summaries[domain]
+		if !ok {
+			continue
+		}
+		if diffpack.EffectivePromptBytes(entry) > 1536 {
+			entry, _ = diffpack.CutDualCapLineAndUTF8Safe(entry, 1536, 4096)
+		}
+		if written+diffpack.EffectivePromptBytes(entry)+1 > 6*1024 {
+			break
+		}
+		written += diffpack.EffectivePromptBytes(entry) + 1
+		b.WriteString("  - ")
+		b.WriteString(entry)
+		b.WriteByte('\n')
+	}
 }
 
 func hasPrecedentOfKind(precedents []memory.Precedent, kind protocol.PrecedentKind) bool {
@@ -832,27 +943,58 @@ func writeStringList(b *strings.Builder, key string, items []string) {
 	WriteStringList(b, key, items)
 }
 
+func writeBoundedStringList(b *strings.Builder, key string, items []string) {
+	if len(items) == 0 {
+		return
+	}
+	var local strings.Builder
+	local.WriteString(key)
+	local.WriteString(":\n")
+	for _, item := range items {
+		trial := local.String() + "  - " + item + "\n"
+		if diffpack.EffectivePromptBytes(trial) > 2*1024 {
+			break
+		}
+		local.WriteString("  - ")
+		local.WriteString(item)
+		local.WriteByte('\n')
+	}
+	b.WriteString(local.String())
+}
+
+func writeBoundedTextSection(b *strings.Builder, header, body string, maxEff int) {
+	if strings.TrimSpace(body) == "" {
+		return
+	}
+	var local strings.Builder
+	local.WriteString(header)
+	local.WriteString(":\n")
+	local.WriteString(strings.TrimSpace(body))
+	local.WriteByte('\n')
+	prefix, _ := diffpack.CutDualCapLineAndUTF8Safe(local.String(), maxEff, maxEff*2)
+	if strings.TrimSpace(prefix) == "" {
+		return
+	}
+	b.WriteString(prefix)
+	if !strings.HasSuffix(prefix, "\n") {
+		b.WriteByte('\n')
+	}
+}
+
 func writeCommitLogSection(b *strings.Builder, commitLog string) {
 	if strings.TrimSpace(commitLog) == "" {
 		return
 	}
-	b.WriteString("commit_log:\n")
-	for line := range strings.SplitSeq(strings.TrimSpace(commitLog), "\n") {
-		_, _ = fmt.Fprintf(b, "  %s\n", line)
-	}
+	writeBoundedTextSection(b, "commit_log", commitLog, 2*1024)
 }
 
 func writeDepHighlights(b *strings.Builder, m *DiffManifest) {
 	if len(m.DepChanges) == 0 {
 		return
 	}
-	writeStringList(b, "dependency_manifest_changes", m.DepChanges)
+	writeBoundedStringList(b, "dependency_manifest_changes", m.DepChanges)
 	if strings.TrimSpace(m.DepSummary) != "" {
-		b.WriteString("dependency_diff_highlights:\n")
-		b.WriteString(m.DepSummary)
-		if !strings.HasSuffix(m.DepSummary, "\n") {
-			b.WriteByte('\n')
-		}
+		writeBoundedTextSection(b, "dependency_diff_highlights", m.DepSummary, 2*1024)
 	}
 }
 
@@ -866,16 +1008,25 @@ func writePrecedentsSection(b *strings.Builder, precedents []memory.Precedent, f
 	if len(selected) == 0 {
 		return
 	}
-	b.WriteString("matched_precedents:\n")
+	var local strings.Builder
+	local.WriteString("matched_precedents:\n")
 	for i := range selected {
 		p := &selected[i]
-		_, _ = fmt.Fprintf(b, "  - id: %s | kind: %s | scope: [%s]\n",
+		_, _ = fmt.Fprintf(&local, "  - id: %s | kind: %s | scope: [%s]\n",
 			p.ID, p.Kind, strings.Join(p.Scope, ", "))
 		if p.Body != "" {
 			for line := range strings.SplitSeq(p.Body, "\n") {
-				_, _ = fmt.Fprintf(b, "    %s\n", line)
+				_, _ = fmt.Fprintf(&local, "    %s\n", line)
 			}
 		}
+		if diffpack.EffectivePromptBytes(local.String()) > 2*1024 {
+			break
+		}
+	}
+	prefix, _ := diffpack.CutDualCapLineAndUTF8Safe(local.String(), 2*1024, 4*1024)
+	b.WriteString(prefix)
+	if prefix != "" && !strings.HasSuffix(prefix, "\n") {
+		b.WriteByte('\n')
 	}
 }
 
@@ -1421,7 +1572,6 @@ func collectStandardsAuthorityDocOrder(docs *memory.CanonicalDocs) []string {
 		docs.CodingStandards,
 		docs.Agents,
 		docs.Claude,
-		docs.Contributing,
 		docs.Glossary,
 	} {
 		add(p)
@@ -1429,8 +1579,8 @@ func collectStandardsAuthorityDocOrder(docs *memory.CanonicalDocs) []string {
 	for _, adr := range docs.ADRs {
 		add(adr)
 	}
-	if len(ordered) == 0 {
-		add(docs.Readme)
+	if docs.HasExplicitStandards() {
+		add(docs.Contributing)
 	}
 	return ordered
 }
@@ -1487,7 +1637,7 @@ func collectAuthorityDocOrder(docs *memory.CanonicalDocs, unchangedADRs []string
 
 func writeArchTurnBudget(b *strings.Builder, zeroTool bool) {
 	if zeroTool {
-		b.WriteString("- HARD TURN BUDGET (CRITICAL): ZERO tool turns (MaxTurns=2). All modified T0/T1 changes and binding authority docs are fully inlined in the shard payload and authority docs above. Do NOT call read_file, search, or any tool; output your complete single-root-cause Markdown review immediately.\n")
+		b.WriteString("- HARD TURN BUDGET (CRITICAL): ZERO tool turns (MaxTurns=1). All modified T0/T1 changes and binding authority docs are fully inlined in the shard payload and authority docs above. Do NOT call read_file, search, or any tool; output your complete single-root-cause Markdown review immediately.\n")
 		return
 	}
 	b.WriteString("- HARD TURN BUDGET (CRITICAL): at most 1 parallel Read turn (MaxTurns=2) ONLY for exact paths/line ranges listed in the omitted production/authority entries or files named in the full-wave <cr_diff_manifest> that live in another shard. Do NOT read snapshot_patch_path linearly or re-read already-inlined content; after at most 1 parallel Read turn, call NO tools and output your complete single-root-cause Markdown review immediately.\n")
@@ -1502,6 +1652,17 @@ func writeArchitectureOutputContract(b *strings.Builder) {
 	b.WriteString("- Every finding MUST declare the exact module or document boundary crossed using repository-relative file paths with extensions on both sides (for example `Boundary: docs/specs/20-shard-context-pack-and-turn-caps/spec.md <-> internal/reviewer/zero_tool_retry.go` or `Boundary: internal/cli/cmd_resolve.go <-> internal/session/store.go`); NEVER use bare shorthand like `Spec 20` or `ADR-0011` without the `.md` path. Pure doc-to-doc broken Markdown links with zero implementation files belong to `standards`, NOT `architecture`. A finding with no crossed boundary is outside architecture scope.\n")
 	b.WriteString("- Localized implementation-level defects are owned by `correctness` (with whole-repo R1); do NOT report them here and do NOT emit handoff placeholders.\n")
 	b.WriteString("- Report non-dominated architectural trade-offs in a separate `trade-off escalation` channel with pros/cons; NEVER mark them blocking.\n")
+}
+
+func writeAbsorbedArchitecturePayload(b *strings.Builder, l *lens.ResolvedLens, ctx *RepoContextSummary) {
+	_ = l
+	if ctx == nil {
+		return
+	}
+	if ctx.ArchPackedDiff == nil && strings.TrimSpace(ctx.ArchCrossShardR1) == "" {
+		return
+	}
+	writeArchShardPayload(b, ctx, ctx.ArchPackedDiff, ctx.ArchOmittedAuthorityDocs, archInlineCaps{})
 }
 
 func writeArchShardPayload(

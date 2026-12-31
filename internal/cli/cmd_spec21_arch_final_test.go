@@ -31,10 +31,10 @@ func TestSpec21ArchitectureMaxTurnsAndRetryTelemetry(t *testing.T) {
 		if len(reqs) != 1 {
 			t.Fatalf("architecture calls=%d, want 1", len(reqs))
 		}
-		if reqs[0].MaxTurns != 2 {
-			t.Errorf("architecture complete MaxTurns=%d, want 2", reqs[0].MaxTurns)
+		if reqs[0].MaxTurns != 1 || !reqs[0].DisableTools {
+			t.Errorf("architecture complete MaxTurns=%d DisableTools=%t, want 1/true", reqs[0].MaxTurns, reqs[0].DisableTools)
 		}
-		if !strings.Contains(reqs[0].Prompt, "ZERO tool turns (MaxTurns=2)") {
+		if !strings.Contains(reqs[0].Prompt, "ZERO tool turns (MaxTurns=1)") {
 			t.Errorf("complete architecture prompt must instruct zero tool turns:\n%s", reqs[0].Prompt)
 		}
 	})
@@ -73,8 +73,8 @@ func TestSpec21ArchitectureMaxTurnsAndRetryTelemetry(t *testing.T) {
 		sr.OnRoleFunc("architecture", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
 			archCalls++
 			if archCalls == 1 {
-				if req.MaxTurns != 2 {
-					t.Errorf("first architecture MaxTurns=%d, want 2", req.MaxTurns)
+				if req.MaxTurns != 1 || !req.DisableTools {
+					t.Errorf("first architecture MaxTurns=%d DisableTools=%t, want 1/true", req.MaxTurns, req.DisableTools)
 				}
 				return protocol.RunResult{Tokens: protocol.TokenUsage{InputTokens: 40, NumTurns: 2}}, runner.ErrMaxTurns
 			}
@@ -101,7 +101,7 @@ func TestSpec21ArchitectureMaxTurnsAndRetryTelemetry(t *testing.T) {
 		if len(events) < 2 {
 			t.Fatalf("expected dual architecture events, got %+v", events)
 		}
-		if events[0].Status != string(telemetry.RunnerStatusError) || events[0].SkipOrErrorCode != "max_turns_exceeded" || events[0].MaxTurns != 2 {
+		if events[0].Status != string(telemetry.RunnerStatusError) || events[0].SkipOrErrorCode != "max_turns_exceeded" || events[0].MaxTurns != 1 {
 			t.Fatalf("first architecture event=%+v", events[0])
 		}
 		if events[1].Status != string(telemetry.RunnerStatusOK) || events[1].SkipOrErrorCode != "zero_tool_retry_ok" {
