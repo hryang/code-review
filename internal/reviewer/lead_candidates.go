@@ -3,6 +3,7 @@ package reviewer
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -28,6 +29,7 @@ type RawCandidate struct {
 	LensTier            string                      `json:"lens_tier"`
 	Source              protocol.LensResolvedSource `json:"source"`
 	UnverifiedRetry     bool                        `json:"unverified_retry,omitempty"`
+	ZeroTool            bool                        `json:"zero_tool,omitempty"`
 	SeverityHint        protocol.FindingSeverity    `json:"severity_hint"`
 	File                string                      `json:"file"`
 	StartLine           int                         `json:"start_line"`
@@ -228,12 +230,47 @@ func NormalizeLensReports(reports []LensReport, opts *LeadPrepassOptions) []RawC
 }
 
 func leadCandidateTier(rep *LensReport, tiers map[string]string) string {
-	if tiers != nil {
+	if rep != nil {
+		if tier := strings.ToLower(strings.TrimSpace(rep.LensTier)); tier != "" {
+			return tier
+		}
+	}
+	if rep != nil && tiers != nil {
 		if tier := strings.ToLower(strings.TrimSpace(tiers[rep.LensID])); tier != "" {
 			return tier
 		}
 	}
+	if rep == nil {
+		return ""
+	}
 	return config.LensTier(rep.LensID, "")
+}
+
+var candidateDimensionTagRE = regexp.MustCompile(`(?i)\[(correctness|security|spec|architecture)\]`)
+
+func candidateDimensionLensID(entry markdownEntry, rep *LensReport) string {
+	base := ""
+	if rep != nil {
+		base = rep.LensID
+	}
+	if len(entry.lines) == 0 {
+		return base
+	}
+	// Only inspect the entry's leading line/heading for the optional primary
+	// dimension tag so source excerpts mentioning e.g. [security] do not
+	// reclassify a candidate.
+	sample := entry.lines[0]
+	if entry.heading != "" {
+		sample = entry.heading + "\n" + sample
+	}
+	if m := candidateDimensionTagRE.FindStringSubmatch(sample); len(m) == 2 {
+		tag := strings.ToLower(m[1])
+		if tag != base && (rep == nil || !slices.Contains(rep.AbsorbedLenses, tag)) {
+			return base
+		}
+		return tag
+	}
+	return base
 }
 
 func candidateFromEntry(entry markdownEntry, rep *LensReport, tier string, seq int) (RawCandidate, bool) {
@@ -257,10 +294,11 @@ func candidateFromEntry(entry markdownEntry, rep *LensReport, tier string, seq i
 	}
 	cand := RawCandidate{
 		CandidateID:     fmt.Sprintf("candidate-%03d", seq),
-		LensID:          rep.LensID,
+		LensID:          candidateDimensionLensID(entry, rep),
 		LensTier:        tier,
 		Source:          rep.Source,
 		UnverifiedRetry: rep.UnverifiedRetry,
+		ZeroTool:        rep.ZeroTool,
 		SeverityHint:    resolveSeverityHint(&fields, claim),
 		File:            "",
 		StartLine:       0,
@@ -292,6 +330,7 @@ func fallbackReportCandidate(rep *LensReport, tier string, seq int) (RawCandidat
 		LensID:       rep.LensID,
 		LensTier:     tier,
 		Source:       rep.Source,
+		ZeroTool:     rep.ZeroTool,
 		SeverityHint: protocol.SeverityAdvisory,
 		Claim:        capPromptText(firstEvidenceClaim(trimmed), maxCandidateClaimBytes),
 		Evidence:     capPromptText(trimmed, maxCandidateEvidenceEffBytes),

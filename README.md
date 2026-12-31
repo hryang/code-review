@@ -105,7 +105,7 @@ When resolving a configured `skill: <name>` **Review Lens**, `cr` searches in or
 | Command | Purpose |
 | :--- | :--- |
 | `cr guide` | Print the **Author Agent** protocol, exit codes, workflow loop, and `ReplyPayload` schema (`--json`) |
-| `cr start` | Start a new **Review Session** (supports `--base`, `--spec`, `--no-exec-verify`, `--no-cache`) |
+| `cr start` | Start a new **Review Session** (supports `--base`, `--spec`, `--style`, `--no-exec-verify`, `--no-cache`) |
 | `cr reply` | Submit structured **Author Agent** fix/rebuttal responses for the next round |
 | `cr status` | Inspect the active or specified **Review Session** |
 | `cr resolve` | Human arbitration (`uphold` / `overrule` / `exempt`) for an escalated **Finding** |

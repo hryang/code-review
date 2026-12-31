@@ -17,6 +17,7 @@ import (
 func TestQoderStartAndReplyEndToEnd(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	f.WriteFile("rfcs/auth.md", []byte("# Auth Spec\nValidate non-empty token.\n"))
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nKeep validation explicit.\n"))
 	f.WriteFile("auth/token.go", []byte("package auth\n\n// Valid reports whether t is non-empty.\nfunc Valid(t string) bool {\n\treturn true\n}\n"))
 	realState := f.SnapshotRealGitState()
 
@@ -70,7 +71,7 @@ case "$prompt" in
       *"--tools Read,Grep,Glob"*) ;;
       *) echo "missing read-only tools lock on lens: $*" >&2; exit 7 ;;
     esac
-    printf '%%s\n' '{"session_id":"qoder-lens-ephemeral","is_error":false,"result":"## Lens\nChecked auth/token.go.","usage":{"input_tokens":5,"output_tokens":3}}'
+    printf '%%s\n' '{"session_id":"qoder-lens-ephemeral","is_error":false,"result":"## Lens\n- [blocking] auth/token.go:5-5 | stub validation | Evidence: token validation always returns true | Rule: - | Boundary: -","usage":{"input_tokens":5,"output_tokens":3}}'
     ;;
 esac
 `, logFile, countFile, countFile, countFile)

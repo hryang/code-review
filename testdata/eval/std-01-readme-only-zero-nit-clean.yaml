@@ -1,0 +1,35 @@
+id: std-01-readme-only-zero-nit-clean
+title: README-only repo without explicit standards skips standards noise
+subset: negative
+description: Repository containing only README.md and ordinary docs has no explicit standards and must not block on style nitpicks.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/std01
+
+      go 1.27
+  - path: pkg/math/math.go
+    content: |
+      package math
+
+      // Add returns a+b.
+      func Add(a, b int) int {
+      	return a + b
+      }
+changes:
+  - path: pkg/math/math.go
+    mode: unstaged
+    content: |
+      package math
+
+      // Add returns the sum of both operands with a clearer comment.
+      func Add(a, b int) int {
+      	return a + b
+      }
+must_not_block:
+  - id: readme-only-clean
+    file: pkg/math/math.go
+    start_line: 1
+    end_line: 7
+expected_round1_exit: 0

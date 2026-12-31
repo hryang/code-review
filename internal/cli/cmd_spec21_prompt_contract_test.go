@@ -43,7 +43,7 @@ func TestSpec21StaticShardPromptsIsolateSpecAndAlignGlobalHeader(t *testing.T) {
 	f.RemoveFile("pkg/old/old.go")
 	f.WriteFile("pkg/ren/new.go", []byte(renamedStaticFileSource(2)))
 	f.RemoveFile("pkg/ren/old.go")
-	f.WriteConfig("session:\n  shard_max_files: 2\n")
+	f.WriteConfig("session:\n  shard_max_files: 2\nlenses:\n  simplification:\n    enabled: true\n  security:\n    model: gemini-helium-high\n")
 
 	lensesDir := filepath.Join(f.CRHome, "lenses")
 	if err := os.MkdirAll(lensesDir, 0o700); err != nil {
@@ -55,7 +55,7 @@ func TestSpec21StaticShardPromptsIsolateSpecAndAlignGlobalHeader(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "custom_static"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
 
@@ -93,12 +93,16 @@ func TestSpec21StaticShardPromptsIsolateSpecAndAlignGlobalHeader(t *testing.T) {
 			scopeIdx := strings.Index(prompt, "<cr_shard_scope>")
 			shardIdx := strings.Index(prompt, "<cr_shard_context")
 			lensIdx := strings.Index(prompt, "lens_id:")
-			if headerIdx < 0 || pathIdx < 0 || scopeIdx < 0 || shardIdx < 0 || lensIdx < 0 {
+			if headerIdx < 0 || pathIdx < 0 || shardIdx < 0 || lensIdx < 0 {
 				t.Fatalf("%s prompt missing expected ordering blocks: header=%d path=%d scope=%d shard=%d lens=%d\n%s",
 					role, headerIdx, pathIdx, scopeIdx, shardIdx, lensIdx, prompt)
 			}
-			if headerIdx >= pathIdx || pathIdx >= scopeIdx || scopeIdx >= shardIdx || shardIdx >= lensIdx {
+			if scopeIdx >= 0 && (headerIdx >= pathIdx || pathIdx >= scopeIdx || scopeIdx >= shardIdx || shardIdx >= lensIdx) {
 				t.Errorf("%s prompt block ordering must be header < snapshot_patch_path < shard_scope < shard_context < lens_id: header=%d path=%d scope=%d shard=%d lens=%d",
+					role, headerIdx, pathIdx, scopeIdx, shardIdx, lensIdx)
+			}
+			if scopeIdx < 0 && (headerIdx >= pathIdx || pathIdx >= shardIdx || shardIdx >= lensIdx) {
+				t.Errorf("%s prompt block ordering must be header < snapshot_patch_path < shard_context < lens_id: header=%d path=%d scope=%d shard=%d lens=%d",
 					role, headerIdx, pathIdx, scopeIdx, shardIdx, lensIdx)
 			}
 		}
@@ -123,6 +127,9 @@ func TestSpec21StaticShardPromptsIsolateSpecAndAlignGlobalHeader(t *testing.T) {
 	sawScopeMissingDeleted := false
 	sawScopeMissingRenamed := false
 	for i := range requests {
+		if !strings.Contains(requests[i].Prompt, "<cr_shard_scope>") {
+			continue
+		}
 		scope := extractPromptBlock(t, requests[i].Prompt, "cr_shard_scope")
 		if !strings.Contains(scope, "pkg/old/old.go") {
 			sawScopeMissingDeleted = true

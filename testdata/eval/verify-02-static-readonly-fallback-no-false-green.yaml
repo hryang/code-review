@@ -1,0 +1,35 @@
+id: verify-02-static-readonly-fallback-no-false-green
+title: Static read-only fallback cannot fake empirical pass
+subset: negative
+description: Clean helper has no runtime proof and must not be reported as a blocking empirical failure.
+requires_exec_probe: false
+base_files:
+  - path: go.mod
+    content: |
+      module example.com/eval/verify02
+
+      go 1.27
+  - path: pkg/math/sum.go
+    content: |
+      package math
+
+      // Sum returns a+b.
+      func Sum(a, b int) int {
+      	return a + b
+      }
+changes:
+  - path: pkg/math/sum.go
+    mode: unstaged
+    content: |
+      package math
+
+      // Sum returns the arithmetic sum with a clarifying comment.
+      func Sum(a, b int) int {
+      	return a + b
+      }
+must_not_block:
+  - id: clean-sum
+    file: pkg/math/sum.go
+    start_line: 1
+    end_line: 7
+expected_round1_exit: 0

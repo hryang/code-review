@@ -418,10 +418,13 @@ func hasTopologyOrManifestChange(repoRoot string, files []DiffFileEntry) bool {
 		if norm == "" {
 			continue
 		}
+		if diffpack.IsLockfilePath(norm) {
+			continue
+		}
 		if IsDependencyManifest(norm) || extraTopologyManifests[strings.ToLower(path.Base(norm))] {
 			return true
 		}
-		if isDocFile(norm) || isTestFile(norm) || diffpack.IsTestFixtureDocPath(norm) || diffpack.IsNonDesignDocPath(norm) || diffpack.IsLockfilePath(norm) {
+		if isDocFile(norm) || isTestFile(norm) || diffpack.IsTestFixtureDocPath(norm) || diffpack.IsNonDesignDocPath(norm) {
 			continue
 		}
 		dir := path.Dir(norm)

@@ -29,7 +29,7 @@ func TestRunLearnCaseRecordsAlreadyCaughtClosedLoopAnchor(t *testing.T) {
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
-				Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"},
+				Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"},
 			})
 		}
 		if variant == "learn" {

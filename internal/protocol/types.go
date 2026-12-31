@@ -280,6 +280,28 @@ func (m SandboxMode) Valid() bool {
 	}
 }
 
+// VerificationMode identifies how Round 1 verification was executed.
+type VerificationMode string
+
+const (
+	// VerificationModeEmpiricalExec indicates tests/probes were executed in the
+	// isolated host sandbox with a Runner that supports ephemeral execution.
+	VerificationModeEmpiricalExec VerificationMode = "empirical_exec"
+	// VerificationModeStaticReadOnlyFallback indicates the verification lens ran
+	// in read-only static falsification mode without executing probes.
+	VerificationModeStaticReadOnlyFallback VerificationMode = "static_readonly_fallback"
+)
+
+// Valid reports whether m is a recognized VerificationMode.
+func (m VerificationMode) Valid() bool {
+	switch m {
+	case VerificationModeEmpiricalExec, VerificationModeStaticReadOnlyFallback:
+		return true
+	default:
+		return false
+	}
+}
+
 // Standard warning codes emitted in warnings[].code.
 const (
 	WarningSpecSourceNotFound         = "spec_source_not_found"
@@ -394,6 +416,7 @@ type Finding struct {
 	HumanGuidance        *string               `json:"human_guidance"`
 	LastReviewerNote     *string               `json:"last_reviewer_note"`
 	History              []FindingHistoryEntry `json:"history,omitempty"`
+	LensTier             string                `json:"lens_tier,omitempty"`
 }
 
 // SuppressedFinding records a raw finding suppressed by an active Precedent.
@@ -416,11 +439,15 @@ type CandidatePrecedent struct {
 
 // LensRunSummary records execution metadata for one Review Lens invocation.
 type LensRunSummary struct {
-	Lens           string             `json:"lens"`
-	Status         string             `json:"status"`
-	ResolvedSource LensResolvedSource `json:"resolved_source"`
-	DurationMs     int64              `json:"duration_ms"`
-	SkipReason     string             `json:"skip_reason,omitempty"`
+	Lens            string             `json:"lens"`
+	Status          string             `json:"status"`
+	ResolvedSource  LensResolvedSource `json:"resolved_source"`
+	DurationMs      int64              `json:"duration_ms"`
+	SkipReason      string             `json:"skip_reason,omitempty"`
+	LensTier        string             `json:"lens_tier,omitempty"`
+	AbsorbedLenses  []string           `json:"absorbed_lenses,omitempty"`
+	ZeroTool        bool               `json:"zero_tool,omitempty"`
+	SecuritySignals []string           `json:"security_signals,omitempty"`
 }
 
 // Warning carries a non-fatal structured diagnostic emitted during execution.
@@ -646,6 +673,7 @@ type LeadRound1Output struct {
 // LeadNewFinding describes a normalized Finding proposed by Lead Reviewer in Round 1.
 type LeadNewFinding struct {
 	Lenses               []string          `json:"lenses"`
+	LensTier             string            `json:"lens_tier,omitempty"`
 	Severity             FindingSeverity   `json:"severity"`
 	File                 string            `json:"file"`
 	StartLine            int               `json:"start_line"`
@@ -676,6 +704,7 @@ type LeadFindingUpdate struct {
 // LeadDeltaFinding describes a newly introduced Finding emitted during Round 2..N review.
 type LeadDeltaFinding struct {
 	Lenses               []string          `json:"lenses"`
+	LensTier             string            `json:"lens_tier,omitempty"`
 	Severity             FindingSeverity   `json:"severity"`
 	File                 string            `json:"file"`
 	StartLine            int               `json:"start_line"`
@@ -737,6 +766,25 @@ type Runner interface {
 	Run(ctx context.Context, req RunRequest) (RunResult, error)
 }
 
+// EphemeralExecCapable is optionally implemented by Runners that can enforce
+// SandboxEphemeralWorktreeExec natively. Runners that do not implement it are
+// assumed capable; read-only CLI runners such as qodercli return false.
+type EphemeralExecCapable interface {
+	SupportsEphemeralWorktreeExec() bool
+}
+
+// SupportsEphemeralWorktreeExec reports whether r can safely enforce an
+// ephemeral worktree execution sandbox.
+func SupportsEphemeralWorktreeExec(r Runner) bool {
+	if r == nil {
+		return false
+	}
+	if capable, ok := r.(EphemeralExecCapable); ok {
+		return capable.SupportsEphemeralWorktreeExec()
+	}
+	return true
+}
+
 // RunRequest describes one invocation sent to an external Agent CLI runner.
 type RunRequest struct {
 	Role             string
@@ -791,6 +839,7 @@ type Round1Request struct {
 	ChangedFiles     []string
 	NoExecVerify     bool
 	NoCache          bool
+	Style            bool
 	PriorInputTokens int64
 	MaxInputTokens   int64
 }

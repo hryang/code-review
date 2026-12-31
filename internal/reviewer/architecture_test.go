@@ -331,8 +331,11 @@ func TestOrchestratorArchitectureActivationModes(t *testing.T) {
 			lc.Always = true
 			cfg.Lenses["architecture"] = lc
 		})
-		if sr.CallCount("architecture") != 1 {
-			t.Fatalf("expected architecture called once with always=true, got %d", sr.CallCount("architecture"))
+		// ProductionHeavyHost absorbs active architecture into the merged
+		// Role "correctness" heavy-host task.
+		corr := sr.RequestsForRole("correctness")
+		if len(corr) != 1 || !strings.Contains(corr[0].Prompt, "<cr_arch_global_skeleton>") {
+			t.Fatalf("expected architecture absorbed into merged correctness prompt, got %d correctness calls", len(corr))
 		}
 	})
 
@@ -392,8 +395,9 @@ func TestOrchestratorArchitectureActivationModes(t *testing.T) {
 			lc.Paths = []string{"pkg/a/**"}
 			cfg.Lenses["architecture"] = lc
 		})
-		if sr.CallCount("architecture") != 1 {
-			t.Fatalf("expected architecture called once via paths match, got %d", sr.CallCount("architecture"))
+		corr := sr.RequestsForRole("correctness")
+		if len(corr) != 1 || !strings.Contains(corr[0].Prompt, "<cr_arch_global_skeleton>") {
+			t.Fatalf("expected architecture absorbed via paths match into merged correctness prompt, got %d correctness calls", len(corr))
 		}
 	})
 }

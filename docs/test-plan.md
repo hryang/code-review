@@ -111,3 +111,11 @@
 - **每次编码完成与常规工单合入（PR / Ticket Done）**：**1. 先执行 `make lint`（L0 零告警、格式零差异）** → **2. 再执行 `make test`（`CGO_ENABLED=0 go test -race ./...`，L1 + L2 全绿）**（或一键运行 `make check`）+ `git status` 检查无临时测试产物残留。
 - **涉及 `Runner` 驱动或沙箱变更**：在 L1 + L2 全绿基础上，额外执行 `CGO_ENABLED=0 go test -v -tags=live_runner ./...`（L3）验证真实 `agy` 与 `codex`。
 - **涉及内置 SOTA 透镜快照同步、去壳规则或 **Lead Reviewer** 仲裁提示词变更**：必须通过 `CGO_ENABLED=0 go test -v -tags=eval_suite ./...`（L4）全部红线指标并附前后对比报告。
+
+## 七、Spec 23 回归测试矩阵（组 A ～ 组 E）
+
+- **组 A（维度归因与 Round 2 透传）**：合并主审以规范 `Role: "correctness"`、`LensTier: "heavy"`、非空 `AbsorbedLenses` 运行；`[dimension]` 标签与缺省 `rep.LensID` 归因；`ProductionHeavyHost` `Finding.LensTier == "heavy"` 在 Round 2 恒路由 `models.heavy`（`heavy_source_finding`），分支 2 `light` 与旧版空值仍走 `models.light`；多条 `[{light},{heavy}]` 不早退；回放快照兼容单透镜报告与新标签格式。
+- **组 B（Lead Reviewer 零候选短路与条件工具）**：零候选且报告均为 `"No issues found"`/空/内置 vendored 解析 0 候选时 `0` 次 Lead 调用直接 `APPROVED`；外部 `ADR-0007` 自由格式散文不短路；可执行候选（`models.light`、零工具 `models.heavy`、`citation_unverified`、极性冲突、权威/豁免争议）触发 `DisableTools=false`/`MaxTurns=6`/`SandboxRepoReadOnly` 并断言 `verify_tool_triggered`；`ErrMaxTurns`/`ErrTimeout` 触发单次零工具 `--json-schema` 收尾并记录 `zero_tool_retry_ok`。
+- **组 C（默认降噪与信号精度）**：默认 `simplification` `0` 调用，`cr start --style` 仅会话内启用；无显式标准仓库跳过 `standards`（`no_documented_standards`），`README.md` 不作为回退；`AnalyzeSecuritySignals` 封闭 6 域正负样本（含删除守卫、`go.mod`/CI `pull_request_target`/安装钩子与 `.md`/注释/Lockfile 纯哈希负样本）。
+- **组 D（五分支路由、双池与断路器）**：`HeavyPackingProfile`/`LightPackingProfile`/`LensPackingProfile`、`singleSessionFileCap` `15/8/5` 下钳、`IsContractPath`/`ClassifyPath` 契约与夹具隔离、`PlanWaveShards` 双池与 `PureTestOrFixture` 隔离、`sortShardUnits` 同包交错文件不打碎生产片、三类宿主模式与五分支状态矩阵、分支 4/5 `spec` 与 `architecture` 吸收边界、动态安全清单与合并知识包字段并集/上限、`taskFingerprint` 哈希新字段、双模式 `checkArchShardCapBreaker` 与 routine model breaker 豁免。
+- **组 E（两段式验证、防假绿与静态诊断）**：`qodercli` 保持 `Read,Grep,Glob` 且阶段 1 Go 基线 + 阶段 2 `SandboxRepoReadOnly` 返回 `VerificationMode=static_readonly_fallback`、`EnvUnavailable=false`、遥测 `sandbox_mode=repo-read-only` 并清理临时副本；Round 1 静态回退报告强制非实证前缀并剥离 `VERIFICATION_STATUS: pass`；Round 2 宿主沙箱不可用时 `ReplyVerifyEnvUnavailable` 且 `PassedScopes == nil`，未实证项保持 fail-closed `partial`（`ACTIVE`/`exit 10`）；`<cr_static_diagnostics>` 经 mock `go` 校验仅保留改动文件告警（`<= 4 KiB eff`）、`>15 s` 超时静默降级、零写仓与检查点摘要变更失效。全部组 A–E 在离线 `make test`（`-race`、`ScriptedRunner`）下 `$0.00` 执行。

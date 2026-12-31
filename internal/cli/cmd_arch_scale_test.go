@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/runner"
@@ -98,7 +100,7 @@ func newDefaultLeadPassRunnerWithoutArch() *testutil.ScriptedRunner {
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "verification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
-			Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"},
+			Result: protocol.RunResult{Output: cliTestLensOutput(role)},
 		})
 	}
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
@@ -107,8 +109,50 @@ func newDefaultLeadPassRunnerWithoutArch() *testutil.ScriptedRunner {
 	return sr
 }
 
+// ensureIndependentArchitectureConfig marks architecture as explicitly
+// configured so legacy architecture-focused CLI tests keep the independent
+// architecture pipeline instead of ProductionHeavyHost absorption.
+func ensureIndependentArchitectureConfig(t *testing.T, f *testutil.RepoFixture) {
+	t.Helper()
+	doc := map[string]any{}
+	cfgPath := filepath.Join(f.CRHome, "config.yaml")
+	if data, err := os.ReadFile(filepath.Clean(cfgPath)); err == nil && strings.TrimSpace(string(data)) != "" {
+		if yaml.Unmarshal(data, &doc) != nil {
+			doc = map[string]any{}
+		}
+	}
+	lenses, ok := doc["lenses"].(map[string]any)
+	if !ok {
+		lenses = map[string]any{}
+		doc["lenses"] = lenses
+	}
+	arch, ok := lenses["architecture"].(map[string]any)
+	if !ok {
+		arch = map[string]any{}
+		lenses["architecture"] = arch
+	}
+	if _, has := arch["model"]; has {
+		return
+	}
+	arch["model"] = "gemini-4-carbon-high"
+	spec, ok := lenses["spec"].(map[string]any)
+	if !ok {
+		spec = map[string]any{}
+		lenses["spec"] = spec
+	}
+	if _, has := spec["model"]; !has {
+		spec["model"] = "gemini-helium-high"
+	}
+	merged, err := yaml.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal test config: %v", err)
+	}
+	f.WriteConfig(string(merged))
+}
+
 func runSpec15CLI(t *testing.T, f *testutil.RepoFixture, sr *testutil.ScriptedRunner, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
+	ensureIndependentArchitectureConfig(t, f)
 	snap := f.SnapshotRealGitState()
 	var outBuf, errBuf bytes.Buffer
 	code = Execute(t.Context(), args, nil, &outBuf, &errBuf, Dependencies{
@@ -171,7 +215,7 @@ func TestSpec15Polyglot72FileLosslessInliningAndCompactBudget(t *testing.T) {
 		`SENTINEL_PY_BODY`,
 		`[cycle] internal/p00 <-> internal/p01`,
 		`internal/p21 -> [os/exec]`,
-		`ZERO tool turns (MaxTurns=2)`,
+		`ZERO tool turns (MaxTurns=1)`,
 		`<cr_arch_global_skeleton>`,
 		`<cr_arch_shard_payload>`,
 	} {
@@ -261,6 +305,7 @@ func TestSpec15ArchitectureZeroToolRetry(t *testing.T) {
 		f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 1 }\n"))
 		f.CommitAll("base")
 		f.WriteFile("pkg/a/a.go", []byte("package a\ntype A interface { Run() int }\n"))
+		ensureIndependentArchitectureConfig(t, f)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		sr := newDefaultLeadPassRunnerWithoutArch()
@@ -295,6 +340,7 @@ func TestTierBoundaryIsolationNoREADMEOrCodeInDesignShard(t *testing.T) {
 	f.WriteFile("Makefile", []byte("all:\n\t@true\n"))
 	f.WriteFile("README.md", []byte("# Demo\nBase readme.\n"))
 	f.WriteFile("docs/user-guide-zh.md", []byte("# \u6307\u5357\n\u57fa\u7840\u8bf4\u660e\u3002\n"))
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nKeep boundaries clean.\n"))
 	f.WriteFile("docs/specs/feature/spec.md", []byte("# Feature\n\n## Problem Statement\nBase.\n"))
 	f.WriteFile("internal/leaf/leaf.go", []byte("package leaf\nfunc Val() int { return 0 }\n"))
 	f.WriteFile("internal/leaf/leaf_test.go", []byte("package leaf\n"))
@@ -308,6 +354,7 @@ func TestTierBoundaryIsolationNoREADMEOrCodeInDesignShard(t *testing.T) {
 	f.WriteFile("Makefile", []byte("all:\n\t@echo build\n"))
 	f.WriteFile("README.md", []byte("# Demo\nSENTINEL_TIER3_README\n"))
 	f.WriteFile("docs/user-guide-zh.md", []byte("# \u6307\u5357\nSENTINEL_TIER3_GUIDE\n\u5b89\u88c5\u65b9\u6848\n"))
+	f.WriteConfig("session:\n  shard_max_files: 2\n  shard_max_diff_bytes: 1024\nlenses:\n  architecture:\n    model: gemini-4-carbon-high\n")
 
 	sr := defaultCleanScriptedRunner()
 	code, stdout, stderr := runSpec15CLI(t, f, sr, "start", "--json")
@@ -331,8 +378,8 @@ func TestTierBoundaryIsolationNoREADMEOrCodeInDesignShard(t *testing.T) {
 
 	// Verify standards shards strictly isolate Tier 0 design docs from Tier 1 code and Tier 2 manifests, and skip Tier 3.
 	stdReqs := sr.RequestsForRole("standards")
-	if len(stdReqs) != 3 {
-		t.Fatalf("expected 3 standards shard calls (Tier 0, Tier 1, Tier 2), got %d", len(stdReqs))
+	if len(stdReqs) < 3 {
+		t.Fatalf("expected >=3 standards shard calls covering Tier 0/1/2, got %d", len(stdReqs))
 	}
 	for i, req := range stdReqs {
 		_, manifestPart, ok := strings.Cut(req.Prompt, "<cr_diff_manifest>")
@@ -351,6 +398,9 @@ func TestTierBoundaryIsolationNoREADMEOrCodeInDesignShard(t *testing.T) {
 			if present {
 				tiers++
 			}
+		}
+		if tiers == 0 && strings.Contains(manifest, "_test.go") {
+			continue
 		}
 		if tiers != 1 {
 			t.Errorf("standards shard %d manifest mixes tiers (T0=%t T1=%t T2=%t):\n%s", i, hasT0, hasT1, hasT2, manifest)

@@ -19,7 +19,7 @@ func TestSpec20CtxpackTelemetryFields(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"standards", "correctness", "simplification", "security", "verification"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
@@ -33,8 +33,8 @@ func TestSpec20CtxpackTelemetryFields(t *testing.T) {
 		t.Fatal("expected correctness runner event")
 	}
 	ev := events[0]
-	if ev.MaxTurns != 1 {
-		t.Errorf("max_turns=%d, want 1 (complete-context zero-tool lock)", ev.MaxTurns)
+	if ev.MaxTurns != 10 {
+		t.Errorf("max_turns=%d, want 10 (merged heavy-host correctness)", ev.MaxTurns)
 	}
 	if ev.CtxpackComplete == nil || !*ev.CtxpackComplete {
 		t.Errorf("ctxpack_complete=%v, want true", ev.CtxpackComplete)
@@ -64,7 +64,7 @@ func TestSpec20SpecDocsInlineMaxTurnsAndOmission(t *testing.T) {
 
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
@@ -105,7 +105,7 @@ func TestSpec20SpecDocsInlineMaxTurnsAndOmission(t *testing.T) {
 
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},

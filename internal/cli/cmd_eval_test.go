@@ -24,7 +24,7 @@ func TestEvalCLIDefaultDirSubsetLearnBaselineAndExitCodes(t *testing.T) {
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
-				Result: protocol.RunResult{Output: "## " + role + "\nChecked.\n"},
+				Result: protocol.RunResult{Output: cliTestLensOutput(role)},
 			})
 		}
 		if c.ID == "learn-01-architecture-layering-and-noise" {

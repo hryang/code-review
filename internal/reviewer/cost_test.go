@@ -38,7 +38,7 @@ models:
 	sr := testutil.NewScriptedRunner()
 	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
 	sr.OnRole("correctness", testutil.ScriptedResponse{Result: protocol.RunResult{
-		Output: "OK\n",
+		Output: "- [blocking] pkg/a.go:1-1 | bug | Evidence: package declaration always broken | Rule: - | Boundary: -\n",
 		Tokens: protocol.TokenUsage{
 			InputTokens:         3100,
 			UncachedInputTokens: 1000,

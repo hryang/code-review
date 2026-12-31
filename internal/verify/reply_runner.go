@@ -246,6 +246,11 @@ func (*Executor) RunReplyVerification(ctx context.Context, req *reviewer.ReplyVe
 		status = reviewer.ReplyVerifyEnvUnavailable
 	}
 	passedScopes, failedScopes, unattributed := aggregateReplyScopes(results)
+	if status == reviewer.ReplyVerifyEnvUnavailable {
+		// Anti-false-green: static_readonly_fallback never participates in Round 2.
+		// Without real kernel-sandbox test execution no scope may be marked passed.
+		passedScopes = nil
+	}
 	out := reviewer.ReplyVerificationOutcome{
 		Status:              status,
 		HardFailure:         anyHardFail,

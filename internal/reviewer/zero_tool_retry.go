@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ type boundedSkillLensConfig struct {
 	lens                *lens.ResolvedLens
 	repoCtx             *RepoContextSummary
 	architectureSignals []string
+	securitySignals     []string
 	runner              protocol.Runner
 	runnerName          string
 	model               string
@@ -61,6 +63,7 @@ type boundedSkillLensResult struct {
 	output          string
 	reportText      string
 	unverifiedRetry bool
+	zeroTool        bool
 	duration        time.Duration
 	failed          bool
 }
@@ -119,6 +122,7 @@ func (o *Orchestrator) runBoundedSkillLens(ctx context.Context, cfg *boundedSkil
 			outputTokens: res.Tokens.OutputTokens,
 			output:       res.Output,
 			reportText:   res.Output,
+			zeroTool:     cfg.disableTools,
 			duration:     firstDur,
 		}
 	}
@@ -210,6 +214,7 @@ func (o *Orchestrator) executeBoundedZeroToolRetry(
 			output:          retryRes.Output,
 			reportText:      reportText,
 			unverifiedRetry: true,
+			zeroTool:        true,
 			duration:        totalDuration,
 		}
 	}
@@ -344,6 +349,9 @@ func recordBoundedInvocation(cfg *boundedSkillLensConfig, rec *boundedInvocation
 		PromptBytes:         int64(len(rec.prompt)),
 		OutputBytes:         rec.outputBytes,
 		MaxTurns:            intPtrIfPositive(rec.maxTurns),
+		LensTier:            config.LensTier(cfg.lens.ID, cfg.lens.Tier),
+		AbsorbedLenses:      slices.Clone(cfg.lens.AbsorbedLenses),
+		SecuritySignals:     slices.Clone(cfg.securitySignals),
 	}
 	applyPackTelemetry(payload, cfg.lens, cfg.repoCtx)
 	applyPromptTelemetry(payload, rec.prompt)

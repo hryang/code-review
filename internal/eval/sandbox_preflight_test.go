@@ -92,7 +92,7 @@ func TestRunCaseWithOptionsSandboxProbeInjectionPreflightsCases(t *testing.T) {
 		calls++
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\n- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
 		return sr
@@ -197,7 +197,7 @@ runners:
 		crHome:  f.CRHome,
 	}
 	sr := testutil.NewScriptedRunner()
-	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
+	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{Output: "- [blocking] pkg/a/a.go:1-1 | probe | Evidence: changed code violates invariant | Rule: - | Boundary: -\n"}})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
 	})
@@ -221,7 +221,7 @@ runners:
 		t.Fatalf("lead_reviewer requests = %+v, want Model=custom-heavy-model", leadReqs)
 	}
 	corrReqs := sr.RequestsForRole("correctness")
-	if len(corrReqs) != 1 || corrReqs[0].Model != "custom-light-model" {
-		t.Fatalf("correctness requests = %+v, want Model=custom-light-model", corrReqs)
+	if len(corrReqs) != 1 || corrReqs[0].Model != "custom-heavy-model" {
+		t.Fatalf("merged heavy-host correctness requests = %+v, want Model=custom-heavy-model", corrReqs)
 	}
 }

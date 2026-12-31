@@ -34,6 +34,11 @@ func NewQoderRunner(binary string) *QoderRunner {
 	return &QoderRunner{Binary: strings.TrimSpace(binary)}
 }
 
+// SupportsEphemeralWorktreeExec reports that qodercli has no native OS sandbox
+// and locks its tools to Read,Grep,Glob only. Verification uses the read-only
+// static fallback instead of unlocking Bash/Write.
+func (*QoderRunner) SupportsEphemeralWorktreeExec() bool { return false }
+
 // Run executes req via qodercli in headless print mode with strict MCP isolation,
 // tool-level sandbox locking, and prompts piped strictly over stdin.
 func (r *QoderRunner) Run(ctx context.Context, req protocol.RunRequest) (protocol.RunResult, error) { //nolint:gocritic // satisfies protocol.Runner interface signature

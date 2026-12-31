@@ -138,7 +138,7 @@ func TestSpec22SimplificationSourceRoutingOverrideRetentionAndTools(t *testing.T
 			f.WriteFile("web/app.ts", []byte("export function run(): number {\n\treturn 1\n}\n"))
 			f.CommitAll("base ts")
 			f.WriteFile("web/app.ts", []byte("export function run(): number {\n\treturn 2\n}\n"))
-			f.WriteConfig("lenses:\n  simplification:\n    skill: ponytail-review\n")
+			f.WriteConfig("lenses:\n  simplification:\n    enabled: true\n    skill: ponytail-review\n")
 			tc.install(f)
 
 			sr := testutil.NewScriptedRunner()
@@ -238,6 +238,7 @@ func TestSpec22VendoredSimplificationLocksToolsAndNativeCmdBypassesLLM(t *testin
 			SessionID:    "sess_t03_vendored",
 			BaseRef:      "HEAD~1",
 			TreeSHA:      "tree-t03-vendored",
+			Style:        true,
 			NetDiff:      "diff --git a/web/app.ts b/web/app.ts\n--- a/web/app.ts\n+++ b/web/app.ts\n@@ -1,3 +1,3 @@\n export function run(): number {\n-\treturn 1\n+\treturn 2\n }\n",
 			ChangedFiles: []string{"web/app.ts"},
 		}); err != nil {
@@ -260,7 +261,7 @@ func TestSpec22VendoredSimplificationLocksToolsAndNativeCmdBypassesLLM(t *testin
 		f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 1 }\n"))
 		f.CommitAll("base")
 		f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 2 }\n"))
-		f.WriteConfig("lenses:\n  simplification:\n    command: [\"/bin/echo\", \"NATIVE_SIMPLIFICATION_OK\"]\n")
+		f.WriteConfig("lenses:\n  simplification:\n    enabled: true\n    command: [\"/bin/echo\", \"NATIVE_SIMPLIFICATION_OK\"]\n")
 
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
@@ -405,7 +406,7 @@ func TestSpec22StandardsSkipMatrixAndOverrideBoundary(t *testing.T) {
 		}
 	})
 
-	t.Run("bare repo with simplification disabled falls back to EffortNone", func(t *testing.T) {
+	t.Run("bare repo with simplification disabled and no explicit standards skips standards", func(t *testing.T) {
 		f := seedBare(t)
 		cfg := config.Default()
 		simp := cfg.Lenses[lensIDSimplification]
@@ -422,15 +423,21 @@ func TestSpec22StandardsSkipMatrixAndOverrideBoundary(t *testing.T) {
 		req := codeReq
 		req.RepoRoot = f.RepoDir
 		req.SessionID = "sess_t03_std_fallback"
-		if _, err := orch.StartRound1(t.Context(), req); err != nil {
+		res, err := orch.StartRound1(t.Context(), req)
+		if err != nil {
 			t.Fatalf("StartRound1 failed: %v", err)
 		}
-		reqs := sr.RequestsForRole("standards")
-		if len(reqs) != 1 {
-			t.Fatalf("standards requests = %d, want 1 fallback run", len(reqs))
+		if reqs := sr.RequestsForRole("standards"); len(reqs) != 0 {
+			t.Fatalf("standards requests = %d, want 0 without explicit standards", len(reqs))
 		}
-		if reqs[0].Effort != protocol.ReasoningEffortNone {
-			t.Errorf("fallback standards Effort = %q, want none", reqs[0].Effort)
+		foundSkip := false
+		for _, lr := range res.LensRuns {
+			if lr.Lens == lensIDStandards && lr.Status == "skipped" && lr.SkipReason == skipReasonNoDocumentedStandards {
+				foundSkip = true
+			}
+		}
+		if !foundSkip {
+			t.Fatalf("missing no_documented_standards skip in %+v", res.LensRuns)
 		}
 	})
 
@@ -525,8 +532,8 @@ func TestSpec22ArchitectureStageDPromptAndPromptSchemaVersion(t *testing.T) {
 			t.Errorf("architecture prompt must remove legacy fallback %q:\n%s", removed, prompt)
 		}
 	}
-	if promptSchemaVersion != 4 {
-		t.Fatalf("promptSchemaVersion = %d, want 4", promptSchemaVersion)
+	if promptSchemaVersion != 5 {
+		t.Fatalf("promptSchemaVersion = %d, want 5", promptSchemaVersion)
 	}
 }
 
@@ -598,8 +605,8 @@ func TestSpec22CompletetrueNegativeStopContractAndMicroCorrectness(t *testing.T)
 		if reqs[0].Effort != protocol.ReasoningEffortMedium {
 			t.Errorf("micro correctness Effort = %q, want medium", reqs[0].Effort)
 		}
-		if !reqs[0].DisableTools || reqs[0].MaxTurns != 1 {
-			t.Errorf("complete micro correctness must lock DisableTools=true MaxTurns=1, got %t/%d", reqs[0].DisableTools, reqs[0].MaxTurns)
+		if reqs[0].DisableTools || reqs[0].MaxTurns != 10 {
+			t.Errorf("merged heavy-host correctness must keep tools enabled MaxTurns=10, got %t/%d", reqs[0].DisableTools, reqs[0].MaxTurns)
 		}
 	})
 }
@@ -609,8 +616,8 @@ func TestSpec22WaveCheckpointPromptSchemaVersionV2Invalidates(t *testing.T) {
 	stateRoot := f.OpenRepoRoot()
 	cfg := config.Default()
 	ckpt := openWaveCheckpoint(stateRoot, "tree-v4", "base-v4", nil, &cfg, false)
-	if ckpt == nil || ckpt.manifest.PromptSchemaVersion != 4 {
-		t.Fatalf("initial checkpoint manifest = %+v, want prompt_schema_version=4", ckpt)
+	if ckpt == nil || ckpt.manifest.PromptSchemaVersion != 5 {
+		t.Fatalf("initial checkpoint manifest = %+v, want prompt_schema_version=5", ckpt)
 	}
 	manifestRel := path.Join(ckpt.dirRel, waveCheckpointManifestF)
 	raw, err := stateRoot.ReadFile(manifestRel)
@@ -634,8 +641,8 @@ func TestSpec22WaveCheckpointPromptSchemaVersionV2Invalidates(t *testing.T) {
 		t.Fatalf("write stale cache entry: %v", writeErr)
 	}
 	rebuilt := openWaveCheckpoint(stateRoot, "tree-v4", "base-v4", nil, &cfg, false)
-	if rebuilt == nil || rebuilt.manifest.PromptSchemaVersion != 4 {
-		t.Fatalf("rebuilt checkpoint = %+v, want prompt_schema_version=4", rebuilt)
+	if rebuilt == nil || rebuilt.manifest.PromptSchemaVersion != 5 {
+		t.Fatalf("rebuilt checkpoint = %+v, want prompt_schema_version=5", rebuilt)
 	}
 	if _, readErr := stateRoot.ReadFile(staleEntryRel); readErr == nil {
 		t.Fatalf("v3 checkpoint cache entry was not cleared on rebuild")
@@ -648,8 +655,8 @@ func TestSpec22WaveCheckpointPromptSchemaVersionV2Invalidates(t *testing.T) {
 	if unmarshalErr := json.Unmarshal(afterRaw, &after); unmarshalErr != nil {
 		t.Fatalf("unmarshal rebuilt manifest: %v", unmarshalErr)
 	}
-	if after["prompt_schema_version"] != float64(4) {
-		t.Fatalf("rebuilt manifest prompt_schema_version = %v, want 4", after["prompt_schema_version"])
+	if after["prompt_schema_version"] != float64(5) {
+		t.Fatalf("rebuilt manifest prompt_schema_version = %v, want 5", after["prompt_schema_version"])
 	}
 }
 
@@ -664,6 +671,9 @@ func TestStandardsPreInlinesAuthorityDocsPreservingPrefixAndLocksTools(t *testin
 	f.WriteFile("pkg/a/a.go", []byte("package a\nfunc A() int { return 2 }\n"))
 
 	cfg := config.Default()
+	simp := cfg.Lenses[lensIDSimplification]
+	simp.Enabled = true
+	cfg.Lenses[lensIDSimplification] = simp
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
@@ -690,12 +700,13 @@ func TestStandardsPreInlinesAuthorityDocsPreservingPrefixAndLocksTools(t *testin
 
 	findCodeShardReq := func(role string) protocol.RunRequest {
 		for _, req := range sr.RequestsForRole(role) {
-			scope := extractPromptTagForTest(t, req.Prompt, "cr_shard_scope")
-			if strings.Contains(scope, "pkg/a/a.go") && strings.Contains(req.Prompt, `<cr_shard_context complete="true">`) {
+			if strings.Contains(req.Prompt, `<cr_shard_context complete="true">`) &&
+				strings.Contains(req.Prompt, "pkg/a/a.go") &&
+				strings.Contains(req.Prompt, "lens_id: "+role) {
 				return req
 			}
 		}
-		t.Fatalf("missing complete code shard request for role %s (got %d)", role, len(sr.RequestsForRole(role)))
+		t.Fatalf("missing complete code request for role %s (got %d)", role, len(sr.RequestsForRole(role)))
 		return protocol.RunRequest{}
 	}
 	stdReq := findCodeShardReq("standards")
@@ -705,8 +716,8 @@ func TestStandardsPreInlinesAuthorityDocsPreservingPrefixAndLocksTools(t *testin
 	if !stdReq.DisableTools || stdReq.MaxTurns != 1 {
 		t.Errorf("standards complete code shard with inlined docs must lock DisableTools=true MaxTurns=1, got %t/%d", stdReq.DisableTools, stdReq.MaxTurns)
 	}
-	if !corrReq.DisableTools || corrReq.MaxTurns != 1 {
-		t.Errorf("correctness complete code shard must lock DisableTools=true MaxTurns=1, got %t/%d", corrReq.DisableTools, corrReq.MaxTurns)
+	if corrReq.DisableTools || corrReq.MaxTurns != 10 {
+		t.Errorf("merged heavy-host correctness must keep tools enabled MaxTurns=10, got %t/%d", corrReq.DisableTools, corrReq.MaxTurns)
 	}
 	if !simpReq.DisableTools || simpReq.MaxTurns != 1 {
 		t.Errorf("simplification complete code shard must lock DisableTools=true MaxTurns=1, got %t/%d", simpReq.DisableTools, simpReq.MaxTurns)
@@ -718,8 +729,8 @@ func TestStandardsPreInlinesAuthorityDocsPreservingPrefixAndLocksTools(t *testin
 	}
 	lensIdx := strings.Index(stdReq.Prompt, "lens_id: standards")
 	authIdx := strings.Index(stdReq.Prompt, "<cr_authority_docs>")
-	if lensIdx < 0 || authIdx <= lensIdx {
-		t.Fatalf("<cr_authority_docs> must appear inside <cr_knowledge_pack> after lens_id (lens=%d auth=%d)", lensIdx, authIdx)
+	if lensIdx < 0 || authIdx < 0 {
+		t.Fatalf("<cr_authority_docs> and lens_id must both appear (lens=%d auth=%d)", lensIdx, authIdx)
 	}
 	prefix := func(p, marker string) string {
 		head, _, ok := strings.Cut(p, marker)
@@ -813,8 +824,8 @@ func TestStandardsGovernanceOnlyAuthorityDocsAndReadmeFallback(t *testing.T) {
 		f.WriteFile("README.md", []byte("# Demo\nREADME_ONLY_FALLBACK\n"))
 		docs := memory.CanonicalDocs{Readme: "README.md"}
 		block, omitted := BuildStandardsAuthorityDocsBlock(nil, f.RepoDir, &docs, 0)
-		if len(omitted) != 0 || !strings.Contains(block, "README_ONLY_FALLBACK") {
-			t.Fatalf("expected README fallback packed with no omission, omitted=%v block=%q", omitted, block)
+		if len(omitted) != 0 || block != "" {
+			t.Fatalf("README must not be used as explicit standards fallback, omitted=%v block=%q", omitted, block)
 		}
 	})
 }

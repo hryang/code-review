@@ -23,7 +23,7 @@ const (
 	// promptSchemaVersion invalidates cached wave reports whenever the Review
 	// Lens prompt contract changes (bumped to 4 for Spec 22 standards
 	// pre-inlined <cr_authority_docs> and Complete=true zero-tool locking).
-	promptSchemaVersion = 4
+	promptSchemaVersion = 5
 )
 
 type waveCheckpointManifest struct {
@@ -124,9 +124,14 @@ func (c *waveCheckpoint) taskFingerprint(task *waveTask, specPaths []string) str
 	writePart(task.lens.Model)
 	writePart(string(task.lens.ResolvedSource))
 	writePart(task.lens.SkillContent)
+	writePart(task.lens.Tier)
+	writePart(strings.Join(task.lens.AbsorbedLenses, ","))
+	writePart(strconv.FormatBool(task.lens.ZeroTool))
+	writePart(strconv.FormatBool(task.lens.HeavyHost))
 	if task.repoCtx != nil {
 		writePart(strings.Join(task.repoCtx.ShardFiles, "\n"))
 		writePart(sha256Hex([]byte(task.repoCtx.NetDiff)))
+		writePart(task.repoCtx.StaticDiagnosticsDigest)
 	}
 	sortedSpecs := slices.Clone(specPaths)
 	slices.Sort(sortedSpecs)

@@ -365,7 +365,9 @@ func TestExecutorEnvUnavailableAndErrorCleanup(t *testing.T) {
 	var unavailWorkDir string
 	srSandbox := testutil.NewScriptedRunner()
 	srSandbox.OnRoleFunc("verification", func(_ context.Context, req protocol.RunRequest, _ int) (protocol.RunResult, error) {
-		unavailWorkDir = req.WorkDir
+		if req.SandboxMode == protocol.SandboxEphemeralWorktreeExec {
+			unavailWorkDir = req.WorkDir
+		}
 		return protocol.RunResult{}, fmt.Errorf("qoder run: %w: no OS sandbox", runner.ErrSandboxUnavailable)
 	})
 	sbOut, sbErr := exec.RunVerification(t.Context(), &reviewer.VerificationRequest{

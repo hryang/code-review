@@ -982,6 +982,7 @@ func applyDeltaNewFindings(
 			VerificationLevel:    lvl,
 			OpenedRound:          max(1, state.Round),
 			LateBlocking:         item.lateBlocking,
+			LensTier:             df.LensTier,
 		})
 		state.NextFindingSeq++
 	}

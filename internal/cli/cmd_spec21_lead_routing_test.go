@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/memory"
 	"github.com/hryang/code-review/internal/protocol"
@@ -105,6 +107,9 @@ func newRoutingRunner(round1JSON, round2JSON string, lensOutputs map[string]stri
 	roles := []string{"spec", "standards", "correctness", "simplification", "security", "architecture", "verification"}
 	for _, role := range roles {
 		out := "## " + role + "\nNo issues found.\n"
+		if lensOutputs == nil {
+			out = cliTestLensOutput(role)
+		}
 		if override, ok := lensOutputs[role]; ok {
 			out = override
 		}
@@ -159,14 +164,36 @@ func routingExtraWith(value int) []byte {
 }
 
 func routingConfig(heavyRunner, heavyModel, lightRunner, lightModel, extra string) string {
-	return fmt.Sprintf(`models:
+	base := fmt.Sprintf(`models:
   heavy:
     runner: %s
     model: %s
   light:
     runner: %s
     model: %s
-%s`, heavyRunner, heavyModel, lightRunner, lightModel, extra)
+`, heavyRunner, heavyModel, lightRunner, lightModel)
+	doc := map[string]any{}
+	if err := yaml.Unmarshal([]byte(base+"\n"+extra), &doc); err != nil {
+		return base + extra
+	}
+	lenses, ok := doc["lenses"].(map[string]any)
+	if !ok {
+		lenses = map[string]any{}
+		doc["lenses"] = lenses
+	}
+	// Keep the legacy independent multi-lens wave for routing tests: explicit
+	// correctness override prevents ProductionHeavyHost absorption.
+	if _, exists := lenses["correctness"]; !exists {
+		lenses["correctness"] = map[string]any{"runner": lightRunner, "model": lightModel}
+	}
+	if _, exists := lenses["simplification"]; !exists {
+		lenses["simplification"] = map[string]any{"enabled": true}
+	}
+	merged, err := yaml.Marshal(doc)
+	if err != nil {
+		return base + extra
+	}
+	return string(merged)
 }
 
 func runLeadRoutingCLI(t *testing.T, f *testutil.RepoFixture, reg *routingRunnerRegistry, args ...string) (code int, stdout, stderr string) {

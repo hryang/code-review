@@ -363,22 +363,21 @@ func TestBuildLensPromptExposesAssetDirsAndCompanionPrinciples(t *testing.T) {
 			t.Fatalf("StartRound1 failed: %v", err)
 		}
 
-		for _, role := range []string{"correctness", "architecture"} {
-			reqs := sr.RequestsForRole(role)
-			if len(reqs) != 1 {
-				t.Fatalf("expected 1 call for %q, got %d", role, len(reqs))
-			}
-			wantDir := filepath.Join(cacheRoot, role)
-			if !strings.Contains(reqs[0].Prompt, "asset_dirs:\n  - "+wantDir) {
-				t.Errorf("lens %q prompt missing materialized asset_dir %q:\n%s", role, wantDir, reqs[0].Prompt)
-			}
+		// ProductionHeavyHost absorbs active architecture into Role "correctness".
+		reqs := sr.RequestsForRole("correctness")
+		if len(reqs) != 1 {
+			t.Fatalf("expected 1 merged correctness call, got %d", len(reqs))
 		}
-		archPrompt := sr.RequestsForRole("architecture")[0].Prompt
-		if !strings.Contains(archPrompt, "<cr_companion_principles>") || !strings.Contains(archPrompt, "principle-four-plane-falsification") {
-			t.Fatalf("architecture prompt missing inlined companion principle:\n%s", archPrompt)
+		wantDir := filepath.Join(cacheRoot, "correctness")
+		if !strings.Contains(reqs[0].Prompt, "asset_dirs:\n  - "+wantDir) {
+			t.Errorf("merged correctness prompt missing materialized asset_dir %q:\n%s", wantDir, reqs[0].Prompt)
+		}
+		archPrompt := reqs[0].Prompt
+		if !strings.Contains(archPrompt, "<cr_arch_global_skeleton>") {
+			t.Fatalf("merged correctness prompt missing absorbed architecture skeleton:\n%s", archPrompt)
 		}
 		if !strings.Contains(archPrompt, "modified_design_docs:\n  - docs/specs/new-design.md") {
-			t.Fatalf("architecture prompt missing modified_design_docs:\n%s", archPrompt)
+			t.Fatalf("merged correctness prompt missing modified_design_docs:\n%s", archPrompt)
 		}
 	})
 }

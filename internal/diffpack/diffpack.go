@@ -353,24 +353,82 @@ func CohesiveStem(relPath string) string {
 	return lower
 }
 
-// IsContractPath reports whether relPath names a non-test schema or interface contract file.
-func IsContractPath(relPath string) bool {
+// IsContractPath reports whether relPath names a non-test schema or interface
+// contract file. Test, fixture, snapshot, and mock paths are excluded; a
+// .spec. suffix is allowed only for contract candidates such as
+// api/openapi.spec.yaml.
+func IsContractPath(relPath string) bool { //nolint:gocyclo // explicit contract-vs-fixture precedence matrix
 	norm := NormalizeRepoPath(relPath)
-	if norm == "" || IsLockfilePath(norm) || IsDocPath(norm) || IsTestCodePath(norm) {
+	if norm == "" || IsLockfilePath(norm) || IsDocPath(norm) {
 		return false
 	}
 	lower := strings.ToLower(norm)
-	if contractExts[path.Ext(lower)] {
+	base := path.Base(lower)
+	ext := path.Ext(lower)
+	contractCandidate := contractExts[ext] ||
+		((strings.Contains(base, "openapi") || strings.Contains(base, "swagger")) &&
+			(ext == ".yaml" || ext == ".yml" || ext == ".json" || ext == ".proto" || ext == ".graphql" || ext == ".gql" || ext == ".sql"))
+	if !contractCandidate {
+		return false
+	}
+	if isTestMockOrFixturePathWithoutContract(lower) {
+		return false
+	}
+	if hasCamelCaseTestSuffix(path.Base(norm)) || strings.Contains(base, "_spec.") {
+		return false
+	}
+	if strings.Contains(base, "_test.") || strings.Contains(base, "_tests.") ||
+		strings.HasPrefix(base, "test_") || strings.Contains(base, "mock_") ||
+		strings.Contains(base, "_mock.") || strings.Contains(base, "_mocks.") || strings.HasSuffix(base, ".snap") {
+		return false
+	}
+	return true
+}
+
+// IsTestMockOrFixturePath reports whether relPath is a test/mock/fixture asset
+// under the deterministic Spec 23 predicate. Contract files are excluded.
+func IsTestMockOrFixturePath(relPath string) bool {
+	norm := NormalizeRepoPath(relPath)
+	if norm == "" || IsContractPath(norm) {
+		return false
+	}
+	return IsTestCodePath(norm) || isTestMockOrFixturePathWithoutContract(strings.ToLower(norm))
+}
+
+func isTestMockOrFixturePathWithoutContract(lower string) bool {
+	base := path.Base(lower)
+	if strings.HasSuffix(base, ".snap") {
 		return true
 	}
-	base := path.Base(lower)
-	return strings.Contains(base, "openapi") || strings.Contains(base, "swagger")
+	for seg := range strings.SplitSeq(path.Dir(lower), "/") {
+		switch seg {
+		case "test", "tests", "__tests__", "testdata", "fixtures", "__fixtures__", "__snapshots__", "mock", "mocks", "__mocks__":
+			return true
+		}
+		if strings.HasSuffix(seg, ".test") || strings.HasSuffix(seg, ".tests") ||
+			strings.HasSuffix(seg, "unittests") || strings.HasSuffix(seg, "integrationtests") {
+			return true
+		}
+	}
+	if strings.Contains(base, "_test.") || strings.Contains(base, "_tests.") ||
+		strings.Contains(base, ".test.") || strings.HasPrefix(base, "test_") ||
+		strings.Contains(base, "_spec.") ||
+		strings.Contains(base, "mock_") || strings.Contains(base, "_mock.") || strings.Contains(base, "_mocks.") {
+		return true
+	}
+	if hasCamelCaseTestSuffix(path.Base(lower)) {
+		return true
+	}
+	if path.Dir(lower) == "." || path.Dir(lower) == "" {
+		return false
+	}
+	return false
 }
 
 // ClassifyPath assigns a language-agnostic Tier using strict precedence:
 // lockfiles (T2A) -> explicit T0 -> test fixture docs (T2B) -> manifests & path-authoritative design docs (T0) ->
 // exempt narrative/ordinary docs (T1, boilerplate) & runtime/skill doc assets (T1, non-boilerplate) ->
-// test code (T2B) -> contracts (T0) -> default production source fallback (T1).
+// contracts (T0) -> test code / mock / fixture (T2B) -> default production source fallback (T1).
 // Marker-based promotion of non-exempt documentation hunks happens in SplitUnifiedDiff.
 func ClassifyPath(relPath string, explicitT0 map[string]bool) Tier {
 	norm := NormalizeRepoPath(relPath)
@@ -394,11 +452,11 @@ func ClassifyPath(relPath string, explicitT0 map[string]bool) Tier {
 	if IsExemptNarrativeDocPath(norm) || IsDocPath(norm) {
 		return TierT1Production
 	}
-	if IsTestCodePath(norm) {
-		return TierT2BTest
-	}
 	if IsContractPath(norm) {
 		return TierT0DesignOrManifest
+	}
+	if IsTestCodePath(norm) || isTestMockOrFixturePathWithoutContract(lower) {
+		return TierT2BTest
 	}
 	return TierT1Production
 }

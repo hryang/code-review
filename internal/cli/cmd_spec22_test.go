@@ -30,7 +30,7 @@ func TestSpec22ZeroToolRetriesForceNoneEffort(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "simplification", "security"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
 
@@ -173,6 +173,7 @@ func TestSpec22SpecRerunMaxTurnsZeroToolRetryNone(t *testing.T) {
 func TestSpec22OutcomeTokenLedgerMatchesEventsAcrossRoundsAndRetries(t *testing.T) {
 	f := testutil.NewRepoFixture(t)
 	f.WriteConfig("lenses:\n  architecture:\n    always: true\n")
+	f.WriteFile("CODING_STANDARDS.md", []byte("# Standards\nKeep values explicit.\n"))
 	f.WriteFile("docs/spec.md", []byte("# Demo Spec\n\n## Clause\nOld clause.\n"))
 	f.WriteFile("foo.go", []byte("package foo\n\nfunc Answer() int {\n\treturn 1\n}\n"))
 	f.CommitAll("base")
@@ -208,7 +209,7 @@ func TestSpec22OutcomeTokenLedgerMatchesEventsAcrossRoundsAndRetries(t *testing.
 	})
 	for _, role := range []string{"simplification", "security", "architecture"} {
 		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{
-			Output: "## " + role + "\nNo issues found.\n",
+			Output: cliTestLensOutput(role),
 			Tokens: protocol.TokenUsage{InputTokens: 20, OutputTokens: 2},
 		}})
 	}
@@ -420,7 +421,7 @@ func TestSpec22EvalSandboxPreflightAndInjection(t *testing.T) {
 			*calls++
 			sr := testutil.NewScriptedRunner()
 			for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-				sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+				sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 			}
 			sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{
 				JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`),
@@ -507,7 +508,7 @@ func TestSpec22EvalSandboxPreflightAndInjection(t *testing.T) {
 		factory := func(_ *eval.Case, _ string) protocol.Runner {
 			sr := testutil.NewScriptedRunner()
 			for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security", "verification"} {
-				sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues found.\n"}})
+				sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 			}
 			sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{
 				"new_findings": [{

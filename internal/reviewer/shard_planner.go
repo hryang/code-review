@@ -28,20 +28,23 @@ var shardCIConfigDirs = []string{
 }
 
 var shardCIConfigBasenames = map[string]bool{
-	".gitlab-ci.yml":      true,
+	gitlabCIPath:          true,
 	"azure-pipelines.yml": true,
 	".travis.yml":         true,
 }
 
 // ReviewShard is a Round 1 Wave Sweep concurrent static review partition.
 type ReviewShard struct {
-	Index    int
-	Tier     int
-	Files    []string
-	Patch    string
-	EffBytes int
-	PureDoc  bool
-	Pack     *ctxpack.Pack
+	Index             int
+	Tier              int
+	Files             []string
+	Patch             string
+	EffBytes          int
+	PureDoc           bool
+	PureTestOrFixture bool
+	Pool              string
+	Pack              *ctxpack.Pack
+	PatchPath         string
 }
 
 type shardFile struct {
@@ -52,11 +55,12 @@ type shardFile struct {
 }
 
 type shardUnit struct {
-	key      string
-	dir      string
-	tier     int
-	files    []shardFile
-	effBytes int
+	key               string
+	dir               string
+	tier              int
+	pureTestOrFixture bool
+	files             []shardFile
+	effBytes          int
 }
 
 // PlanShards partitions changed files into tier-isolated, dependency-ordered
@@ -164,6 +168,7 @@ func (c *shardCompiler) packUnits(units []shardUnit) []ReviewShard {
 	var out []ReviewShard
 	var cur []shardUnit
 	curTier := -1
+	curPure := false
 	flush := func() {
 		if len(cur) == 0 {
 			return
@@ -171,6 +176,7 @@ func (c *shardCompiler) packUnits(units []shardUnit) []ReviewShard {
 		out = append(out, c.finalizeUnits(cur)...)
 		cur = nil
 		curTier = -1
+		curPure = false
 	}
 
 	for i := range ordered {
@@ -183,12 +189,14 @@ func (c *shardCompiler) packUnits(units []shardUnit) []ReviewShard {
 		if len(cur) == 0 {
 			cur = []shardUnit{u}
 			curTier = u.tier
+			curPure = u.pureTestOrFixture
 			continue
 		}
-		if u.tier != curTier || c.wouldExceedHardOrFiles(cur, u) {
+		if u.tier != curTier || u.pureTestOrFixture != curPure || c.wouldExceedHardOrFiles(cur, u) {
 			flush()
 			cur = []shardUnit{u}
 			curTier = u.tier
+			curPure = u.pureTestOrFixture
 			continue
 		}
 		merged := append(slices.Clone(cur), u)
@@ -197,6 +205,7 @@ func (c *shardCompiler) packUnits(units []shardUnit) []ReviewShard {
 			flush()
 			cur = []shardUnit{u}
 			curTier = u.tier
+			curPure = u.pureTestOrFixture
 			continue
 		}
 		cur = merged
@@ -219,7 +228,7 @@ func (c *shardCompiler) groupUnitsByCompleteness(units []shardUnit) []shardUnit 
 	out := slices.Clone(units)
 	for start := 0; start < len(out); {
 		end := start + 1
-		for end < len(out) && out[end].tier == out[start].tier && out[end].dir == out[start].dir {
+		for end < len(out) && out[end].tier == out[start].tier && out[end].dir == out[start].dir && out[end].pureTestOrFixture == out[start].pureTestOrFixture {
 			end++
 		}
 		if end-start > 1 {
@@ -243,14 +252,14 @@ func (c *shardCompiler) groupUnitsByCompleteness(units []shardUnit) []shardUnit 
 	return out
 }
 
-func (c *shardCompiler) unitIsComplete(u shardUnit) bool {
+func (c *shardCompiler) unitIsComplete(u shardUnit) bool { //nolint:gocritic // shardUnit stays a compact value during packing
 	if !completeCapable(u.files) || len(u.files) > c.limits.MaxFiles || u.effBytes > c.limits.HardBytes {
 		return false
 	}
 	return c.compileUnits([]shardUnit{u}).Complete
 }
 
-func (c *shardCompiler) splitAndPackUnit(u shardUnit) []ReviewShard {
+func (c *shardCompiler) splitAndPackUnit(u shardUnit) []ReviewShard { //nolint:gocritic // shardUnit stays a compact value during packing
 	left, right, ok := splitUnitByByteWeight(u)
 	if !ok {
 		return c.finalizeUnits([]shardUnit{u})
@@ -259,14 +268,14 @@ func (c *shardCompiler) splitAndPackUnit(u shardUnit) []ReviewShard {
 	return append(out, c.packUnits([]shardUnit{right})...)
 }
 
-func (c *shardCompiler) unitNeedsSplit(u shardUnit) bool {
+func (c *shardCompiler) unitNeedsSplit(u shardUnit) bool { //nolint:gocritic // shardUnit stays a compact value during packing
 	if len(u.files) <= 1 {
 		return false
 	}
 	return len(u.files) > c.limits.MaxFiles || u.effBytes > c.limits.HardBytes
 }
 
-func (c *shardCompiler) wouldExceedHardOrFiles(cur []shardUnit, next shardUnit) bool {
+func (c *shardCompiler) wouldExceedHardOrFiles(cur []shardUnit, next shardUnit) bool { //nolint:gocritic // shardUnit stays a compact value during packing
 	return len(flattenShardUnits(cur))+len(next.files) > c.limits.MaxFiles ||
 		shardLowerBound(cur)+next.effBytes > c.limits.HardBytes
 }
@@ -279,7 +288,7 @@ func shardLowerBound(units []shardUnit) int {
 	return total
 }
 
-func (c *shardCompiler) confirmMerge(cur []shardUnit, next shardUnit, merged []shardUnit) (ctxpack.Pack, bool) {
+func (c *shardCompiler) confirmMerge(cur []shardUnit, next shardUnit, merged []shardUnit) (ctxpack.Pack, bool) { //nolint:gocritic // shardUnit stays a compact value during packing
 	pack := c.compileUnits(merged)
 	if pack.NeedsSplit || diffpack.EffectivePromptBytes(pack.Body) > c.limits.HardBytes {
 		return pack, false
@@ -353,9 +362,10 @@ func (c *shardCompiler) compileShard(patch string) ctxpack.Pack {
 func reviewShardFromUnits(units []shardUnit) ReviewShard {
 	files := flattenShardUnits(units)
 	shard := ReviewShard{
-		Tier:    units[0].tier,
-		Files:   files,
-		PureDoc: units[0].tier == 0 || units[0].tier == 3,
+		Tier:              units[0].tier,
+		Files:             files,
+		PureDoc:           units[0].tier == 0 || units[0].tier == 3,
+		PureTestOrFixture: units[0].pureTestOrFixture,
 	}
 	var patch strings.Builder
 	for i := range units {
@@ -426,7 +436,7 @@ func splitUnitsByByteWeight(units []shardUnit) (left, right []shardUnit, ok bool
 	return slices.Clone(units[:splitIdx]), slices.Clone(units[splitIdx:]), true
 }
 
-func splitUnitByByteWeight(u shardUnit) (left, right shardUnit, ok bool) {
+func splitUnitByByteWeight(u shardUnit) (left, right shardUnit, ok bool) { //nolint:gocritic // shardUnit stays a compact value during packing
 	if len(u.files) < 2 {
 		return shardUnit{}, shardUnit{}, false
 	}
@@ -549,6 +559,12 @@ func sortShardUnits(repoRoot string, units []shardUnit) {
 		if a.tier != b.tier {
 			return a.tier - b.tier
 		}
+		if a.tier == 1 && a.pureTestOrFixture != b.pureTestOrFixture {
+			if a.pureTestOrFixture {
+				return 1
+			}
+			return -1
+		}
 		if a.tier == 1 {
 			ai := dirOrderOrFallback(dirOrderIdx, a.dir, len(g.Ordered))
 			bi := dirOrderOrFallback(dirOrderIdx, b.dir, len(g.Ordered))
@@ -592,10 +608,13 @@ func buildShardUnits(repoRoot string, paths []string, patchByPath map[string]str
 		weight := shardPackingWeight(patch)
 		u := groups[key]
 		if u == nil {
-			u = &shardUnit{key: key, dir: dir, tier: tier}
+			u = &shardUnit{key: key, dir: dir, tier: tier, pureTestOrFixture: true}
 			groups[key] = u
 		} else if tier < u.tier {
 			u.tier = tier
+		}
+		if !isTestMockOrFixturePath(p) {
+			u.pureTestOrFixture = false
 		}
 		u.files = append(u.files, shardFile{
 			path:     p,
@@ -656,6 +675,9 @@ func classifyShardTier(repoRoot, relPath, patch string) int {
 	lower := strings.ToLower(norm)
 	base := path.Base(lower)
 	dir := path.Dir(lower)
+	if diffpack.IsTestMockOrFixturePath(norm) && !diffpack.IsManifestPath(norm) && !diffpack.IsContractPath(norm) {
+		return 1
+	}
 	if isShardCIConfig(norm, lower, base, dir) {
 		return 2
 	}
@@ -709,4 +731,9 @@ func hasNonTier3Shards(shards []ReviewShard) bool {
 		}
 	}
 	return false
+}
+
+// isTestMockOrFixturePath delegates to the shared diffpack predicate.
+func isTestMockOrFixturePath(relPath string) bool {
+	return diffpack.IsTestMockOrFixturePath(relPath)
 }

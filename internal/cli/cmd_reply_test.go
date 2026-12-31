@@ -999,7 +999,7 @@ func TestReplyVerificationLevelGatesAndEmpiricalSandbox(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"spec", "standards", "architecture", "correctness", "simplification", "security"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
 		Result: protocol.RunResult{
@@ -1117,7 +1117,7 @@ func TestReplyRevertToOpenedRoundClampsMissingRegressionTest(t *testing.T) {
 	sr := testutil.NewScriptedRunner()
 	for _, role := range []string{"standards", "correctness", "simplification"} {
 		sr.OnRole(role, testutil.ScriptedResponse{
-			Result: protocol.RunResult{Output: "ok"},
+			Result: protocol.RunResult{Output: cliTestLensOutput(role)},
 		})
 	}
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{

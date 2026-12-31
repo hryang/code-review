@@ -56,7 +56,7 @@ func spec21Foo() []byte {
 
 func scriptSpec21DefaultRoles(sr *testutil.ScriptedRunner) {
 	for _, role := range []string{"standards", "correctness", "simplification", "security", "architecture", "verification"} {
-		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## " + role + "\nNo issues.\n"}})
+		sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{Output: cliTestLensOutput(role)}})
 	}
 }
 
@@ -67,7 +67,7 @@ func seedSpec21ReplyBase(t *testing.T, f *testutil.RepoFixture) protocol.Session
 
 	sr := testutil.NewScriptedRunner()
 	scriptSpec21DefaultRoles(sr)
-	sr.OnRoleCall("spec", 0, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## spec\nRound1 spec ok.\n"}})
+	sr.OnRoleCall("spec", 0, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## spec\nRound1 spec ok.\n- [blocking] foo.go:4-4 | old clause | Evidence: foo.go returns 1 while docs/spec.md:4 requires 2 | Rule: docs/spec.md:4 | Boundary: -\n"}})
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{
 		"new_findings": [{
 			"lenses":["spec"],"severity":"blocking","file":"foo.go","start_line":4,"end_line":4,
@@ -238,7 +238,7 @@ func TestSpec21ReplyMultiSpecSecondBlobChangeTriggersRerun(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	scriptSpec21DefaultRoles(sr)
-	sr.OnRoleCall("spec", 0, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## spec\nRound1 ok.\n"}})
+	sr.OnRoleCall("spec", 0, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## spec\nRound1 ok.\n- [blocking] foo.go:4-4 | old clause | Evidence: foo.go returns 1 while docs/spec-a.md:4 requires 2 | Rule: docs/spec-a.md:4 | Boundary: -\n"}})
 	sr.OnRoleCall("spec", 1, testutil.ScriptedResponse{Result: protocol.RunResult{Output: "## spec\nMULTI_SPEC_RERUN_SENTINEL\n"}})
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{
 		"new_findings": [{

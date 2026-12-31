@@ -214,6 +214,11 @@ type RunnerInvocationPayload struct {
 	LeadMergedFindings             *int                  `json:"lead_merged_findings,omitempty"`
 	LeadAdvisoryDropped            *int                  `json:"lead_advisory_dropped,omitempty"`
 	LeadTierReason                 string                `json:"lead_tier_reason,omitempty"`
+	VerifyToolTriggered            *bool                 `json:"verify_tool_triggered,omitempty"`
+	LensTier                       string                `json:"lens_tier,omitempty"`
+	AbsorbedLenses                 []string              `json:"absorbed_lenses,omitempty"`
+	SecuritySignals                []string              `json:"security_signals,omitempty"`
+	VerificationMode               string                `json:"verification_mode,omitempty"`
 }
 
 // GuardrailPayload carries whitelist-only fields for a guardrail_triggered event.

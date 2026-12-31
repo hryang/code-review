@@ -138,6 +138,10 @@ type LensReport struct {
 	Source          protocol.LensResolvedSource `json:"source"`
 	Report          string                      `json:"report"`
 	UnverifiedRetry bool                        `json:"unverified_retry,omitempty"`
+	ZeroTool        bool                        `json:"zero_tool,omitempty"`
+	LensTier        string                      `json:"lens_tier,omitempty"`
+	AbsorbedLenses  []string                    `json:"absorbed_lenses,omitempty"`
+	SecuritySignals []string                    `json:"security_signals,omitempty"`
 }
 
 // LeadRound1PromptInput aggregates inputs sent to Lead Reviewer on Round 1.
@@ -157,6 +161,8 @@ type LeadRound1PromptInput struct {
 	BatchIndex         int
 	BatchTotal         int
 	LensRuns           []protocol.LensRunSummary
+	StaticDiagnostics  string
+	EnableTools        bool
 }
 
 // BuildLeadRound1Prompt renders the Lead Reviewer Round 1 arbitration prompt.
@@ -201,13 +207,24 @@ func writeLeadRound1Prefix(b *strings.Builder, in *LeadRound1PromptInput) {
 	b.WriteString("5. Assign authoritative verification_level on every finding (and keep requires_verification = verification_level != 'none'): 'new_regression_test' for any logic, boundary, state-machine, concurrency, security, fault-recovery bug or core missing behavior that slipped past existing tests; 'existing_checks' for fixing an already-failing test or compiler/lint/config wiring; 'none' for pure docs, comments, dead-code removal, or mechanical refactors.\n")
 	b.WriteString("6. When an active exemption Precedent contradicts a lens finding, you MUST drop the finding from new_findings and record it in suppressed_by_precedent; NEVER leave the same issue in both new_findings and suppressed_by_precedent. Apply only the matched precedents bound to that candidate cluster. Enforce kind=rule Precedents ONLY on code directly performing the regulated operation; drop speculative rule-precedent candidates targeting stateless string/SQL formatters that accept no batch/collection or when another file in the package owns the cap.\n")
 	b.WriteString("7. Respond with ONLY a valid JSON object matching the required Round 1 schema.\n")
-	b.WriteString("8. Hard turn budget: ZERO tool turns (DisableTools=true, MaxTurns=0). Rely solely on candidate_clusters (whose clusters reference deduplicated top-level shared_evidence R0 slices via readable r0_refs=\"id@path:start-end\" foreign keys) and the lens/document lists; do NOT call any tool; output the JSON object immediately. Any candidate marked citation_unverified=true or unverified_retry=true is unverified context, never fabricated evidence.\n")
+	if in.EnableTools {
+		b.WriteString("8. Read-only verification tools are enabled (DisableTools=false, MaxTurns=6; Read/Grep/Glob only). For each actionable candidate, verify its reachable trigger path in source when needed: a substantive defect confirmed by source inspection is graded 'blocking' (do NOT downgrade merely because upstream evidence is brief); a candidate refuted by source inspection MUST be dropped. Any candidate marked citation_unverified=true or unverified_retry=true is unverified context until verified from source; never fabricate evidence.\n")
+	} else {
+		b.WriteString("8. Hard turn budget: ZERO tool turns (DisableTools=true, MaxTurns=0). Rely solely on candidate_clusters (whose clusters reference deduplicated top-level shared_evidence R0 slices via readable r0_refs=\"id@path:start-end\" foreign keys) and the lens/document lists; do NOT call any tool; output the JSON object immediately. Any candidate marked citation_unverified=true or unverified_retry=true is unverified context, never fabricated evidence.\n")
+	}
 	writeArchitecturalArbitrationGuard(b)
 	writeBlockingAdmissionAndCompactnessContract(b)
 	writeAdvisoryQualityBar(b)
 	writeVerificationQualityBar(b)
 
 	writeLeadRound1DocumentLists(b, in)
+	if diag := strings.TrimSpace(in.StaticDiagnostics); diag != "" {
+		b.WriteString("\n")
+		b.WriteString(diag)
+		if !strings.HasSuffix(diag, "\n") {
+			b.WriteByte('\n')
+		}
+	}
 	writeLeadRound1LensStatus(b, in.LensRuns)
 	if len(in.Clusters) > 0 && clustersHaveExemptionPrecedents(in.Clusters) {
 		writeClusterExemptionEnforcement(b)

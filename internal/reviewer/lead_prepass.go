@@ -55,6 +55,7 @@ type LeadPrepassOptions struct {
 	ExcludedPaths      []string
 	CanonicalDocs      memory.CanonicalDocs
 	LensRuns           []protocol.LensRunSummary
+	StaticDiagnostics  string
 }
 
 // LeadPrepassFunnel summarizes candidate normalization and validation drops.
@@ -261,6 +262,10 @@ func ReplayLeadPrepass(round *replay.RoundBundle, opts *LeadPrepassOptions) (Lea
 			Source:          protocol.LensResolvedSource(lr.Source),
 			Report:          lr.Report,
 			UnverifiedRetry: lr.UnverifiedRetry,
+			ZeroTool:        lr.ZeroTool,
+			LensTier:        lr.LensTier,
+			AbsorbedLenses:  slices.Clone(lr.AbsorbedLenses),
+			SecuritySignals: slices.Clone(lr.SecuritySignals),
 		})
 	}
 	result := RunLeadPrepass(reports, opts)
@@ -1473,8 +1478,15 @@ func leadPrepassPromptPrefixEff(opts *LeadPrepassOptions, reports []LensReport) 
 		BatchIndex:         1,
 		BatchTotal:         1,
 		LensRuns:           opts.LensRuns,
+		StaticDiagnostics:  opts.StaticDiagnostics,
 	}
-	return diffpack.EffectivePromptBytes(leadRound1PromptPrefix(in))
+	zeroToolEff := diffpack.EffectivePromptBytes(leadRound1PromptPrefix(in))
+	in.EnableTools = true
+	toolEff := diffpack.EffectivePromptBytes(leadRound1PromptPrefix(in))
+	if toolEff > zeroToolEff {
+		return toolEff
+	}
+	return zeroToolEff
 }
 
 func defaultLeadRound1PromptPrefixEff() int {

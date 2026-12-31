@@ -193,6 +193,7 @@ type LensConfig struct {
 	SandboxMode         protocol.SandboxMode `yaml:"sandbox_mode"`
 	Runner              string               `yaml:"runner"`
 	RunnerExplicit      bool                 `json:"-" yaml:"-"`
+	TierExplicit        bool                 `json:"-" yaml:"-"`
 	Model               string               `json:"model"        yaml:"model"`
 	ModelExplicit       bool                 `json:"-"            yaml:"-"`
 	ConfigModelExplicit bool                 `json:"-"            yaml:"-"`
@@ -371,7 +372,7 @@ func Default() Config {
 				Timeout:     Duration(DefaultLensTimeout),
 			},
 			"simplification": {
-				Enabled:     true,
+				Enabled:     false,
 				Always:      true,
 				SandboxMode: protocol.SandboxRepoReadOnly,
 				Runner:      DefaultRunner,
@@ -922,6 +923,7 @@ func applyLensPatch(id string, dst *LensConfig, src *lensConfigPatch) {
 	}
 	if src.Tier != nil {
 		dst.Tier = *src.Tier
+		dst.TierExplicit = true
 	}
 	if src.Skill != nil {
 		dst.Skill = *src.Skill
