@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,8 @@ var stripPaths = []string{
 }
 
 const fixedGitDate = "1970-01-01T00:00:00Z"
+
+const defaultCacheMaxBytes int64 = 2 << 30
 
 // SnapshotOptions controls snapshot materialization.
 type SnapshotOptions struct {
@@ -193,7 +196,14 @@ func MaterializeTaskSnapshot(ctx context.Context, task *Task, opts SnapshotOptio
 	cacheDir := cacheRepoDir(crHome, task.Repo)
 	mutex := cacheLock(cacheDir)
 	mutex.Lock()
+	defer mutex.Unlock()
+	releaseLock, lockErr := statefs.AcquireDirLock(ctx, cacheDir+".lock")
+	if lockErr != nil {
+		return "", nil, fmt.Errorf("lock cache %s: %w", cacheDir, lockErr)
+	}
+	defer releaseLock()
 	env := gitBaseEnv(gitHome)
+	cacheExisted := cacheDirExists(cacheDir)
 	errInit := initBareCache(ctx, cacheDir, gitHome)
 	errFetchBase := errInit
 	errFetchHead := error(nil)
@@ -204,7 +214,11 @@ func MaterializeTaskSnapshot(ctx context.Context, task *Task, opts SnapshotOptio
 	if errFetchBase == nil {
 		errFetchHead = ensureCacheCommit(ctx, cacheDir, task, task.HeadSHA, env, opts.GitRemoteURLTemplate, headOnly)
 	}
-	mutex.Unlock()
+	if errFetchBase == nil && errFetchHead == nil {
+		enforceCacheCap(crHome, cacheDir, defaultCacheMaxBytes)
+	} else if !cacheExisted {
+		_ = statefs.RemoveAllPath(cacheDir)
+	}
 	if errFetchBase != nil {
 		return "", nil, errFetchBase
 	}
@@ -516,4 +530,79 @@ func sanitizeTaskDir(task string) string {
 		return "task"
 	}
 	return out
+}
+
+func cacheDirExists(dir string) bool {
+	info, err := os.Stat(dir)
+	return err == nil && info != nil && info.IsDir()
+}
+
+type cacheEntry struct {
+	path    string
+	size    int64
+	modTime time.Time
+}
+
+func enforceCacheCap(crHome, currentDir string, maxBytes int64) {
+	root := filepath.Join(crHome, "bench", "cache")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	var total int64
+	var candidates []cacheEntry
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasSuffix(entry.Name(), ".lock") {
+			continue
+		}
+		full := filepath.Join(root, entry.Name())
+		size, newest := directorySize(full)
+		total += size
+		if full == currentDir || cacheDirExists(full+".lock") {
+			continue
+		}
+		candidates = append(candidates, cacheEntry{path: full, size: size, modTime: newest})
+	}
+	if total <= maxBytes {
+		return
+	}
+	slices.SortFunc(candidates, func(a, b cacheEntry) int {
+		if a.modTime.Before(b.modTime) {
+			return -1
+		}
+		if a.modTime.After(b.modTime) {
+			return 1
+		}
+		return strings.Compare(a.path, b.path)
+	})
+	for i := range candidates {
+		if total <= maxBytes {
+			return
+		}
+		if rmErr := statefs.RemoveAllPath(candidates[i].path); rmErr == nil {
+			total -= candidates[i].size
+		}
+	}
+}
+
+func directorySize(dir string) (int64, time.Time) {
+	var total int64
+	var newest time.Time
+	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		if info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+		if !d.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total, newest
 }

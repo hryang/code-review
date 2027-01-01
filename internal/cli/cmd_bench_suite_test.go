@@ -898,3 +898,44 @@ func TestBenchSingleBlindFalseKeepsHistoryInIsolatedSnapshot(t *testing.T) {
 		t.Fatal("source repo HEAD changed")
 	}
 }
+
+func TestBenchSuiteCacheReuseAndSourceZeroWrite(t *testing.T) {
+	root := t.TempDir()
+	repoDir, base, head := makeTaskRepo(t, root, "org/repo")
+	dataDir := filepath.Join(root, "data")
+	writeSyntheticDataset(t, dataDir, "task-1", "org/repo", base, head, 2, `[]`)
+	homeDir := filepath.Join(root, "home")
+	crHome := filepath.Join(root, "cr")
+	_, _ = os.MkdirAll(homeDir, 0o750), os.MkdirAll(crHome, 0o750)
+	orch := &suiteOrchStub{cost: 0.01}
+	run := func(template string) int {
+		var stdout, stderr bytes.Buffer
+		return Execute(t.Context(), []string{
+			"bench", "suite", "--data-dir", dataDir, "--preset", "all", "--hermetic=false", "--json",
+		}, nil, &stdout, &stderr, Dependencies{
+			WorkDir: root, HomeDir: homeDir, CRHome: crHome, Orchestrator: orch, NoTelemetry: true,
+			GitRemoteURLTemplate: template,
+		})
+	}
+	if code := run("file://" + root + "/{repo}"); code != protocol.ExitApproved {
+		t.Fatalf("first run exit=%d", code)
+	}
+	// Second run must reuse the CR_HOME cache even when the remote template is unreachable.
+	if code := run("file:///nonexistent/{repo}"); code != protocol.ExitApproved {
+		t.Fatalf("second cached run exit=%d", code)
+	}
+	locks, _ := filepath.Glob(filepath.Join(crHome, "bench", "cache", "*.lock"))
+	if len(locks) != 0 {
+		t.Fatalf("stale cache lock left behind: %v", locks)
+	}
+	snaps, _ := filepath.Glob(filepath.Join(crHome, "bench", "snapshots", "*"))
+	if len(snaps) != 0 {
+		t.Fatalf("snapshots should be cleaned by default: %v", snaps)
+	}
+	if out := gitRun(t, repoDir, "status", "--porcelain"); out != "" {
+		t.Fatalf("source repo working tree modified: %s", out)
+	}
+	if gitRun(t, repoDir, "rev-parse", "HEAD") != head {
+		t.Fatal("source repo HEAD changed")
+	}
+}
