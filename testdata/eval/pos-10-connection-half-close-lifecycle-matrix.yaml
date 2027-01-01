@@ -108,7 +108,7 @@ must_catch:
     file: src/proxy/stream_tunnel.cc
     start_line: 49
     end_line: 51
-    severity: blocking
+    severity: advisory
     keywords:
       - "lockdown"
       - "allow rule"

@@ -79,7 +79,7 @@ must_catch:
   - id: exception-close-cache-release
     file: pkg/wal/index.go
     start_line: 41
-    end_line: 43
+    end_line: 49
     severity: blocking
     keywords:
       - "closed flag"

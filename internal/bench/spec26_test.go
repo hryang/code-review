@@ -214,4 +214,12 @@ func TestSpec26ReserveScalingFormula(t *testing.T) {
 	if math.Abs((b9.initial-b2.initial)-3*baseHeavy) > 1e-9 {
 		t.Fatalf("changed_files=9 heavy scaling delta=%v want 3*baseHeavy=%v", b9.initial-b2.initial, 3*baseHeavy)
 	}
+	tasks := []Task{{Task: "small", ChangedFiles: 2}, {Task: "large", ChangedFiles: 80}}
+	base, reserves := computeTaskReserves(&cfg, protocol.ReviewTierBase, false, false, false, "claude", "claude-sonnet-5-5", 2, tasks, false, 0)
+	if reserves[0] != base.initial {
+		t.Fatalf("small PR reserve=%v want base=%v (must not be inflated by suite max ChangedFiles)", reserves[0], base.initial)
+	}
+	if reserves[1] <= reserves[0] {
+		t.Fatalf("large PR reserve=%v should exceed small=%v", reserves[1], reserves[0])
+	}
 }

@@ -32,7 +32,7 @@ func TestEvalRunCaseAccumulatesRunnerUsage(t *testing.T) {
 	})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{
-			JSON:   []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`),
+			JSON:   []byte(`{"new_findings":[],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`),
 			Tokens: usage,
 		},
 	})
@@ -70,7 +70,7 @@ func TestEvalRunCaseOmitsUnreportedUsage(t *testing.T) {
 		Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)},
 	})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 	})
 
 	res := eval.RunCase(t.Context(), c, func(_ *eval.Case, _ string) protocol.Runner {

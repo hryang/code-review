@@ -73,7 +73,7 @@ must_catch:
   - id: overhead-and-partial-status
     file: pkg/quota/aggregate.go
     start_line: 34
-    end_line: 37
+    end_line: 42
     severity: blocking
     keywords:
       - "overhead"

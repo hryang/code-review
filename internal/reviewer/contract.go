@@ -188,16 +188,9 @@ func runWithContractRetry[T any](
 	return combined, value, true, nil
 }
 
-func clusterMaxPriorityValue(cl *candidateCluster) int {
-	if cl == nil {
-		return 2
-	}
-	return cl.MaxPriority
-}
-
-func deterministicLeadSeverity(cl *candidateCluster, verdict protocol.LeadVerdict, impact protocol.LeadImpact) protocol.FindingSeverity {
+func deterministicLeadSeverityForPriority(priority int, verdict protocol.LeadVerdict, impact protocol.LeadImpact) protocol.FindingSeverity {
 	if verdict == protocol.VerdictConfirmed {
-		if clusterMaxPriorityValue(cl) <= 1 {
+		if priority <= 1 {
 			return protocol.SeverityBlocking
 		}
 		return protocol.SeverityAdvisory
@@ -285,7 +278,7 @@ func isUnchangedADROrSpecPath(plan *ChangePlan, rel, kind string) bool {
 	if slices.Contains(plan.SpecPaths, rel) {
 		return true
 	}
-	return strings.HasPrefix(lower, "docs/specs/") || strings.Contains(lower, "/docs/specs/") || strings.HasSuffix(lower, "/spec.md") || lower == "spec.md"
+	return strings.HasPrefix(lower, "docs/specs/") || strings.Contains(lower, "/docs/specs/") || strings.HasPrefix(lower, "specs/")
 }
 
 func validateGuardRef(plan *ChangePlan, basis protocol.RefutationBasis, raw string) error {
@@ -379,7 +372,6 @@ func validateAndNormalizeLeadRaw(raw []byte, plan *ChangePlan, batch []candidate
 	}
 	clusterMap := make(map[string]*candidateCluster, len(batch))
 	inputIDs := make([]string, 0, len(batch))
-	clusterIndex := make(map[string]int, len(batch))
 	for i := range batch {
 		cl := &batch[i]
 		if cl.ID == "" {
@@ -389,7 +381,6 @@ func validateAndNormalizeLeadRaw(raw []byte, plan *ChangePlan, batch []candidate
 			return protocol.LeadRound1Output{}, fmt.Errorf("duplicate input cluster ID %q", cl.ID)
 		}
 		clusterMap[cl.ID] = cl
-		clusterIndex[cl.ID] = i
 		inputIDs = append(inputIDs, cl.ID)
 	}
 	slices.Sort(inputIDs)
@@ -404,8 +395,7 @@ func validateAndNormalizeLeadRaw(raw []byte, plan *ChangePlan, batch []candidate
 			return protocol.LeadRound1Output{}, fmt.Errorf("new_findings[%d].source_cluster_ids must contain exactly one anchor cluster ID", i)
 		}
 		anchor := strings.TrimSpace(f.SourceClusterIDs[0])
-		cl, ok := clusterMap[anchor]
-		if !ok {
+		if _, ok := clusterMap[anchor]; !ok {
 			return protocol.LeadRound1Output{}, fmt.Errorf("new_findings[%d].source_cluster_ids references unknown cluster %q", i, anchor)
 		}
 		if !f.Verdict.Valid() {
@@ -420,6 +410,13 @@ func validateAndNormalizeLeadRaw(raw []byte, plan *ChangePlan, batch []candidate
 		if !summaryHasFixTail(f.Summary) {
 			return protocol.LeadRound1Output{}, fmt.Errorf("new_findings[%d].summary must contain Fix: with a non-empty fix scope", i)
 		}
+		f.File = normalizeRepoPath(f.File)
+		if f.StartLine <= 0 && f.EndLine > 0 {
+			f.StartLine = f.EndLine
+		}
+		if f.EndLine < f.StartLine {
+			f.EndLine = f.StartLine
+		}
 		if strings.TrimSpace(f.File) == "" || strings.TrimSpace(f.Title) == "" || strings.TrimSpace(f.Evidence) == "" {
 			return protocol.LeadRound1Output{}, fmt.Errorf("new_findings[%d] requires non-empty file/title/evidence", i)
 		}
@@ -431,10 +428,11 @@ func validateAndNormalizeLeadRaw(raw []byte, plan *ChangePlan, batch []candidate
 		if f.Severity != protocol.SeverityBlocking && f.Severity != protocol.SeverityAdvisory {
 			return protocol.LeadRound1Output{}, fmt.Errorf("new_findings[%d].severity %q is invalid", i, f.Severity)
 		}
-		wantSeverity := deterministicLeadSeverity(cl, f.Verdict, f.Impact)
-		if f.Severity != wantSeverity {
-			return protocol.LeadRound1Output{}, fmt.Errorf("new_findings[%d].severity %q does not match deterministic normalization %q", i, f.Severity, wantSeverity)
+		if len(f.Lenses) == 0 {
+			f.Lenses = []string{lensIDCorrectness}
 		}
+		f.VerificationLevel, f.RequiresVerification = protocol.NormalizeVerification(f.VerificationLevel, f.RequiresVerification)
+		parsed.NewFindings[i] = f
 		anchors[i] = anchor
 		anchorCounts[anchor]++
 		normalizedFindings[i] = f
@@ -602,16 +600,19 @@ func validateAndNormalizeLeadRaw(raw []byte, plan *ChangePlan, batch []candidate
 		f.FailureScenario = normalizeFailureScenario(f.FailureScenario)
 		f.Summary = normalizeLeadFindingSummary(f.Summary)
 		f.Title = normalizeLeadFindingTitle(f.Title)
-		f.Severity = deterministicLeadSeverity(clusterMap[anchor], f.Verdict, f.Impact)
 		f.SourceHunters = mergeClusterHunters(metas)
 		minPriority, maxConfidence := mergeClusterPriorityConfidence(metas)
+		wantSeverity := deterministicLeadSeverityForPriority(minPriority, f.Verdict, f.Impact)
+		if f.Severity != wantSeverity {
+			return protocol.LeadRound1Output{}, fmt.Errorf("new_findings[%d].severity %q does not match deterministic normalization %q", i, f.Severity, wantSeverity)
+		}
+		f.Severity = wantSeverity
 		priorityCopy := minPriority
 		confidenceCopy := maxConfidence
 		f.ClusterMaxPriority = &priorityCopy
 		f.ClusterMaxConfidence = &confidenceCopy
 		finalFindings = append(finalFindings, f)
 	}
-	parsed.NewFindings = finalFindings
 	// Normalize suppressed entries without dropping cluster_id traceability.
 	out := protocol.LeadRound1Output{
 		NewFindings:           finalFindings,
@@ -619,10 +620,6 @@ func validateAndNormalizeLeadRaw(raw []byte, plan *ChangePlan, batch []candidate
 		Merges:                append([]protocol.LeadMerge(nil), parsed.Merges...),
 		SuppressedByPrecedent: append([]protocol.SuppressedFinding(nil), parsed.SuppressedByPrecedent...),
 	}
-	for i := range out.SuppressedByPrecedent {
-		out.SuppressedByPrecedent[i].Reason = truncateRunes(collapseWhitespace(out.SuppressedByPrecedent[i].Reason), 120)
-	}
-	_ = clusterIndex
 	return out, nil
 }
 

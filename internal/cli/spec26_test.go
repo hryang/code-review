@@ -48,6 +48,16 @@ func TestSpec26EvalCaseCommaTrimDedupAndUnknownBeforeRun(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	calls = 0
+	code = Execute(t.Context(), []string{"eval", "--dir", goldenDir, "--case", " , "}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: t.TempDir(), HomeDir: t.TempDir(), CRHome: t.TempDir(), EvalRunnerFactory: factory,
+	})
+	if code != protocol.ExitRuntimeError || calls != 0 {
+		t.Fatalf("comma-only --case must select no cases and exit 1: code=%d calls=%d stderr=%s", code, calls, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	calls = 0
 	code = Execute(t.Context(), []string{
 		"eval", "--dir", goldenDir, "--subset", "negative",
 		"--case", " neg-01-clean-go-refactor , neg-02-clean-frontend-native-dialog , neg-01-clean-go-refactor , ",
@@ -72,6 +82,7 @@ type spec26OrchStub struct {
 	findings []protocol.LeadNewFinding
 	diag     *protocol.StageDiagnostics
 	err      error
+	cost     float64
 }
 
 //nolint:gocritic // satisfies protocol.ReviewOrchestrator interface signature
@@ -82,7 +93,7 @@ func (s *spec26OrchStub) StartRound1(_ context.Context, _ protocol.Round1Request
 	return protocol.Round1Result{
 		Output:           protocol.LeadRound1Output{NewFindings: s.findings, Refutations: []protocol.LeadRefutation{}, Merges: []protocol.LeadMerge{}, SuppressedByPrecedent: []protocol.SuppressedFinding{}},
 		StageDiagnostics: s.diag,
-		CostUSD:          0.05, CostAccuracy: protocol.CostAccuracyExact, TotalInputTokens: 100, TotalOutputTokens: 20,
+		CostUSD:          s.cost, CostAccuracy: protocol.CostAccuracyExact, TotalInputTokens: 100, TotalOutputTokens: 20,
 	}, nil
 }
 
@@ -139,8 +150,14 @@ func TestSpec26BenchSuiteStageDiagnosticsArtifactAndPairScores(t *testing.T) {
 	if unmarshalErr := json.Unmarshal(diagBytes, &gotDiag); unmarshalErr != nil {
 		t.Fatalf("parse stage_diagnostics.json: %v", unmarshalErr)
 	}
-	if gotDiag.Stage1Candidates != 2 || gotDiag.Stage2ADroppedCount != 1 || gotDiag.Stage2BKeptClusters != 1 || gotDiag.FinalFindings != 1 || !strings.Contains(string(diagBytes), `"off_diff"`) {
+	if gotDiag.Stage1Candidates != 2 || gotDiag.Stage2ADroppedCount != 1 || gotDiag.Stage2BKeptClusters != 1 || gotDiag.FinalFindings != 1 || !strings.Contains(string(diagBytes), `"off_diff"`) || gotDiag.Truncated {
 		t.Fatalf("stage diagnostics artifact mismatch: %+v", gotDiag)
+	}
+	if gotDiag.Stage1Candidates != gotDiag.Stage2ADroppedCount+gotDiag.Stage2ASurvivingCandidates ||
+		gotDiag.Stage2AClusters+gotDiag.Stage2SyntheticClusters != gotDiag.Stage2BRefutedClusters+gotDiag.Stage2BMergedClusters+gotDiag.Stage2BSuppressedClusters+gotDiag.Stage2BKeptClusters ||
+		gotDiag.Stage2ASurvivingCandidates+gotDiag.Stage2SyntheticCandidates != gotDiag.Stage2BRefutedCandidates+gotDiag.Stage2BMergedCandidates+gotDiag.Stage2BSuppressedCandidates+gotDiag.Stage2BKeptCandidates ||
+		gotDiag.FinalKeptFindingsEmitted != gotDiag.FinalFindings+gotDiag.AdvisoryTrimmedFindings {
+		t.Fatalf("stage diagnostics closure equations broken: %+v", gotDiag)
 	}
 
 	gradingBytes, err := os.ReadFile(filepath.Join(outDir, "prs", "task-1", "grading.json"))
@@ -246,5 +263,67 @@ printf '%s' '{"unmatchedComments":[],"issueResults":[{"issueId":"v1","found":tru
 	}
 	if len(matches) != 1 || !matches[0].Matched || matches[0].BestConfidence == nil || *matches[0].BestConfidence != 0.55 || matches[0].BestCommentIndex != nil {
 		t.Fatalf("external issue_best_matches wrong: %+v", matches)
+	}
+}
+
+func TestSpec26BenchSuiteSkippedBudgetWritesNoStageDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	_, base, head := makeTaskRepo(t, root, "org/repo")
+	dataDir := filepath.Join(root, "data")
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	issues := `[{"issueId":"v1","description":"first","category":"bug","severity":"P1","locations":[{"filePath":"a.go","startLine":2,"endLine":2}],"commentBodies":[]}]`
+	var lines, gts strings.Builder
+	for _, id := range []string{"t1", "t2"} {
+		lines.WriteString(`{"task":"` + id + `","repo":"org/repo","pr":7,"url":"u","base_sha":"` + base + `","head_sha":"` + head + `","merge_base_sha":"` + base + `","title":"t","description":"d","changed_files":2,"snapshot":"pr-commits","bugs":[]}` + "\n")
+		gts.WriteString(`{"task":"` + id + `","issues":` + issues + `}` + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "validation-bench-v0.1.jsonl"), []byte(lines.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "ground-truth-v0.1.jsonl"), []byte(gts.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	homeDir := filepath.Join(root, "home")
+	crHome := filepath.Join(root, "cr")
+	_, _ = os.MkdirAll(homeDir, 0o750), os.MkdirAll(crHome, 0o750)
+	grader := filepath.Join(root, "grader.sh")
+	writeExecutable(t, grader, `#!/bin/sh
+printf '%s' '{"found":0,"issues":1,"found_p0":0,"found_p1":0,"found_p2":0,"issues_p0":0,"issues_p1":1,"issues_p2":0,"comments":0,"matched_comments":0}' > "$3/reward.json"
+printf '%s' '{"unmatchedComments":[],"issueResults":[{"issueId":"v1","found":false}]}' > "$3/grading.json"
+`)
+	diag := &protocol.StageDiagnostics{
+		SchemaVersion: 1, Stage1Candidates: 1, Stage2ASurvivingCandidates: 1, Stage2AClusters: 1,
+		Stage2BKeptClusters: 1, Stage2BKeptCandidates: 1, FinalKeptFindingsEmitted: 1, FinalFindings: 1,
+	}
+	orch := &spec26OrchStub{diag: diag, findings: []protocol.LeadNewFinding{{
+		Lenses: []string{"correctness"}, Severity: protocol.SeverityBlocking, File: "a.go", StartLine: 2, EndLine: 2,
+		Title: "first", Summary: "first Fix: guard", FailureScenario: "panic on input", Evidence: "a.go:2", VerificationLevel: protocol.VerificationLevelNone,
+	}}, cost: 0.4}
+	outDir := filepath.Join(root, "skip-out")
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{
+		"bench", "suite", "--data-dir", dataDir, "--preset", "all", "--hermetic=false", "--json",
+		"--concurrency", "1", "--max-cost-usd", "0.5", "--reserve-per-pr-usd", "0.3", "--grader-cmd", grader, "--out", outDir,
+	}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: root, HomeDir: homeDir, CRHome: crHome, Orchestrator: orch, NoTelemetry: true,
+		GitRemoteURLTemplate: "file://" + root + "/{repo}",
+	})
+	if code != protocol.ExitApproved {
+		t.Fatalf("exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	var report bench.SuiteReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("json: %v", err)
+	}
+	if report.SkippedBudgetPRs != 1 || report.CompletedPRs != 1 {
+		t.Fatalf("expected one completed and one skipped PR: %+v", report)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "prs", "t1", "stage_diagnostics.json")); err != nil {
+		t.Fatalf("completed PR missing stage_diagnostics.json: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "prs", "t2")); !os.IsNotExist(err) {
+		t.Fatalf("skipped_budget PR must not write prs/t2 artifacts, err=%v", err)
 	}
 }

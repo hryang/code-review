@@ -124,8 +124,8 @@ func TestSpec26HunterPromptFiveAnglesAdaptiveTurnsAndPacking(t *testing.T) {
 	if len(plan2.HeavyLCUs) != 2 {
 		t.Fatalf("heavy LCUs = %d, want 2 for 10 files", len(plan2.HeavyLCUs))
 	}
-	if len(plan2.HeavyLCUs[0].Files) != 8 || len(plan2.HeavyLCUs[1].Files) != 2 {
-		t.Fatalf("heavy LCU file split = %d/%d, want 8/2", len(plan2.HeavyLCUs[0].Files), len(plan2.HeavyLCUs[1].Files))
+	if len(plan2.HeavyLCUs[0].Files) != 5 || len(plan2.HeavyLCUs[1].Files) != 5 {
+		t.Fatalf("heavy LCU file split = %d/%d, want balanced 5/5", len(plan2.HeavyLCUs[0].Files), len(plan2.HeavyLCUs[1].Files))
 	}
 }
 
@@ -187,6 +187,7 @@ func TestSpec26SummaryNormalizationAndRetry(t *testing.T) {
 	}
 }
 
+//nolint:unparam // test helper keeps explicit file dimension for readability
 func rawCluster(id, file string, start, end, priority int, conf float64) candidateCluster {
 	cand := hunterCandidate{
 		Dimension: "correctness", Priority: priority, Confidence: conf, File: file, StartLine: start, EndLine: end,
@@ -442,10 +443,7 @@ func TestSpec26TriStateSyntheticDiagnosticsAndZeroCandidateShortCircuit(t *testi
 }
 
 func TestSpec26GateLineDistSixAndDiagnosticsBounds(t *testing.T) {
-	f := testutil.NewRepoFixture(t)
 	// Two candidates 10 lines apart stay separate; two within 6 lines cluster together.
-	f.WriteFile("pkg/calc/calc.go", []byte(strings.Repeat("// line\n", 40)))
-	plan := &ChangePlan{RepoRoot: f.RepoDir, ChangedFiles: []string{"pkg/calc/calc.go"}, NetDiff: sampleCalcDiff}
 	base := hunterCandidate{Dimension: "correctness", Priority: 1, Confidence: 0.9, File: "pkg/calc/calc.go", Title: "t", Summary: "s Fix: f", FailureScenario: "x", Evidence: "e", VerificationLevel: protocol.VerificationLevelNone, HunterID: "primary-heavy", RunnerName: "claude", LCUID: "heavy-01"}
 	a, b, c := base, base, base
 	a.StartLine, a.EndLine = 10, 10
@@ -453,9 +451,6 @@ func TestSpec26GateLineDistSixAndDiagnosticsBounds(t *testing.T) {
 	c.StartLine, c.EndLine = 30, 30
 	d := base
 	d.StartLine, d.EndLine = 34, 34
-	gate := runDeterministicGate(plan, []hunterCandidate{a, b, c, d})
-	// all four are off-diff for this tiny diff with lines 1-4 -> add cites? Use Changed file means isOnDiff false because hunks exist. We want clustering only; inspect clusters by suppressing off_diff? Instead call clusterCandidates directly.
-	_ = gate
 	gated := []gatedCandidate{{cand: a}, {cand: b}, {cand: c}, {cand: d}}
 	clusters := clusterCandidates(gated)
 	if len(clusters) != 3 {
@@ -489,6 +484,40 @@ func TestSpec26GateLineDistSixAndDiagnosticsBounds(t *testing.T) {
 	}
 	if len(got.Stage2ADropped) == 0 || len([]rune(got.Stage2ADropped[0].Reason)) > 120 || len([]rune(got.Stage2ADropped[0].File)) > 120 {
 		t.Fatalf("string summaries must be <=120 runes: %+v", got.Stage2ADropped[0])
+	}
+}
+
+func TestSpec26LeadNormalizationRestoredAndMergedPrioritySeverity(t *testing.T) {
+	plan := &ChangePlan{RepoRoot: t.TempDir()}
+	batch := []candidateCluster{
+		rawCluster("C-001", "pkg/calc/calc.go", 4, 4, 2, 0.6),
+		rawCluster("C-002", "pkg/calc/calc.go", 12, 12, 1, 0.9),
+	}
+	f := leadFinding("C-001", protocol.SeverityBlocking, protocol.VerdictConfirmed, protocol.ImpactCorrectness)
+	f.File = "./pkg/calc/calc.go"
+	f.StartLine = 0
+	f.EndLine = 7
+	f.Lenses = []string{}
+	out := protocol.LeadRound1Output{
+		NewFindings:           []protocol.LeadNewFinding{f},
+		Refutations:           []protocol.LeadRefutation{},
+		Merges:                []protocol.LeadMerge{{TargetClusterID: "C-001", TargetTitle: "bug", SourceClusterIDs: []string{"C-002"}, MechanismSame: true, TriggerSame: true, FixSame: true}},
+		SuppressedByPrecedent: []protocol.SuppressedFinding{},
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	got, err := validateAndNormalizeLeadRaw(raw, plan, batch)
+	if err != nil {
+		t.Fatalf("valid merged-priority normalization rejected: %v", err)
+	}
+	if got.NewFindings[0].File != "pkg/calc/calc.go" || got.NewFindings[0].StartLine != 7 || got.NewFindings[0].EndLine != 7 || len(got.NewFindings[0].Lenses) != 1 {
+		t.Fatalf("lead normalization regression: %+v", got.NewFindings[0])
+	}
+	// Anchor P2 + merged source P1 -> deterministic confirmed severity must be blocking via min merged priority.
+	if got.NewFindings[0].Severity != protocol.SeverityBlocking || got.NewFindings[0].ClusterMaxPriority == nil || *got.NewFindings[0].ClusterMaxPriority != 1 {
+		t.Fatalf("merged source priority severity wrong: %+v", got.NewFindings[0])
 	}
 }
 

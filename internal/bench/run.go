@@ -114,6 +114,19 @@ func adaptiveTurnFactor(adaptiveMaxTurns int) float64 {
 	return factor
 }
 
+func computeTaskReserves(cfg *config.Config, tier protocol.ReviewTier, execVerify, builtinGrader, judge bool, graderRunner, graderModel string, structuredTurns int, tasks []Task, overridden bool, overrideReserve float64) (base reserveBudgets, reserves []float64) {
+	base = computeReserveBudgets(cfg, tier, execVerify, builtinGrader, judge, graderRunner, graderModel, structuredTurns, 0)
+	reserves = make([]float64, len(tasks))
+	for i := range tasks {
+		if overridden {
+			reserves[i] = overrideReserve
+			continue
+		}
+		reserves[i] = computeReserveBudgets(cfg, tier, execVerify, builtinGrader, judge, graderRunner, graderModel, structuredTurns, tasks[i].ChangedFiles).initial
+	}
+	return base, reserves
+}
+
 func computeReserveBudgets(cfg *config.Config, _ protocol.ReviewTier, execVerify, builtinGrader, judge bool, graderRunner, graderModel string, structuredTurns, changedFiles int) reserveBudgets {
 	factor := float64(normalizedGraderTurns(structuredTurns))
 	lightQuote := pricing.Resolve(cfg.Models.Light.Runner, cfg.Models.Light.Model, pricing.TierLight, cfg.Models.Light.Pricing)
@@ -319,27 +332,29 @@ func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
 			_, _ = fmt.Fprintln(opts.Stderr, "bench suite: warning: plus_fallback_base: tier plus requested but models.plus is empty; running base tier")
 		}
 	}
-	maxChangedFiles := 0
-	for i := range selected {
-		if selected[i].ChangedFiles > maxChangedFiles {
-			maxChangedFiles = selected[i].ChangedFiles
-		}
-	}
-	budgets := computeReserveBudgets(&cfg, effectiveTier, opts.ExecVerify, builtinGrader, judgeActive, graderRunner, graderModel, opts.StructuredTurns, maxChangedFiles)
+	budgets, taskReserves := computeTaskReserves(&cfg, effectiveTier, opts.ExecVerify, builtinGrader, judgeActive, graderRunner, graderModel, opts.StructuredTurns, selected, opts.ReservePerPRSet, opts.ReservePerPRUSD)
 	initialReserve := budgets.initial
+	var reportReserve float64
 	if opts.ReservePerPRSet {
 		initialReserve = opts.ReservePerPRUSD
+		reportReserve = opts.ReservePerPRUSD
+	} else {
+		for i := range taskReserves {
+			if taskReserves[i] > reportReserve {
+				reportReserve = taskReserves[i]
+			}
+		}
 	}
 	unlimited := opts.MaxCostUSD == 0
-	if !unlimited && initialReserve > opts.MaxCostUSD {
-		return report, fmt.Errorf("first PR cannot be admitted: reserve %.4f USD exceeds --max-cost-usd %.4f USD", initialReserve, opts.MaxCostUSD)
+	if !unlimited && len(taskReserves) > 0 && taskReserves[0] > opts.MaxCostUSD {
+		return report, fmt.Errorf("first PR cannot be admitted: reserve %.4f USD exceeds --max-cost-usd %.4f USD", taskReserves[0], opts.MaxCostUSD)
 	}
 	report = SuiteReport{
 		SchemaVersion: 1, Preset: opts.Preset, Tier: SuiteTier(effectiveTier), TierRequested: SuiteTier(tierRequested), CostAccuracy: "estimated",
 		Runner: primaryReviewRunner(&cfg), Runners: effectiveReviewRunnerNames(&cfg),
 		Grader: "builtin", GraderRunner: graderRunner, GraderModel: graderModel,
 		Hermetic: opts.Hermetic, HermeticMode: hermeticMode(hermetic, opts.Hermetic), Blind: opts.Blind,
-		MaxCostUSD: maxCostPtr(opts.MaxCostUSD, unlimited), ReservePerPRUSD: initialReserve,
+		MaxCostUSD: maxCostPtr(opts.MaxCostUSD, unlimited), ReservePerPRUSD: reportReserve,
 		Audit: Audit{ContactedHosts: []string{}, BlockedEgressScope: scopeProxyObserved},
 	}
 	if !builtinGrader {
@@ -360,7 +375,7 @@ func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
 		opts: opts, cfg: &cfg, tasks: selected, truths: truths, orch: orch, factory: factory,
 		graderRunner: graderRunnerObj, graderName: graderRunner, graderModel: graderModel,
 		builtinGrader: builtinGrader, judgeActive: judgeActive, tier: effectiveTier,
-		crHome: crHome, budgets: budgets, initialReserve: initialReserve, unlimited: unlimited,
+		crHome: crHome, budgets: budgets, initialReserve: initialReserve, taskReserves: taskReserves, unlimited: unlimited,
 	})
 	attemptedResults := make([]Result, 0, len(results))
 	skippedCount := 0
@@ -376,7 +391,7 @@ func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
 	report.BudgetHalted = halted
 	report.BudgetHaltedReason = reason
 	report.BudgetOverrunUSD = overrun
-	report.ReservePerPRUSD = reserveAfter(results, initialReserve)
+	report.ReservePerPRUSD = reserveAfter(results, reportReserve)
 	report.Audit = audit
 	if hermetic != nil {
 		report.Audit = hermetic.audit()
@@ -463,10 +478,11 @@ type suiteRun struct {
 	crHome         string
 	budgets        reserveBudgets
 	initialReserve float64
+	taskReserves   []float64
 	unlimited      bool
 }
 
-//nolint:gocognit // scheduler event loop implements the documented budget state machine
+//nolint:gocognit,gocyclo // scheduler event loop implements the documented budget state machine
 func scheduleSuite(ctx context.Context, run *suiteRun) (results []Result, halted bool, reason string, overrun float64, audit Audit) {
 	tasks := run.tasks
 	results = make([]Result, len(tasks))
@@ -474,22 +490,32 @@ func scheduleSuite(ctx context.Context, run *suiteRun) (results []Result, halted
 	ch := make(chan prOutcome, len(tasks))
 	spent := 0.0
 	reserve := run.initialReserve
+	reservedInFlight := 0.0
 	reserveAtAdmission := make([]float64, len(tasks))
 	inflight := 0
 	next := 0
-	canAdmit := func() bool {
+	reserveForTask := func(idx int) float64 {
+		r := reserve
+		if idx >= 0 && idx < len(run.taskReserves) && run.taskReserves[idx] > r {
+			r = run.taskReserves[idx]
+		}
+		return r
+	}
+	canAdmit := func(idx int) bool {
 		if run.unlimited {
 			return true
 		}
-		return spent+float64(inflight+1)*reserve <= run.opts.MaxCostUSD+1e-9
+		return spent+reservedInFlight+reserveForTask(idx) <= run.opts.MaxCostUSD+1e-9
 	}
 	for {
-		for !halted && next < len(tasks) && inflight < run.opts.Concurrency && canAdmit() {
+		for !halted && next < len(tasks) && inflight < run.opts.Concurrency && canAdmit(next) {
 			idx := next
 			next++
 			inflight++
 			attempted[idx] = true
-			reserveAtAdmission[idx] = reserve
+			admissionReserve := reserveForTask(idx)
+			reserveAtAdmission[idx] = admissionReserve
+			reservedInFlight += admissionReserve
 			task := &tasks[idx]
 			gtVal := run.truths[task.Task]
 			go func() {
@@ -510,6 +536,10 @@ func scheduleSuite(ctx context.Context, run *suiteRun) (results []Result, halted
 		inflight--
 		res := out.result
 		priorReserve := reserveAtAdmission[out.idx]
+		reservedInFlight -= priorReserve
+		if reservedInFlight < 0 {
+			reservedInFlight = 0
+		}
 		prCost, accuracy := settleOutcome(&out, priorReserve)
 		res.CostUSD = prCost
 		res.CostAccuracy = string(accuracy)

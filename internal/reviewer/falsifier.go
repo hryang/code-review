@@ -2,10 +2,10 @@ package reviewer
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/hryang/code-review/internal/config"
@@ -196,7 +196,7 @@ func synthesizeEmpiricalCluster(out *VerificationOutcome) candidateCluster {
 		if rel := normalizeRepoPath(m[1]); rel != "" {
 			file = rel
 		}
-		if n, err := strconvAtoiPositive(m[2]); err == nil {
+		if n, err := strconv.Atoi(m[2]); err == nil && n > 0 {
 			line = n
 		}
 	}
@@ -237,14 +237,6 @@ func synthesizeEmpiricalCluster(out *VerificationOutcome) candidateCluster {
 		Hunters:       []string{lensIDVerification},
 		Findings:      []hunterCandidate{cand},
 	}
-}
-
-func strconvAtoiPositive(raw string) (int, error) {
-	var n int
-	if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n <= 0 {
-		return 0, errors.New("not a positive integer")
-	}
-	return n, nil
 }
 
 func batchClusters(clusters []candidateCluster, plan *ChangePlan) [][]candidateCluster {

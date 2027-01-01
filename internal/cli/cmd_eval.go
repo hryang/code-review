@@ -22,6 +22,7 @@ const evalSandboxReasonCode = "nested_kernel_sandbox_unavailable"
 
 const evalCommandName = "eval"
 
+//nolint:gocyclo // CLI flag parsing, filter parsing, setup, run, and exit-code mapping are explicit
 func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
 	fs := flag.NewFlagSet(evalCommandName, flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -72,6 +73,10 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 	caseIDs, unknownCases := parseCaseFilter(*caseFlag, allCases)
 	if len(unknownCases) > 0 {
 		_, _ = fmt.Fprintf(stderr, "eval: unknown --case ID(s): %s\n", strings.Join(unknownCases, ", "))
+		return protocol.ExitRuntimeError
+	}
+	if strings.TrimSpace(*caseFlag) != "" && len(caseIDs) == 0 {
+		_, _ = fmt.Fprintf(stderr, "eval: no eval cases matched filters (subset=%q case=%q)\n", subsetFilter, *caseFlag)
 		return protocol.ExitRuntimeError
 	}
 	cases := filterEvalCases(allCases, subsetFilter, caseIDs)

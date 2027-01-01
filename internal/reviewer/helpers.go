@@ -44,6 +44,7 @@ const (
 	fieldStartLine              = "start_line"
 	fieldTitle                  = "title"
 	falsifierMaxTurns           = 4
+	leadRound2MaxTurns          = 4
 	specContractMaxTurns        = 3
 )
 

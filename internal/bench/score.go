@@ -347,7 +347,8 @@ func matchPairs(issues []Issue, comments []Comment, pairs []pairConfidence) (Gra
 		return GradeOutcome{
 			IssuesP0: p0, IssuesP1: p1, IssuesP2: p2,
 			Unmatched: []UnmatchedComment{}, MatchedIssueIDs: []string{},
-			PairScores: []PairScore{}, IssueBestMatches: matches,
+			PairScoresSource: PairScoresSourceBuiltin,
+			PairScores:       []PairScore{}, IssueBestMatches: matches,
 		}, nil
 	}
 	if len(issues) == 0 {
@@ -358,7 +359,8 @@ func matchPairs(issues []Issue, comments []Comment, pairs []pairConfidence) (Gra
 		}
 		return GradeOutcome{
 			Unmatched: unmatched, MatchedIssueIDs: []string{},
-			PairScores: []PairScore{}, IssueBestMatches: []IssueBestMatch{},
+			PairScoresSource: PairScoresSourceBuiltin,
+			PairScores:       []PairScore{}, IssueBestMatches: []IssueBestMatch{},
 		}, nil
 	}
 	expected := len(issues) * len(comments)
@@ -389,6 +391,7 @@ func matchPairs(issues []Issue, comments []Comment, pairs []pairConfidence) (Gra
 	})
 	out := GradeOutcome{
 		IssuesP0: 0, IssuesP1: 0, IssuesP2: 0,
+		PairScoresSource: PairScoresSourceBuiltin,
 		PairScores:       make([]PairScore, 0, len(sortedPairs)),
 		IssueBestMatches: make([]IssueBestMatch, 0, len(issues)),
 	}

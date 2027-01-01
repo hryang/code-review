@@ -41,7 +41,7 @@ func buildStageDiagnostics(
 		f := &trimmedFindings[i]
 		d.AdvisoryTrimmed = append(d.AdvisoryTrimmed, protocol.AdvisoryTrimmedEntry{
 			File:   f.File,
-			Line:   max(max(0, f.StartLine), 0),
+			Line:   max(0, f.StartLine),
 			Title:  f.Title,
 			Reason: "advisory_session_cap",
 		})
@@ -64,7 +64,7 @@ func sumStage2ADropped(entries []protocol.Stage2ADroppedEntry) int {
 	return total
 }
 
-//nolint:gocognit,gocyclo // explicit per-terminal-category diagnostics aggregation
+//nolint:gocognit // explicit per-terminal-category diagnostics aggregation
 func collectStage2BDiagnostics(d *protocol.StageDiagnostics, batches []falsifierBatchResult) {
 	for bi := range batches {
 		batch := &batches[bi]
@@ -121,9 +121,10 @@ func collectStage2BDiagnostics(d *protocol.StageDiagnostics, batches []falsifier
 			cl := &batch.Clusters[i]
 			cid := cl.ID
 			candidates := len(cl.Findings)
+			ref, isRefuted := refuted[cid]
+			sup, isSuppressed := suppressed[cid]
 			switch {
-			case func() bool { _, ok := refuted[cid]; return ok }():
-				ref := refuted[cid]
+			case isRefuted:
 				reason := "refuted_no_mechanism"
 				guardRef := ""
 				if ref.Basis != protocol.RefutationBasisNoMechanism {
@@ -137,8 +138,7 @@ func collectStage2BDiagnostics(d *protocol.StageDiagnostics, batches []falsifier
 				d.Stage2BRefutedCandidates += candidates
 			case mergedSources[cid]:
 				// accounted for in Stage2BMerged entries above.
-			case func() bool { _, ok := suppressed[cid]; return ok }():
-				sup := suppressed[cid]
+			case isSuppressed:
 				file := cl.File
 				line := cl.StartLine
 				if strings.TrimSpace(sup.File) != "" {
@@ -155,12 +155,6 @@ func collectStage2BDiagnostics(d *protocol.StageDiagnostics, batches []falsifier
 			case keptAnchors[cid]:
 				d.Stage2BKeptClusters++
 				d.Stage2BKeptCandidates += candidates
-			default:
-				// Should be impossible after coverage validation; keep counts closed by treating unknown as kept only if it produced findings.
-				if keptAnchors[cid] {
-					d.Stage2BKeptClusters++
-					d.Stage2BKeptCandidates += candidates
-				}
 			}
 		}
 	}

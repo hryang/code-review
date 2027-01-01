@@ -129,7 +129,7 @@ func buildSpecContractPrompt(plan *ChangePlan) string {
 	b.WriteString("Check cross-LCU Spec completeness and contract mismatches across the entire change set.\n")
 	b.WriteString("Flag ONLY concrete missing requirements, behavioral mismatches, or out-of-scope additions backed by verbatim Spec excerpts. Output {\"findings\":[]} if aligned.\n")
 	b.WriteString("Every finding MUST include a non-empty failure_scenario (<=300 bytes) and a summary containing Fix: with the concrete root-cause fix scope (<=750 bytes, Fix: tail <=300 bytes).\n")
-	b.WriteString("Respond with ONLY a valid JSON object matching HunterOutputSchema (MaxTurns=3).\n\n")
+	fmt.Fprintf(&b, "Respond with ONLY a valid JSON object matching HunterOutputSchema (MaxTurns=%d).\n\n", specContractMaxTurns)
 	b.WriteString(plan.GlobalChangeMap)
 	if strings.TrimSpace(plan.GlobalSpecBlock) != "" {
 		b.WriteString("\n")

@@ -282,8 +282,8 @@ type RunRequest struct {
 在保留零写仓 `TreeSHA` 快照、`*os.Root` 仓外状态隔离、薄 CLI Runtime 与沙箱实证底座的前提下，`cr v2`（详见 [ADR-0015](./adr/0015-clean-slate-v2-compile-hunt-falsify-prove-pipeline.md) 与 [Spec 24](./specs/24-cr-v2-typed-compile-hunt-falsify-prove-engine/spec.md)）以四阶段强类型 JSON 流水线彻底替代 v1 的 7 路 Markdown 透镜与正则预提取架构：
 
 - **Stage 0（`Compile`）**：剥离 Lockfile/生成码噪音，使用纯 Go 多语言词法作用域提取构建逻辑变更单元（LCU），显式标注改动 hunk 与未改 `R0/R1` 参考边界，注入目录级 `AGENTS.override.md > AGENTS.md > CLAUDE.md`、匹配 `Precedents`、`<global_change_map>` 与有界静态诊断。
-- **Stage 1（`Hunt`）**：单一正交强类型猎手融合 Codex 增量因果律、四平面 `[P1..P4]` 架构证伪与单遍负向停机契约，直出 `HunterOutputSchema` JSON；支持 `--tier base` 与跨家族并发 `--tier plus`，多 LCU 且存在规格文档时单跑 `1` 次全局 `spec_contract` 对齐。
-- **Stage 2（`Falsify`）**：`0` 候选 `0` Token 短路 `APPROVED`；`>= 1` 候选经 Go 零 Token 行号、`on_diff` 因果与原子 `exemption` 抑制后，交由举证倒置的敌对证伪器（`MaxTurns = 4` 只读工具）过滤误报并合并跨家族候选。
+- **Stage 1（`Hunt`，Spec 26 起由 §十 精化）**：单一正交强类型猎手融合 Codex 增量因果律、四平面 `[P1..P4]` 架构证伪；Spec 24 历史的单遍负向停机契约已改为同上下文五视角（Angles A–E）与自适应轮次（`min(10, max(5, 4 + len(Files)))`），直出 `HunterOutputSchema` JSON；支持 `--tier base` 与跨家族并发 `--tier plus`，多 LCU 且存在规格文档时单跑 `1` 次全局 `spec_contract` 对齐。
+- **Stage 2（`Falsify`，Spec 26 起由 §十 精化）**：`0` 候选 `0` Token 短路 `APPROVED`；`>= 1` 候选经 Go 零 Token 行号、`on_diff` 因果与原子 `exemption` 抑制后，交由三态举证倒置证伪器（`CONFIRMED`/`PLAUSIBLE`/`REFUTED`、6 行聚类、闭合覆盖、合并 target 唯一，`MaxTurns = 4` 只读工具）过滤误报并净化跨家族候选。
 - **Stage 3（`Prove`）与 `cr bench`**：保留 `/tmp/cr-verify-*` 包级实跑验证与紧凑 Round 2..N 裁决，并新增 `cr bench` 直接对接 Validation Bench 导出标准 `review.json`。
 
 ## 九、Validation Bench 防泄漏套件与预算熔断（ADR-0016 / Spec 25）

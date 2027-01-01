@@ -202,7 +202,7 @@ case "$prompt" in
     printf '%s\n' '{"is_error":false,"result":"{\"findings\":[]}","usage":{"input_tokens":5,"output_tokens":3}}'
     ;;
   *"<cr_falsifier"*|*"<cr_reply_verifier"*)
-    printf '%s\n' '{"session_id":"eval-lead-1","is_error":false,"result":"{\"new_findings\":[],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":10,"output_tokens":5}}'
+    printf '%s\n' '{"session_id":"eval-lead-1","is_error":false,"result":"{\"new_findings\":[],\"refutations\":[],\"merges\":[],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":10,"output_tokens":5}}'
     ;;
   *)
     case "$*" in

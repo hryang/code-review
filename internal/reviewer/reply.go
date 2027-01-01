@@ -51,7 +51,7 @@ func (o *Orchestrator) runReplyStage(
 		JSONSchema:   LeadRound2JSONSchema,
 		Model:        model,
 		Effort:       protocol.ReasoningEffortHigh,
-		MaxTurns:     falsifierMaxTurns,
+		MaxTurns:     leadRound2MaxTurns,
 		DisableTools: false,
 		ResumeToken:  req.ResumeToken,
 		Ephemeral:    !cfg.Session.KeepRunnerSessions,
@@ -190,7 +190,7 @@ func buildReplyPrompt(req *protocol.ReplyRoundRequest, verifyOut *ReplyVerificat
 	b.WriteString("1. Mark fixed ONLY when the root cause in code is resolved AND required verification passed.\n")
 	b.WriteString("2. Accept rebut ONLY when backed by concrete code, Spec, or unchanged ADR evidence. Reject hollow rebuttals.\n")
 	b.WriteString("3. Emit delta_new_findings ONLY for defects introduced by <delta_diff> (or direct downstream breakage).\n")
-	fmt.Fprintf(&b, "4. Turn budget: MaxTurns=%d. Respond with ONLY valid JSON matching LeadRound2JSONSchema.\n", falsifierMaxTurns)
+	fmt.Fprintf(&b, "4. Turn budget: MaxTurns=%d. Respond with ONLY valid JSON matching LeadRound2JSONSchema.\n", leadRound2MaxTurns)
 
 	b.WriteString("\n<active_findings>\n")
 	for i := range req.Findings {

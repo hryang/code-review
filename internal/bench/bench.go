@@ -152,7 +152,11 @@ func formatCommentBody(f *protocol.Finding) string {
 	}
 	fixPart := ""
 	if hasFix {
-		fixPart = fixLabel + fixTail
+		if fixTail == "" {
+			fixPart = strings.TrimSuffix(fixLabel, " ")
+		} else {
+			fixPart = fixLabel + fixTail
+		}
 	}
 
 	base := joinCommentBlocks(titleBlock, scenarioPart, fixPart)

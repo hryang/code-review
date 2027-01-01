@@ -55,3 +55,11 @@ _Avoid_: Offline Mode, No-Network Flag
 **Budget Reservation Ledger**:
 并发评测调度中在派发前预留每 PR 保守额度、结算时以实测成本记账并在超预留时停机的预算账本。
 _Avoid_: Cost Cap, Token Quota
+
+**Tri-state Falsification**:
+**Lead Reviewer** 对输入候选簇给出的三种终态裁决：`confirmed`（触发链可达，保留）、`plausible`（无守卫机制真实存在但触发依赖运行期条件，保留）与 `refuted`（引用可验证源码守卫、类型保证或未改 ADR/Spec 权衡后丢弃）。
+_Avoid_: Binary Killed/Kept, 二元证伪
+
+**Stage Diagnostics**:
+`cr v2` 零 Token 采集的 Stage 1/2a/2b 与 Advisory 裁剪计数、明细与闭合轨迹，供 `cr bench suite --out` 落盘为有界的 `stage_diagnostics.json`。
+_Avoid_: Funnel Log, 调试日志

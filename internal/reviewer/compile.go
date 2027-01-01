@@ -167,7 +167,7 @@ func CompileChangePlan(
 
 	compiler := ctxpack.NewCompiler(plan.TreeFS)
 	plan.HeavyLCUs = packLCUs(LCUHeavy, heavySlices, budget, compiler, plan)
-	lightBudget := lcuBudget{HardBytes: min(budget.HardBytes, 48*kib), MaxFiles: max(12, budget.MaxFiles)}
+	lightBudget := lcuBudget{HardBytes: min(budget.HardBytes, 48*kib), MaxFiles: legacyLightMaxFiles(cfg.Models.Heavy.Model, &cfg.Session)}
 	plan.LightLCUs = packLCUs(LCULight, lightSlices, lightBudget, compiler, plan)
 	return plan, nil
 }
@@ -241,6 +241,68 @@ func isLightOnlyPath(norm string) bool {
 	return false
 }
 
+func legacyLightMaxFiles(model string, sess *config.SessionConfig) int {
+	window := runner.ResolveModelContextWindow("", model)
+	legacy := 6
+	switch {
+	case window >= window200K:
+		legacy = 18
+	case window >= window128K:
+		legacy = 10
+	}
+	if sess != nil && sess.ShardMaxFiles > 0 && sess.ShardMaxFiles != config.DefaultShardMaxFiles && sess.ShardMaxFiles < legacy {
+		legacy = sess.ShardMaxFiles
+	}
+	return max(12, legacy)
+}
+
+func balancedHeavyGroups(ordered []diffpack.FileSlice, budget lcuBudget) ([][]diffpack.FileSlice, bool) {
+	n := len(ordered)
+	if n < 10 || n > 15 {
+		return nil, false
+	}
+	effs := make([]int, n)
+	total := 0
+	for i := range ordered {
+		effs[i] = diffpack.EffectivePromptBytes(ordered[i].RawPatch)
+		total += effs[i]
+	}
+	if total > 2*budget.HardBytes {
+		return nil, false
+	}
+	prefix := make([]int, n+1)
+	for i := range effs {
+		prefix[i+1] = prefix[i] + effs[i]
+	}
+	lo := max(1, n-budget.MaxFiles)
+	hi := min(n-1, budget.MaxFiles)
+	bestK := -1
+	bestDiff := n + 1
+	for k := lo; k <= hi; k++ {
+		leftBytes := prefix[k]
+		rightBytes := total - leftBytes
+		if leftBytes > budget.HardBytes || rightBytes > budget.HardBytes {
+			continue
+		}
+		diff := absInt(2*k - n)
+		if diff < bestDiff || (diff == bestDiff && (bestK < 0 || k < bestK)) {
+			bestDiff = diff
+			bestK = k
+		}
+	}
+	if bestK < 0 {
+		return nil, false
+	}
+	return [][]diffpack.FileSlice{ordered[:bestK], ordered[bestK:]}, true
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 func packLCUs(
 	kind LCUKind,
 	slicesList []diffpack.FileSlice,
@@ -261,21 +323,26 @@ func packLCUs(
 	})
 
 	var groups [][]diffpack.FileSlice
-	var cur []diffpack.FileSlice
-	curBytes := 0
-	for i := range ordered {
-		sl := ordered[i]
-		eff := diffpack.EffectivePromptBytes(sl.RawPatch)
-		if len(cur) > 0 && (len(cur) >= budget.MaxFiles || curBytes+eff > budget.HardBytes) {
-			groups = append(groups, cur)
-			cur = nil
-			curBytes = 0
-		}
-		cur = append(cur, sl)
-		curBytes += eff
+	if kind == LCUHeavy {
+		groups, _ = balancedHeavyGroups(ordered, budget)
 	}
-	if len(cur) > 0 {
-		groups = append(groups, cur)
+	if groups == nil {
+		var cur []diffpack.FileSlice
+		curBytes := 0
+		for i := range ordered {
+			sl := ordered[i]
+			eff := diffpack.EffectivePromptBytes(sl.RawPatch)
+			if len(cur) > 0 && (len(cur) >= budget.MaxFiles || curBytes+eff > budget.HardBytes) {
+				groups = append(groups, cur)
+				cur = nil
+				curBytes = 0
+			}
+			cur = append(cur, sl)
+			curBytes += eff
+		}
+		if len(cur) > 0 {
+			groups = append(groups, cur)
+		}
 	}
 
 	units := make([]LogicalChangeUnit, 0, len(groups))

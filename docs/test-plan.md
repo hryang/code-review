@@ -129,7 +129,7 @@
 
 ### 2. Spec 26 洁净室「诱饵 + 目标」双锚点同构探针矩阵（[Spec 26](./specs/26-state-lifecycle-contract-tracing-and-three-state-falsification/spec.md) / [ADR-0017](./adr/0017-in-context-lifecycle-angles-and-three-state-refutation.md)）
 
-严禁拷贝 Validation Bench 真实 PR 源码、ground-truth 原文或 canary 字符串；针对已登记的 `24` 例可追溯漏检（`6` P1 + `18` P2；原始复盘 `26` 例中另 `2` 个 P2 因无 issue ID 明确跳过，覆盖口径统一按 24/24）在同一函数或紧耦合模块内同时植入表层 `Decoy #1` 与深层状态/契约 `Target #2`，`must_catch` 要求全部锚点同时命中并通过 `required_keywords`（同 Finding AND）校验根因/上游 `Fix:` 闭环与 `failure_scenario` 检索面（以下 6 项为待建探针路径，均 `requires_exec_probe: false` 且无 `adversarial_rounds`）：
+严禁拷贝 Validation Bench 真实 PR 源码、ground-truth 原文或 canary 字符串；针对已登记的 `24` 例可追溯漏检（`6` P1 + `18` P2；原始复盘 `26` 例中另 `2` 个 P2 因无 issue ID 明确跳过，覆盖口径统一按 24/24）在同一函数或紧耦合模块内同时植入表层 `Decoy #1` 与深层状态/契约 `Target #2`，`must_catch` 要求全部锚点同时命中并通过 `required_keywords`（同 Finding AND）校验根因/上游 `Fix:` 闭环与 `failure_scenario` 检索面（以下 6 项探针路径均已落地并通过离线 33 条套件，均 `requires_exec_probe: false` 且无 `adversarial_rounds`）：
 
 - `testdata/eval/pos-08-durability-early-return-and-exception-close.yaml`（Go：WAL 异常跳过清理 `Decoy` + 滚段后长度相等 early-return 漏 fsync 与缓存/API 回收缺失 `Target`）
 - `testdata/eval/pos-09-upstream-stale-aggregation-and-fix-closure.yaml`（Go：下游覆盖错 key `Decoy` + 上游聚合旧内存值闭环、`overhead` 重复计入、不可行 resize 丢默认值与部分 status 丢失 `Target`）
