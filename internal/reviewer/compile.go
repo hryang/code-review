@@ -104,7 +104,7 @@ func resolveHeavyBudget(model string, sess *config.SessionConfig) lcuBudget {
 	b := lcuBudget{HardBytes: 32 * kib, MaxFiles: 6}
 	switch {
 	case window >= window200K:
-		b = lcuBudget{HardBytes: 88 * kib, MaxFiles: 18}
+		b = lcuBudget{HardBytes: 64 * kib, MaxFiles: 8}
 	case window >= window128K:
 		b = lcuBudget{HardBytes: 64 * kib, MaxFiles: 10}
 	}

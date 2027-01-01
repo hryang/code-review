@@ -24,7 +24,7 @@ func TestEvalCLIDefaultDirSubsetLearnBaselineAndExitCodes(t *testing.T) {
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"hunter", "spec_contract", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{
-				Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"standards","priority":1,"confidence":0.9,"file":"internal/api/invoices.go","start_line":3,"end_line":7,"title":"Direct internal/store import","summary":"Route through internal/service","evidence":"internal/api/invoices.go:3","rule_or_spec_ref":"","verification_level":"none"}]}`)},
+				Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"standards","priority":1,"confidence":0.9,"file":"internal/api/invoices.go","start_line":3,"end_line":7,"title":"Direct internal/store import","summary":"Route through internal/service Fix: route API handlers through internal/service","failure_scenario":"handler imports internal/store directly bypassing service authorization","evidence":"internal/api/invoices.go:3","rule_or_spec_ref":"","verification_level":"none"}]}`)},
 			})
 		}
 		if c.ID == "learn-01-architecture-layering-and-noise" {
@@ -38,12 +38,12 @@ func TestEvalCLIDefaultDirSubsetLearnBaselineAndExitCodes(t *testing.T) {
 			case "with_learn":
 				sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 					Result: protocol.RunResult{
-						JSON: []byte(`{"new_findings":[{"lenses":["standards"],"severity":"blocking","file":"internal/api/invoices.go","start_line":3,"end_line":7,"title":"Direct internal/store import breaks layering","summary":"Route through internal/service","evidence":"internal/api/invoices.go:3 import store","rule_or_spec_ref":"api-layering-via-service","requires_verification":false}],"suppressed_by_precedent":[]}`),
+						JSON: []byte(`{"new_findings":[{"lenses":["standards"],"severity":"blocking","file":"internal/api/invoices.go","start_line":3,"end_line":7,"title":"Direct internal/store import breaks layering","summary":"Route through internal/service Fix: route API handlers through internal/service","failure_scenario":"handler imports internal/store directly bypassing service authorization","verdict":"confirmed","impact":"correctness","source_cluster_ids":["C-001"],"evidence":"internal/api/invoices.go:3 import store","rule_or_spec_ref":"api-layering-via-service","requires_verification":false,"verification_level":"none"}],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`),
 					},
 				})
 			default:
 				sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-					Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+					Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[{"cluster_id":"C-001","file":"internal/api/invoices.go","start_line":3,"end_line":7,"title":"Direct internal/store import","reason":"no concrete layering defect","basis":"no_mechanism","guard_ref":""}],"merges":[],"suppressed_by_precedent":[]}`)},
 				})
 			}
 		}
@@ -83,7 +83,7 @@ func TestEvalCLIDefaultDirSubsetLearnBaselineAndExitCodes(t *testing.T) {
 			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)}})
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 		})
 		return sr
 	}

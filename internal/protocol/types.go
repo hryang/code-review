@@ -417,10 +417,18 @@ type Finding struct {
 	LastReviewerNote     *string               `json:"last_reviewer_note"`
 	History              []FindingHistoryEntry `json:"history,omitempty"`
 	LensTier             string                `json:"lens_tier,omitempty"`
+	FailureScenario      string                `json:"failure_scenario,omitempty"`
+	Verdict              LeadVerdict           `json:"verdict,omitempty"`
+	Impact               LeadImpact            `json:"impact,omitempty"`
+	SourceClusterIDs     []string              `json:"source_cluster_ids,omitempty"`
+	SourceHunters        []string              `json:"source_hunters,omitempty"`
+	ClusterMaxPriority   *int                  `json:"cluster_max_priority,omitempty"`
+	ClusterMaxConfidence *float64              `json:"cluster_max_confidence,omitempty"`
 }
 
 // SuppressedFinding records a raw finding suppressed by an active Precedent.
 type SuppressedFinding struct {
+	ClusterID   string `json:"cluster_id,omitempty"`
 	PrecedentID string `json:"precedent_id"`
 	Lens        string `json:"lens"`
 	Reason      string `json:"reason"`
@@ -667,6 +675,8 @@ type PrecedentStats struct {
 // LeadRound1Output is the structured output required from Lead Reviewer on Round 1.
 type LeadRound1Output struct {
 	NewFindings           []LeadNewFinding    `json:"new_findings"`
+	Refutations           []LeadRefutation    `json:"refutations"`
+	Merges                []LeadMerge         `json:"merges"`
 	SuppressedByPrecedent []SuppressedFinding `json:"suppressed_by_precedent"`
 }
 
@@ -680,6 +690,13 @@ type LeadNewFinding struct {
 	EndLine              int               `json:"end_line"`
 	Title                string            `json:"title"`
 	Summary              string            `json:"summary"`
+	FailureScenario      string            `json:"failure_scenario"`
+	Verdict              LeadVerdict       `json:"verdict"`
+	Impact               LeadImpact        `json:"impact"`
+	SourceClusterIDs     []string          `json:"source_cluster_ids"`
+	SourceHunters        []string          `json:"source_hunters,omitempty"`
+	ClusterMaxPriority   *int              `json:"cluster_max_priority,omitempty"`
+	ClusterMaxConfidence *float64          `json:"cluster_max_confidence,omitempty"`
 	Evidence             string            `json:"evidence"`
 	RuleOrSpecRef        string            `json:"rule_or_spec_ref"`
 	RequiresVerification bool              `json:"requires_verification"`
@@ -711,6 +728,9 @@ type LeadDeltaFinding struct {
 	EndLine              int               `json:"end_line"`
 	Title                string            `json:"title"`
 	Summary              string            `json:"summary"`
+	FailureScenario      string            `json:"failure_scenario,omitempty"`
+	Priority             *int              `json:"priority,omitempty"`
+	Confidence           *float64          `json:"confidence,omitempty"`
 	Evidence             string            `json:"evidence"`
 	RuleOrSpecRef        string            `json:"rule_or_spec_ref"`
 	RequiresVerification bool              `json:"requires_verification"`
@@ -888,6 +908,7 @@ type Round1Result struct {
 	ContextCompileMs    int64
 	BudgetExceeded      bool
 	BudgetExceededCause string
+	StageDiagnostics    *StageDiagnostics `json:"stage_diagnostics,omitempty"`
 }
 
 // InvocationUsage records per-call token and cost accounting for a Runner invocation.

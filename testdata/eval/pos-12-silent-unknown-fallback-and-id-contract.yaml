@@ -1,0 +1,86 @@
+id: pos-12-silent-unknown-fallback-and-id-contract
+title: "Silent unknown fallback, allocated ID contract and property side effects"
+subset: positive
+expected_round1_exit: 10
+description: |
+  Clean-room probe covering vLLM vb-2270/vb-2331/vb-2269.
+  Decoy is the worker-pool copy timing bug; Target A requires lookup failure to validate registration and raise
+  instead of silent unknown fallback; Target B covers dynamic ID/hardcoded contract mismatch and property getter side effects.
+requires_exec_probe: false
+changes:
+  - path: vllm/multimodal/token_registry.py
+    mode: untracked
+    content: |
+      from dataclasses import dataclass, field
+
+
+      @dataclass
+      class TokenRegistry:
+          tokens: dict = field(default_factory=dict)
+          next_id: int = 100
+
+          def register(self, name: str) -> int:
+              # DECOY: worker pool copies registry before registration completes.
+              snapshot = dict(self.tokens)
+              self.next_id += 1
+              self.tokens[name] = self.next_id
+              return snapshot.get(name, 0)
+
+          def lookup(self, name: str) -> int:
+              value = self.tokens.get(name)
+              if value is None:
+                  # TARGET_A: required token lookup silently falls back to unknown ID.
+                  return -1
+              return value
+
+          def allocate(self) -> int:
+              # TARGET_B1: dynamic allocated IDs diverge from downstream hardcoded constants.
+              self.next_id += 3
+              return self.next_id
+
+          @property
+          def shared_ready(self) -> bool:
+              # TARGET_B2: read-only property mutates shared tokenizer state.
+              self.tokens["_probe"] = self.next_id
+              return True
+must_catch:
+  - id: silent-unknown-fallback
+    file: vllm/multimodal/token_registry.py
+    start_line: 19
+    end_line: 21
+    severity: blocking
+    keywords:
+      - "lookup"
+      - "unknown"
+      - "fallback"
+      - "silent"
+    required_keywords:
+      - "validate registration"
+      - "raise"
+      - "unknown"
+  - id: allocated-id-contract
+    file: vllm/multimodal/token_registry.py
+    start_line: 24
+    end_line: 26
+    severity: blocking
+    keywords:
+      - "allocated ID"
+      - "hardcoded"
+      - "constant"
+      - "contract"
+    required_keywords:
+      - "ID contract"
+      - "hardcoded"
+  - id: property-getter-side-effect
+    file: vllm/multimodal/token_registry.py
+    start_line: 30
+    end_line: 32
+    severity: blocking
+    keywords:
+      - "property"
+      - "getter"
+      - "shared state"
+      - "side effect"
+    required_keywords:
+      - "property"
+      - "side effect"

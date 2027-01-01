@@ -190,7 +190,7 @@ func buildReplyPrompt(req *protocol.ReplyRoundRequest, verifyOut *ReplyVerificat
 	b.WriteString("1. Mark fixed ONLY when the root cause in code is resolved AND required verification passed.\n")
 	b.WriteString("2. Accept rebut ONLY when backed by concrete code, Spec, or unchanged ADR evidence. Reject hollow rebuttals.\n")
 	b.WriteString("3. Emit delta_new_findings ONLY for defects introduced by <delta_diff> (or direct downstream breakage).\n")
-	b.WriteString("4. Respond with ONLY valid JSON matching LeadRound2JSONSchema.\n")
+	fmt.Fprintf(&b, "4. Turn budget: MaxTurns=%d. Respond with ONLY valid JSON matching LeadRound2JSONSchema.\n", falsifierMaxTurns)
 
 	b.WriteString("\n<active_findings>\n")
 	for i := range req.Findings {
@@ -399,6 +399,9 @@ func normalizeLeadDeltaFinding(df *protocol.LeadDeltaFinding) protocol.LeadDelta
 	out.File = normalizeRepoPath(out.File)
 	out.Title = normalizeLeadFindingTitle(out.Title)
 	out.Summary = normalizeLeadFindingSummary(out.Summary)
+	if strings.TrimSpace(out.FailureScenario) != "" {
+		out.FailureScenario = normalizeFailureScenario(out.FailureScenario)
+	}
 	if out.StartLine <= 0 && out.EndLine > 0 {
 		out.StartLine = out.EndLine
 	}
@@ -410,7 +413,7 @@ func normalizeLeadDeltaFinding(df *protocol.LeadDeltaFinding) protocol.LeadDelta
 	}
 	out.VerificationLevel, out.RequiresVerification = protocol.NormalizeVerification(out.VerificationLevel, out.RequiresVerification)
 	if len(out.Lenses) == 0 {
-		out.Lenses = []string{"correctness"}
+		out.Lenses = []string{lensIDCorrectness}
 	}
 	return out
 }

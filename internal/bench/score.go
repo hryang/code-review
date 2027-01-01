@@ -12,9 +12,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/hryang/code-review/internal/diffpack"
 	"github.com/hryang/code-review/internal/pricing"
 	"github.com/hryang/code-review/internal/procgroup"
 	"github.com/hryang/code-review/internal/protocol"
@@ -73,6 +75,33 @@ type pairConfidence struct {
 	IssueIndex   int     `json:"issue_index"`
 	CommentIndex int     `json:"comment_index"`
 	Confidence   float64 `json:"confidence"`
+}
+
+// PairScoresSource identifies how grading.json pair_scores / issue_best_matches were derived.
+type PairScoresSource string
+
+const (
+	// PairScoresSourceBuiltin means the built-in matcher produced a full pair matrix.
+	PairScoresSourceBuiltin PairScoresSource = "builtin"
+	// PairScoresSourceExternalBestOnly means external grader provided per-issue best confidence/comment.
+	PairScoresSourceExternalBestOnly PairScoresSource = "external_best_only"
+	// PairScoresSourceExternalUnavailable means external grader omitted confidence/matchedComment.
+	PairScoresSourceExternalUnavailable PairScoresSource = "external_unavailable"
+)
+
+// PairScore is one persisted (issue_index, comment_index, confidence) triple.
+type PairScore struct {
+	IssueIndex   int     `json:"issue_index"`
+	CommentIndex int     `json:"comment_index"`
+	Confidence   float64 `json:"confidence"`
+}
+
+// IssueBestMatch is the per-ground-truth-issue argmax match persisted in grading.json.
+type IssueBestMatch struct {
+	IssueID          string   `json:"issue_id"`
+	BestCommentIndex *int     `json:"best_comment_index"`
+	BestConfidence   *float64 `json:"best_confidence"`
+	Matched          bool     `json:"matched"`
 }
 
 type pairWire struct {
@@ -151,6 +180,9 @@ type GradeOutcome struct {
 	GraderCostKnown    bool
 	GraderCostAccuracy protocol.CostAccuracy
 	GraderMissingCalls int
+	PairScoresSource   PairScoresSource
+	PairScores         []PairScore
+	IssueBestMatches   []IssueBestMatch
 }
 
 func issueCounts(issues []Issue) (p0, p1, p2 int) {
@@ -308,7 +340,15 @@ func (g *gradingAccumulator) add(res protocol.RunResult, runnerName, model strin
 func matchPairs(issues []Issue, comments []Comment, pairs []pairConfidence) (GradeOutcome, error) {
 	if len(comments) == 0 {
 		p0, p1, p2 := issueCounts(issues)
-		return GradeOutcome{IssuesP0: p0, IssuesP1: p1, IssuesP2: p2, Unmatched: []UnmatchedComment{}, MatchedIssueIDs: []string{}}, nil
+		matches := make([]IssueBestMatch, 0, len(issues))
+		for i := range issues {
+			matches = append(matches, IssueBestMatch{IssueID: issues[i].IssueID, Matched: false})
+		}
+		return GradeOutcome{
+			IssuesP0: p0, IssuesP1: p1, IssuesP2: p2,
+			Unmatched: []UnmatchedComment{}, MatchedIssueIDs: []string{},
+			PairScores: []PairScore{}, IssueBestMatches: matches,
+		}, nil
 	}
 	if len(issues) == 0 {
 		unmatched := make([]UnmatchedComment, 0, len(comments))
@@ -316,7 +356,10 @@ func matchPairs(issues []Issue, comments []Comment, pairs []pairConfidence) (Gra
 			c := comments[i]
 			unmatched = append(unmatched, UnmatchedComment{FilePath: c.FilePath, Line: effectiveCommentLine(c), Severity: c.Severity, Body: c.Body})
 		}
-		return GradeOutcome{Unmatched: unmatched, MatchedIssueIDs: []string{}}, nil
+		return GradeOutcome{
+			Unmatched: unmatched, MatchedIssueIDs: []string{},
+			PairScores: []PairScore{}, IssueBestMatches: []IssueBestMatch{},
+		}, nil
 	}
 	expected := len(issues) * len(comments)
 	if len(pairs) != expected {
@@ -337,24 +380,42 @@ func matchPairs(issues []Issue, comments []Comment, pairs []pairConfidence) (Gra
 		}
 		seen[key] = true
 	}
-	best := make(map[int]pairConfidence)
-	for i := range pairs {
-		p := pairs[i]
-		if p.Confidence < graderMatchThreshold {
-			continue
+	sortedPairs := slices.Clone(pairs)
+	slices.SortFunc(sortedPairs, func(a, b pairConfidence) int {
+		if a.IssueIndex != b.IssueIndex {
+			return a.IssueIndex - b.IssueIndex
 		}
-		existing, ok := best[p.IssueIndex]
+		return a.CommentIndex - b.CommentIndex
+	})
+	out := GradeOutcome{
+		IssuesP0: 0, IssuesP1: 0, IssuesP2: 0,
+		PairScores:       make([]PairScore, 0, len(sortedPairs)),
+		IssueBestMatches: make([]IssueBestMatch, 0, len(issues)),
+	}
+	out.IssuesP0, out.IssuesP1, out.IssuesP2 = issueCounts(issues)
+	// Argmax over ALL pairs (must preserve below-threshold values such as 0.55; ties pick smallest comment index).
+	bestAll := make(map[int]pairConfidence, len(issues))
+	for i := range sortedPairs {
+		p := sortedPairs[i]
+		out.PairScores = append(out.PairScores, PairScore(p))
+		existing, ok := bestAll[p.IssueIndex]
 		if !ok || p.Confidence > existing.Confidence || (p.Confidence == existing.Confidence && p.CommentIndex < existing.CommentIndex) {
-			best[p.IssueIndex] = p
+			bestAll[p.IssueIndex] = p
 		}
 	}
-	out := GradeOutcome{IssuesP0: 0, IssuesP1: 0, IssuesP2: 0}
-	out.IssuesP0, out.IssuesP1, out.IssuesP2 = issueCounts(issues)
 	matchedKeys := map[string]bool{}
 	out.MatchedIssueIDs = []string{}
 	for issueIdx := range issues {
-		match, ok := best[issueIdx]
-		if !ok {
+		entry := IssueBestMatch{IssueID: issues[issueIdx].IssueID}
+		if best, ok := bestAll[issueIdx]; ok {
+			idxCopy := best.CommentIndex
+			confCopy := best.Confidence
+			entry.BestCommentIndex = &idxCopy
+			entry.BestConfidence = &confCopy
+			entry.Matched = best.Confidence >= graderMatchThreshold
+		}
+		out.IssueBestMatches = append(out.IssueBestMatches, entry)
+		if !entry.Matched || entry.BestCommentIndex == nil {
 			continue
 		}
 		out.Found++
@@ -367,7 +428,7 @@ func matchPairs(issues []Issue, comments []Comment, pairs []pairConfidence) (Gra
 			out.FoundP2++
 		}
 		out.MatchedIssueIDs = append(out.MatchedIssueIDs, issues[issueIdx].IssueID)
-		matchedKeys[commentKey(comments[match.CommentIndex])] = true
+		matchedKeys[commentKey(comments[*entry.BestCommentIndex])] = true
 	}
 	out.Unmatched = []UnmatchedComment{}
 	for i := range comments {
@@ -414,6 +475,7 @@ func GradePR(
 	}
 	if len(issues)*len(comments) == 0 {
 		out, _ := matchPairs(issues, comments, nil)
+		out.PairScoresSource = PairScoresSourceBuiltin
 		out.Status = statusCompleted
 		out.GraderCostKnown = true
 		out.GraderCostAccuracy = protocol.CostAccuracyExact
@@ -441,6 +503,7 @@ func GradePR(
 	if err != nil {
 		return GradeOutcome{Status: statusGradingFailed, Error: err.Error(), GraderCostUSD: acc.costUSD, GraderCostKnown: acc.costKnown, GraderMissingCalls: acc.missing}
 	}
+	out.PairScoresSource = PairScoresSourceBuiltin
 	out.Status = statusCompleted
 	out.GraderCostUSD = acc.costUSD
 	out.GraderCostKnown = acc.costKnown
@@ -654,6 +717,19 @@ func (r *externalReward) validate() (GradeOutcome, bool) {
 	return GradeOutcome{}, true
 }
 
+type externalMatchedComment struct {
+	FilePath string `json:"filePath"` //nolint:tagliatelle // official grader JSON uses camelCase
+	Line     int    `json:"line"`
+	Body     string `json:"body"`
+}
+
+type externalIssueResult struct {
+	IssueID        string                  `json:"issueId"` //nolint:tagliatelle // official grader JSON uses camelCase
+	Found          *bool                   `json:"found"`
+	Confidence     *float64                `json:"confidence"`
+	MatchedComment *externalMatchedComment `json:"matchedComment"` //nolint:tagliatelle // official grader JSON uses camelCase
+}
+
 type externalGrading struct {
 	UnmatchedComments *[]struct {
 		FilePath string `json:"filePath"` //nolint:tagliatelle // official grader JSON uses camelCase
@@ -661,10 +737,7 @@ type externalGrading struct {
 		Body     string `json:"body"`
 		Severity string `json:"severity"`
 	} `json:"unmatchedComments"` //nolint:tagliatelle // official grader JSON uses camelCase
-	IssueResults *[]struct {
-		IssueID string `json:"issueId"` //nolint:tagliatelle // official grader JSON uses camelCase
-		Found   *bool  `json:"found"`
-	} `json:"issueResults"` //nolint:tagliatelle // official grader JSON uses camelCase
+	IssueResults *[]externalIssueResult `json:"issueResults"` //nolint:tagliatelle // official grader JSON uses camelCase
 }
 
 //nolint:gocognit,gocyclo // external grader subprocess and strict output validation
@@ -758,16 +831,72 @@ func gradeExternalGrader(ctx context.Context, issues []Issue, comments []Comment
 		u := (*grading.UnmatchedComments)[i]
 		out.Unmatched = append(out.Unmatched, UnmatchedComment{FilePath: u.FilePath, Line: u.Line, Severity: u.Severity, Body: u.Body})
 	}
+	externalByID := make(map[string]externalIssueResult, len(*grading.IssueResults))
+	source := PairScoresSourceExternalUnavailable
 	for i := range *grading.IssueResults {
 		res := (*grading.IssueResults)[i]
 		if res.IssueID == "" || res.Found == nil {
 			return GradeOutcome{Status: statusGradingFailed, Error: "grading.json issueResults entry missing issueId/found", GraderCostKnown: true}
 		}
+		if _, exists := externalByID[res.IssueID]; !exists {
+			externalByID[res.IssueID] = res
+		}
+		if res.Confidence != nil || res.MatchedComment != nil {
+			source = PairScoresSourceExternalBestOnly
+		}
 		if *res.Found {
 			out.MatchedIssueIDs = append(out.MatchedIssueIDs, res.IssueID)
 		}
 	}
+	out.PairScoresSource = source
+	if len(issues) == 0 || len(comments) == 0 {
+		out.PairScores = []PairScore{}
+	} else {
+		out.PairScores = nil
+	}
+	commentIndexByKey := make(map[string]int, len(comments))
+	for i := range comments {
+		key := externalCommentKey(comments[i].FilePath, effectiveCommentLine(comments[i]), comments[i].Body)
+		if _, exists := commentIndexByKey[key]; !exists {
+			commentIndexByKey[key] = i
+		}
+	}
+	out.IssueBestMatches = make([]IssueBestMatch, 0, len(issues))
+	for i := range issues {
+		out.IssueBestMatches = append(out.IssueBestMatches, externalIssueBestMatch(issues[i].IssueID, externalByID, commentIndexByKey))
+	}
 	return out
+}
+
+func externalIssueBestMatch(issueID string, externalByID map[string]externalIssueResult, commentIndexByKey map[string]int) IssueBestMatch {
+	entry := IssueBestMatch{IssueID: issueID}
+	res, ok := externalByID[issueID]
+	if !ok {
+		return entry
+	}
+	if res.Found != nil {
+		entry.Matched = *res.Found
+	}
+	if res.Confidence != nil {
+		cp := *res.Confidence
+		entry.BestConfidence = &cp
+	}
+	if res.MatchedComment != nil {
+		key := externalCommentKey(res.MatchedComment.FilePath, res.MatchedComment.Line, res.MatchedComment.Body)
+		if idx, found := commentIndexByKey[key]; found {
+			idxCopy := idx
+			entry.BestCommentIndex = &idxCopy
+		}
+	}
+	return entry
+}
+
+func normalizeExternalCommentPath(raw string) string {
+	return diffpack.NormalizeRepoPath(raw)
+}
+
+func externalCommentKey(filePath string, line int, body string) string {
+	return fmt.Sprintf("%s:%d:%s", normalizeExternalCommentPath(filePath), line, body)
 }
 
 func normalizedGraderTurns(turns int) int {

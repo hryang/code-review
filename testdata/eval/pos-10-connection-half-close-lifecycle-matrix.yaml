@@ -1,0 +1,119 @@
+id: pos-10-connection-half-close-lifecycle-matrix
+title: "Connection half-close lifecycle matrix and close-path reconciliation"
+subset: positive
+expected_round1_exit: 10
+description: |
+  Clean-room probe covering Envoy vb-984, vb-2482 and Cilium vb-1941/vb-2442/vb-2443.
+  Decoy is the full-close buffered-data loss; Target A half-close EOF and Target B alternate close path are 14 lines
+  apart (old dist=20 merges them, new dist=6 keeps separate clusters); C1/C2 are <=6-line same-cluster distinct mechanisms
+  that the falsifier must split into separate findings rather than merge.
+requires_exec_probe: false
+changes:
+  - path: src/proxy/stream_tunnel.cc
+    mode: untracked
+    content: |
+      #include <string>
+      #include <vector>
+
+      struct TunnelStream {
+          bool local_half_closed;
+          bool async_filter_done;
+          std::string pending_write;
+      };
+
+      // handleFullClose marks a full close and drops buffered bytes.
+      void handleFullClose(TunnelStream& stream) {
+          // DECOY: full close discards pending_write and reports reset instead of delivering buffered bytes.
+          stream.pending_write.clear();
+      }
+
+      // handleHalfClose returns EOF for an orderly local half-close.
+      void handleHalfClose(TunnelStream& stream) {
+          if (stream.local_half_closed) {
+              // TARGET_A: when this endpoint already half-closed, normal completion must return EOF, not reset.
+              stream.async_filter_done = false;
+              stream.pending_write.clear();
+              return;
+          }
+          stream.pending_write.clear();
+          stream.async_filter_done = true;
+      }
+
+      void flushAsync(TunnelStream& stream);
+
+      // finishAlternativeClose is a second close path that bypasses async filters.
+      void finishAlternativeClose(TunnelStream& stream) {
+          // TARGET_B: alternate close path resets the stream without running the async filter.
+          stream.pending_write.clear();
+          stream.local_half_closed = false;
+      }
+
+      struct AllowRule {
+          std::string cidr;
+          bool active;
+      };
+
+      // reconcileAllowRules updates old allow rules across state transitions.
+      void reconcileAllowRules(std::vector<AllowRule>& rules, bool lockdown, bool firstRetry) {
+          // TARGET_C1: old allow rules survive the first reconciliation transition.
+          if (firstRetry) {
+              rules[0].active = true;
+          }
+          if (lockdown) {
+              // TARGET_C2: old allow rules survive lockdown exit and are not retired promptly.
+              rules[1].active = true;
+          }
+      }
+must_catch:
+  - id: half-close-eof-vs-reset
+    file: src/proxy/stream_tunnel.cc
+    start_line: 19
+    end_line: 22
+    severity: blocking
+    keywords:
+      - "half-close"
+      - "EOF"
+      - "reset"
+      - "local_half_closed"
+    required_keywords:
+      - "half-close"
+      - "EOF"
+  - id: alternate-close-bypasses-filter
+    file: src/proxy/stream_tunnel.cc
+    start_line: 32
+    end_line: 34
+    severity: blocking
+    keywords:
+      - "alternate close"
+      - "async filter"
+      - "bypass"
+      - "pending_write"
+    required_keywords:
+      - "async filter"
+      - "bypass"
+  - id: stale-allow-first-reconcile
+    file: src/proxy/stream_tunnel.cc
+    start_line: 44
+    end_line: 46
+    severity: blocking
+    keywords:
+      - "old allow"
+      - "reconcile"
+      - "first retry"
+      - "transition"
+    required_keywords:
+      - "allow rule"
+      - "reconcile"
+  - id: stale-allow-lockdown-exit
+    file: src/proxy/stream_tunnel.cc
+    start_line: 49
+    end_line: 51
+    severity: blocking
+    keywords:
+      - "lockdown"
+      - "allow rule"
+      - "retire"
+      - "exit"
+    required_keywords:
+      - "lockdown"
+      - "allow rule"

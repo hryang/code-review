@@ -19,10 +19,10 @@ func TestCmdV2StartTierPlusToReplyApprovedZeroRepoMutation(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	sr.OnRole("hunter", testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":0,"confidence":0.95,"file":"pkg/calc/calc.go","start_line":4,"end_line":4,"title":"Division by zero when b==1","summary":"b-1 equals 0 when b==1","evidence":"pkg/calc/calc.go:4","rule_or_spec_ref":"","verification_level":"none"}]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":0,"confidence":0.95,"file":"pkg/calc/calc.go","start_line":4,"end_line":4,"title":"Division by zero when b==1","summary":"b-1 equals 0 when b==1 Fix: guard b==0 before dividing","failure_scenario":"b==1 makes b-1 zero and panics on divide","evidence":"pkg/calc/calc.go:4","rule_or_spec_ref":"","verification_level":"none"}]}`)},
 	})
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"pkg/calc/calc.go","start_line":4,"end_line":4,"title":"Division by zero when b==1","summary":"b-1 equals 0 when b==1","evidence":"pkg/calc/calc.go:4","rule_or_spec_ref":"","requires_verification":false,"verification_level":"none"}],"suppressed_by_precedent":[]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"pkg/calc/calc.go","start_line":4,"end_line":4,"title":"Division by zero when b==1","summary":"b-1 equals 0 when b==1 Fix: guard b==0 before dividing","failure_scenario":"b==1 makes b-1 zero and panics on divide","verdict":"confirmed","impact":"crash","source_cluster_ids":["C-001"],"evidence":"pkg/calc/calc.go:4","rule_or_spec_ref":"","requires_verification":false,"verification_level":"none"}],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 	})
 	sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{
 		Result: protocol.RunResult{JSON: []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"fixed","reviewer_note":"guarded zero divisor"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`)},

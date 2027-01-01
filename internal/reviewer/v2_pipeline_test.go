@@ -81,10 +81,10 @@ func TestV2PlusTierDualHunterAndGracefulDegradation(t *testing.T) {
 
 	primary := testutil.NewScriptedRunner()
 	primary.OnRole(roleHunter, testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":0,"confidence":0.95,"file":"pkg/calc/calc.go","start_line":4,"end_line":4,"title":"Division by zero when b == 1","summary":"b-1 is zero when b equals 1","evidence":"pkg/calc/calc.go:4","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":0,"confidence":0.95,"file":"pkg/calc/calc.go","start_line":4,"end_line":4,"title":"Division by zero when b == 1","summary":"b-1 is zero when b equals 1 Fix: guard b == 1 before dividing","failure_scenario":"b==1 makes denominator zero and panics","evidence":"pkg/calc/calc.go:4","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`)},
 	})
 	primary.OnRole(leadRoleName, testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"pkg/calc/calc.go","start_line":4,"end_line":4,"title":"Division by zero when b == 1","summary":"b-1 is zero when b equals 1","evidence":"pkg/calc/calc.go:4","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"suppressed_by_precedent":[]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"pkg/calc/calc.go","start_line":4,"end_line":4,"title":"Division by zero when b == 1","summary":"b-1 is zero when b equals 1 Fix: guard b == 1 before dividing","failure_scenario":"b==1 makes denominator zero and panics","verdict":"confirmed","impact":"crash","source_cluster_ids":["C-001"],"evidence":"pkg/calc/calc.go:4","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 	})
 
 	secondary := testutil.NewScriptedRunner()

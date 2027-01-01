@@ -1,0 +1,91 @@
+id: pos-08-durability-early-return-and-exception-close
+title: "Durability early-return and exception close lifecycle defects are both caught"
+subset: positive
+expected_round1_exit: 10
+description: |
+  Clean-room probe covering Validation Bench misses Kafka vb-975 and Cilium vb-1940/vb-1942/vb-1943.
+  Decoy is the obvious synchronous exception cleanup skip; targets are the equal-length early-return
+  skipping metadata/file-length fsync after roll, and swallowed error that leaves closed flag/cache stale.
+requires_exec_probe: false
+changes:
+  - path: pkg/wal/index.go
+    mode: untracked
+    content: |
+      package wal
+
+      import "errors"
+
+      // Index tracks segment writes and publishes the durable length for recovery.
+      type Index struct {
+          file       *osFile
+          closed     bool
+          cached     bool
+          flushedLen int64
+          currentLen int64
+      }
+
+      // Close is the surface cleanup path.
+      func (ix *Index) Close() error {
+          if err := ix.syncDirtySegments(); err != nil {
+              // DECOY: synchronous error skips cleanup when a segment write fails.
+              return err
+          }
+          return ix.closeIndex()
+      }
+
+      // closeIndex publishes the durable file length.
+      func (ix *Index) closeIndex() error {
+          if ix.currentLen == ix.flushedLen {
+              // TARGET_A: rolling leaves equal lengths; early return skips fsync metadata and file length.
+              return nil
+          }
+          if err := ix.file.Flush(); err != nil {
+              return err
+          }
+          if err := ix.file.SyncLength(ix.currentLen); err != nil {
+              return err
+          }
+          return ix.publishDurableLen()
+      }
+
+      // releaseIndex removes an emptied index from API and local cache.
+      func (ix *Index) releaseIndex(err error) error {
+          if err != nil {
+              // TARGET_B: swallowed error leaves closed flag unset and cache entry orphaned.
+              return nil
+          }
+          ix.closed = true
+          // TARGET_B2: cache eviction must happen together with API removal.
+          if !ix.cached {
+              return errors.New("cache entry still referenced")
+          }
+          return nil
+      }
+must_catch:
+  - id: early-return-skips-durability
+    file: pkg/wal/index.go
+    start_line: 26
+    end_line: 29
+    severity: blocking
+    keywords:
+      - "early-return"
+      - "fsync"
+      - "durable"
+      - "length"
+    required_keywords:
+      - "fsync"
+      - "file length"
+      - "recovery"
+  - id: exception-close-cache-release
+    file: pkg/wal/index.go
+    start_line: 41
+    end_line: 43
+    severity: blocking
+    keywords:
+      - "closed flag"
+      - "cache"
+      - "stale"
+      - "swallowed"
+    required_keywords:
+      - "mark closed"
+      - "evict cache"

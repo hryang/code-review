@@ -20,39 +20,45 @@ import (
 )
 
 const (
-	sessionsDirName        = "sessions"
-	roleHunter             = "hunter"
-	roleSpecContract       = "spec_contract"
-	leadRoleName           = "lead_reviewer"
-	lensIDSpec             = "spec"
-	lensIDVerification     = "verification"
-	statusError            = "error"
-	verificationTestsScope = "tests"
-	pyprojectManifest      = "pyproject.toml"
-	gitlabCIPath           = ".gitlab-ci.yml"
-	kib                    = 1024
-	window200K             = 200000
-	window128K             = 131072
-	window64K              = runner.ContextWindow64K
-	leadMaxTitleRunes      = 80
-	leadMaxSummaryBytes    = 400
-	hunterMaxTurns         = 6
-	falsifierMaxTurns      = 4
-	specContractMaxTurns   = 3
+	sessionsDirName             = "sessions"
+	roleHunter                  = "hunter"
+	roleSpecContract            = "spec_contract"
+	leadRoleName                = "lead_reviewer"
+	lensIDSpec                  = "spec"
+	lensIDVerification          = "verification"
+	statusError                 = "error"
+	verificationTestsScope      = "tests"
+	pyprojectManifest           = "pyproject.toml"
+	gitlabCIPath                = ".gitlab-ci.yml"
+	kib                         = 1024
+	window200K                  = 200000
+	window128K                  = 131072
+	window64K                   = runner.ContextWindow64K
+	leadMaxTitleRunes           = 80
+	leadMaxSummaryBytes         = 750
+	leadMaxFixBytes             = 300
+	leadMaxFailureScenarioBytes = 300
+	lensIDCorrectness           = "correctness"
+	fieldEndLine                = "end_line"
+	fieldFile                   = "file"
+	fieldStartLine              = "start_line"
+	fieldTitle                  = "title"
+	falsifierMaxTurns           = 4
+	specContractMaxTurns        = 3
 )
 
 // LeadRound1JSONSchema enforces strict structured JSON for Stage 2 Falsifier output.
 const LeadRound1JSONSchema = `{
   "type": "object",
   "additionalProperties": false,
-  "required": ["new_findings", "suppressed_by_precedent"],
+  "required": ["new_findings", "refutations", "merges", "suppressed_by_precedent"],
   "properties": {
     "new_findings": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["lenses", "severity", "file", "start_line", "end_line", "title", "summary", "evidence", "rule_or_spec_ref", "requires_verification", "verification_level"],
+        "required": ["lenses", "severity", "file", "start_line", "end_line", "title", "summary", "failure_scenario", "verdict", "impact", "source_cluster_ids", "evidence", "rule_or_spec_ref", "requires_verification", "verification_level"],
         "properties": {
           "lenses": { "type": "array", "items": { "type": "string" } },
           "severity": { "type": "string", "enum": ["blocking", "advisory"] },
@@ -61,10 +67,48 @@ const LeadRound1JSONSchema = `{
           "end_line": { "type": "integer" },
           "title": { "type": "string" },
           "summary": { "type": "string" },
+          "failure_scenario": { "type": "string" },
+          "verdict": { "type": "string", "enum": ["confirmed", "plausible"] },
+          "impact": { "type": "string", "enum": ["crash", "data_loss", "security", "correctness", "maintainability"] },
+          "source_cluster_ids": { "type": "array", "items": { "type": "string" } },
           "evidence": { "type": "string" },
           "rule_or_spec_ref": { "type": "string" },
           "requires_verification": { "type": "boolean" },
           "verification_level": { "type": "string", "enum": ["none", "existing_checks", "new_regression_test"] }
+        }
+      }
+    },
+    "refutations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["cluster_id", "file", "start_line", "end_line", "title", "reason", "basis"],
+        "properties": {
+          "cluster_id": { "type": "string" },
+          "file": { "type": "string" },
+          "start_line": { "type": "integer" },
+          "end_line": { "type": "integer" },
+          "title": { "type": "string" },
+          "reason": { "type": "string" },
+          "basis": { "type": "string", "enum": ["guard_line", "type_guarantee", "adr_quote", "no_mechanism"] },
+          "guard_ref": { "type": "string" }
+        }
+      }
+    },
+    "merges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target_cluster_id", "target_title", "source_cluster_ids", "mechanism_same", "trigger_same", "fix_same"],
+        "properties": {
+          "target_cluster_id": { "type": "string" },
+          "target_title": { "type": "string" },
+          "source_cluster_ids": { "type": "array", "items": { "type": "string" } },
+          "mechanism_same": { "type": "boolean" },
+          "trigger_same": { "type": "boolean" },
+          "fix_same": { "type": "boolean" }
         }
       }
     },
@@ -73,8 +117,9 @@ const LeadRound1JSONSchema = `{
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["precedent_id", "lens", "reason"],
+        "required": ["cluster_id", "precedent_id", "lens", "reason"],
         "properties": {
+          "cluster_id": { "type": "string" },
           "precedent_id": { "type": "string" },
           "lens": { "type": "string" },
           "reason": { "type": "string" },
@@ -131,6 +176,9 @@ const LeadRound2JSONSchema = `{
           "end_line": { "type": "integer" },
           "title": { "type": "string" },
           "summary": { "type": "string" },
+          "failure_scenario": { "type": "string" },
+          "priority": { "type": "integer", "minimum": 0, "maximum": 2 },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
           "evidence": { "type": "string" },
           "rule_or_spec_ref": { "type": "string" },
           "requires_verification": { "type": "boolean" },
@@ -207,8 +255,61 @@ func normalizeLeadFindingTitle(raw string) string {
 	return string(runes[:leadMaxTitleRunes])
 }
 
+func splitSummaryFixParts(raw string) (prefix, tail string, hasFix bool) {
+	collapsed := collapseWhitespace(raw)
+	before, after, ok := strings.CutLast(collapsed, "Fix:")
+	if !ok {
+		return collapsed, "", false
+	}
+	return strings.TrimSpace(before), strings.TrimSpace(after), true
+}
+
+func truncateUTF8WithEllipsis(raw string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(raw) <= maxBytes {
+		return raw
+	}
+	if maxBytes <= 3 {
+		return truncateUTF8Bytes(raw, maxBytes)
+	}
+	return truncateUTF8Bytes(raw, maxBytes-3) + "..."
+}
+
+func normalizeFailureScenario(raw string) string {
+	return truncateUTF8Bytes(collapseWhitespace(raw), leadMaxFailureScenarioBytes)
+}
+
+func summaryHasFixTail(raw string) bool {
+	_, tail, hasFix := splitSummaryFixParts(raw)
+	return hasFix && strings.TrimSpace(tail) != ""
+}
+
 func normalizeLeadFindingSummary(raw string) string {
-	return truncateUTF8Bytes(collapseWhitespace(raw), leadMaxSummaryBytes)
+	collapsed := collapseWhitespace(raw)
+	prefix, tail, hasFix := splitSummaryFixParts(collapsed)
+	if !hasFix {
+		return truncateUTF8Bytes(collapsed, leadMaxSummaryBytes)
+	}
+	if len(tail) > leadMaxFixBytes {
+		tail = truncateUTF8WithEllipsis(tail, leadMaxFixBytes)
+	}
+	fixPart := "Fix: " + tail
+	if strings.TrimSpace(tail) == "" {
+		fixPart = "Fix:"
+	}
+	prefixBudget := leadMaxSummaryBytes - len(fixPart)
+	if prefixBudget > 1 {
+		prefix = truncateUTF8Bytes(prefix, prefixBudget-1)
+	} else {
+		prefix = ""
+	}
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return fixPart
+	}
+	return prefix + " " + fixPart
 }
 
 func extractCleanJSON(raw []byte) []byte {

@@ -137,7 +137,10 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	}
 	result.ResumeToken = falsifyRes.ResumeToken
 	result.Output = falsifyRes.Output
-	result.Output.NewFindings, _ = TrimLeadNewFindingsAdvisories(result.Output.NewFindings, AdvisorySessionCap)
+	preTrimFindings := append([]protocol.LeadNewFinding(nil), falsifyRes.Output.NewFindings...)
+	keptFindings, trimmedAdvisories, _ := TrimLeadNewFindingsAdvisoriesWithTrimmed(result.Output.NewFindings, AdvisorySessionCap)
+	result.Output.NewFindings = keptFindings
+	result.StageDiagnostics = buildStageDiagnostics(&gate, &falsifyRes, preTrimFindings, keptFindings, trimmedAdvisories)
 
 	if req.MaxInputTokens > 0 && req.PriorInputTokens+result.TotalInputTokens > req.MaxInputTokens {
 		result.BudgetExceeded = true

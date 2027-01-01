@@ -89,19 +89,46 @@ func graderCallBudgetFor(graderRunner, graderModel string, turns int) float64 {
 	return callBudgetForRates(quote.Rates, 20000*factor, 2000*factor)
 }
 
-func computeReserveBudgets(cfg *config.Config, _ protocol.ReviewTier, execVerify, builtinGrader, judge bool, graderRunner, graderModel string, structuredTurns int) reserveBudgets {
+func projectedHeavyUnits(changedFiles int) int {
+	if changedFiles <= 0 {
+		return 1
+	}
+	return max(1, (changedFiles+7)/8)
+}
+
+func adaptiveHeavyTurnsForReserve(changedFiles int) int {
+	if changedFiles < 0 {
+		changedFiles = 0
+	}
+	return min(10, max(5, 4+changedFiles))
+}
+
+func adaptiveTurnFactor(adaptiveMaxTurns int) float64 {
+	if adaptiveMaxTurns <= 0 {
+		adaptiveMaxTurns = 6
+	}
+	factor := float64((adaptiveMaxTurns + 5) / 6)
+	if factor < 1 {
+		return 1
+	}
+	return factor
+}
+
+func computeReserveBudgets(cfg *config.Config, _ protocol.ReviewTier, execVerify, builtinGrader, judge bool, graderRunner, graderModel string, structuredTurns, changedFiles int) reserveBudgets {
 	factor := float64(normalizedGraderTurns(structuredTurns))
 	lightQuote := pricing.Resolve(cfg.Models.Light.Runner, cfg.Models.Light.Model, pricing.TierLight, cfg.Models.Light.Pricing)
 	heavyQuote := pricing.Resolve(cfg.Models.Heavy.Runner, cfg.Models.Heavy.Model, pricing.TierHeavy, cfg.Models.Heavy.Pricing)
 	leadQuote := pricing.Resolve(cfg.LeadReviewer.Runner, cfg.LeadReviewer.Model, pricing.TierHeavy, cfg.Models.Heavy.Pricing)
 	lightBudget := callBudgetForRates(lightQuote.Rates, 30000*factor, 2000*factor)
-	heavyBudget := callBudgetForRates(heavyQuote.Rates, 120000, 8000)
+	baseHeavyBudget := callBudgetForRates(heavyQuote.Rates, 120000, 8000)
+	heavyScale := float64(projectedHeavyUnits(changedFiles)) * adaptiveTurnFactor(adaptiveHeavyTurnsForReserve(changedFiles))
+	heavyBudget := baseHeavyBudget * heavyScale
 	leadBudget := callBudgetForRates(leadQuote.Rates, 120000, 8000)
 	falsifierBudget := callBudgetForRates(leadQuote.Rates, 40000, 4000)
 	review := lightBudget + heavyBudget + falsifierBudget
 	for i := range cfg.Models.Plus {
 		plusQuote := pricing.Resolve(cfg.Models.Plus[i].Runner, cfg.Models.Plus[i].Model, pricing.TierHeavy, cfg.Models.Plus[i].Pricing)
-		review += callBudgetForRates(plusQuote.Rates, 120000, 8000)
+		review += callBudgetForRates(plusQuote.Rates, 120000, 8000) * heavyScale
 	}
 	if execVerify {
 		review += leadBudget
@@ -292,7 +319,13 @@ func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
 			_, _ = fmt.Fprintln(opts.Stderr, "bench suite: warning: plus_fallback_base: tier plus requested but models.plus is empty; running base tier")
 		}
 	}
-	budgets := computeReserveBudgets(&cfg, effectiveTier, opts.ExecVerify, builtinGrader, judgeActive, graderRunner, graderModel, opts.StructuredTurns)
+	maxChangedFiles := 0
+	for i := range selected {
+		if selected[i].ChangedFiles > maxChangedFiles {
+			maxChangedFiles = selected[i].ChangedFiles
+		}
+	}
+	budgets := computeReserveBudgets(&cfg, effectiveTier, opts.ExecVerify, builtinGrader, judgeActive, graderRunner, graderModel, opts.StructuredTurns, maxChangedFiles)
 	initialReserve := budgets.initial
 	if opts.ReservePerPRSet {
 		initialReserve = opts.ReservePerPRUSD
@@ -549,6 +582,9 @@ func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *Gro
 		Stderr:                   run.opts.Stderr,
 		Now:                      run.opts.Now,
 	})
+	if gotResult && round1.StageDiagnostics != nil {
+		out.result.StageDiagnostics = round1.StageDiagnostics
+	}
 	if startErr != nil {
 		out.result.Status = statusFailed
 		out.result.Error = sanitizeUnknownErr(startErr)
@@ -683,9 +719,15 @@ func applyGradeToResult(res *Result, grade *GradeOutcome) {
 	if res.UnmatchedCommentsDetail == nil {
 		res.UnmatchedCommentsDetail = []UnmatchedComment{}
 	}
+	res.GradePairScoresSource = string(grade.PairScoresSource)
+	res.GradePairScores = grade.PairScores
+	res.GradeIssueBestMatches = grade.IssueBestMatches
+	if res.GradeIssueBestMatches == nil {
+		res.GradeIssueBestMatches = []IssueBestMatch{}
+	}
 }
 
-//nolint:gocognit // artifact writer handles several file kinds sequentially
+//nolint:gocognit,gocyclo // artifact writer handles several file kinds sequentially
 func writeSuiteArtifacts(outDir string, report *SuiteReport) error {
 	clean := filepath.Clean(outDir)
 	if err := statefs.MkdirAllPath(clean, 0o750); err != nil {
@@ -724,9 +766,24 @@ func writeSuiteArtifacts(outDir string, report *SuiteReport) error {
 			}
 		}
 		if r.Status == statusCompleted || r.Status == statusJudgeFailed {
-			grading := map[string]any{
-				"unmatchedComments": r.UnmatchedCommentsDetail,
-				"issueResults":      matchedIssueResults(r.MatchedIssueIDs),
+			grading := struct {
+				UnmatchedComments []UnmatchedComment `json:"unmatchedComments"` //nolint:tagliatelle // legacy grading.json field name
+				IssueResults      []map[string]any   `json:"issueResults"`      //nolint:tagliatelle // legacy grading.json field name
+				PairScoresSource  string             `json:"pair_scores_source"`
+				PairScores        []PairScore        `json:"pair_scores"`
+				IssueBestMatches  []IssueBestMatch   `json:"issue_best_matches"`
+			}{
+				UnmatchedComments: r.UnmatchedCommentsDetail,
+				IssueResults:      matchedIssueResults(r.MatchedIssueIDs),
+				PairScoresSource:  r.GradePairScoresSource,
+				PairScores:        r.GradePairScores,
+				IssueBestMatches:  r.GradeIssueBestMatches,
+			}
+			if grading.UnmatchedComments == nil {
+				grading.UnmatchedComments = []UnmatchedComment{}
+			}
+			if grading.IssueBestMatches == nil {
+				grading.IssueBestMatches = []IssueBestMatch{}
 			}
 			gradingBytes, marshalErr := json.MarshalIndent(grading, "", "  ")
 			if marshalErr != nil {
@@ -736,8 +793,30 @@ func writeSuiteArtifacts(outDir string, report *SuiteReport) error {
 				return wErr
 			}
 		}
+		diagBytes, diagErr := marshalStageDiagnosticsArtifact(r)
+		if diagErr != nil {
+			return diagErr
+		}
+		if wErr := statefs.WriteFileAtomicPath(filepath.Join(dir, "stage_diagnostics.json"), append(diagBytes, '\n'), 0o600); wErr != nil {
+			return wErr
+		}
 	}
 	return nil
+}
+
+func marshalStageDiagnosticsArtifact(r *Result) ([]byte, error) {
+	if r.StageDiagnostics != nil {
+		return json.Marshal(r.StageDiagnostics)
+	}
+	errMsg := strings.TrimSpace(r.Error)
+	if errMsg == "" {
+		errMsg = "stage diagnostics unavailable"
+	}
+	return json.Marshal(struct {
+		SchemaVersion int    `json:"schema_version"`
+		Available     bool   `json:"available"`
+		Error         string `json:"error"`
+	}{SchemaVersion: 1, Available: false, Error: errMsg})
 }
 
 func matchedIssueResults(ids []string) []map[string]any {

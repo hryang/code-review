@@ -130,32 +130,90 @@ func mapFindingSeverity(f *protocol.Finding) string {
 }
 
 func formatCommentBody(f *protocol.Finding) string {
-	var b strings.Builder
+	const (
+		maxWindowRunes   = 800
+		maxEvidenceRunes = 200
+		scenarioLabel    = "Failure scenario: "
+		fixLabel         = "Fix: "
+		evidenceLabel    = "Evidence: "
+	)
 	title := strings.TrimSpace(f.Title)
-	summary := strings.TrimSpace(f.Summary)
+	summaryPrefix, fixTail, hasFix := splitCommentFixTail(strings.TrimSpace(f.Summary))
+	failure := strings.TrimSpace(f.FailureScenario)
 	evidence := strings.TrimSpace(f.Evidence)
+
+	titleBlock := ""
 	if title != "" {
-		b.WriteString("**")
-		b.WriteString(title)
-		b.WriteString("**")
+		titleBlock = "**" + title + "**"
 	}
-	if summary != "" {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
+	scenarioPart := ""
+	if failure != "" {
+		scenarioPart = scenarioLabel + failure
+	}
+	fixPart := ""
+	if hasFix {
+		fixPart = fixLabel + fixTail
+	}
+
+	base := joinCommentBlocks(titleBlock, scenarioPart, fixPart)
+	prefix := summaryPrefix
+	if prefix != "" {
+		budget := maxWindowRunes - runeLen(base)
+		if base != "" {
+			budget -= len("\n\n")
 		}
-		b.WriteString(summary)
+		if budget <= 0 {
+			prefix = ""
+		} else if runeLen(prefix) > budget {
+			prefix = string([]rune(prefix)[:budget])
+		}
 	}
+	critical := joinCommentBlocks(titleBlock, prefix, scenarioPart, fixPart)
+	if runeLen(critical) > maxWindowRunes {
+		// Defensive cap: normalized fields already guarantee the critical blocks fit.
+		critical = string([]rune(critical)[:maxWindowRunes])
+	}
+	body := critical
 	if evidence != "" {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString("Evidence: ")
-		b.WriteString(evidence)
+		ev := evidenceLabel + truncateCommentRunes(evidence, maxEvidenceRunes)
+		body = joinCommentBlocks(body, ev)
 	}
-	if b.Len() == 0 {
+	if body == "" {
 		return "Review finding reported."
 	}
+	return body
+}
+
+func splitCommentFixTail(summary string) (prefix, tail string, hasFix bool) {
+	before, after, ok := strings.CutLast(summary, "Fix:")
+	if !ok {
+		return strings.TrimSpace(summary), "", false
+	}
+	return strings.TrimSpace(before), strings.TrimSpace(after), true
+}
+
+func joinCommentBlocks(blocks ...string) string {
+	var b strings.Builder
+	for _, block := range blocks {
+		if block == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(block)
+	}
 	return b.String()
+}
+
+func runeLen(s string) int { return len([]rune(s)) }
+
+func truncateCommentRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
 }
 
 func decodeBase64Flexible(encoded string) ([]byte, error) {

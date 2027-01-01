@@ -21,7 +21,7 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	sr := testutil.NewScriptedRunner()
 	sr.OnRole("hunter", testutil.ScriptedResponse{
 		Result: protocol.RunResult{
-			JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.95,"file":"auth/token.go","start_line":5,"end_line":5,"title":"stub token validation","summary":"validation always returns true","evidence":"auth/token.go:5","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`),
+			JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.95,"file":"auth/token.go","start_line":5,"end_line":5,"title":"stub token validation","summary":"validation always returns true Fix: validate non-empty token","failure_scenario":"empty token accepted as valid","evidence":"auth/token.go:5","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`),
 		},
 	})
 	sr.OnRole("verification", testutil.ScriptedResponse{
@@ -29,7 +29,7 @@ func TestStartAndReplyDefaultOrchestratorViaRunnerSeam(t *testing.T) {
 	})
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
 		Result: protocol.RunResult{
-			JSON:        []byte(`{"new_findings":[{"lenses":["spec","correctness"],"severity":"blocking","file":"auth/token.go","start_line":5,"end_line":5,"title":"Always returns true","summary":"Token check is stubbed","evidence":"auth/token.go:5 return true","rule_or_spec_ref":"rfcs/auth-flow.md","requires_verification":true}],"suppressed_by_precedent":[]}`),
+			JSON:        []byte(`{"new_findings":[{"lenses":["spec","correctness"],"severity":"blocking","file":"auth/token.go","start_line":5,"end_line":5,"title":"Always returns true","summary":"Token check is stubbed Fix: validate non-empty token","failure_scenario":"empty token accepted as valid","verdict":"confirmed","impact":"correctness","source_cluster_ids":["C-001"],"evidence":"auth/token.go:5 return true","rule_or_spec_ref":"rfcs/auth-flow.md","requires_verification":true,"verification_level":"existing_checks"}],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`),
 			ResumeToken: "tok_cli_1",
 		},
 	})

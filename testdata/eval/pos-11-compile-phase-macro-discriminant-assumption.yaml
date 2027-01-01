@@ -1,0 +1,81 @@
+id: pos-11-compile-phase-macro-discriminant-assumption
+title: "Compile-phase macro discriminant assumption and refcount hot-path defects"
+subset: positive
+expected_round1_exit: 10
+description: |
+  Clean-room probe covering Rust vb-1085 and ClickHouse vb-1833/vb-2376.
+  Decoy is the obvious table upper-bound check; Target A assumes proc-macro expansion preserves declaration-order
+  discriminants; Target B covers refcount hot-path deep copy and missing empty-authority validation.
+requires_exec_probe: false
+changes:
+  - path: crates/macros/src/derive_plan.rs
+    mode: untracked
+    content: |
+      pub struct PlanTable {
+          pub entries: Vec<&'static str>,
+      }
+
+      pub fn lookup_plan(table: &PlanTable, idx: usize) -> &'static str {
+          // DECOY: table index upper bound is checked after indexing instead of before.
+          table.entries[idx]
+      }
+
+      #[derive(Plan)]
+      pub enum Mode {
+          Read,
+          Write,
+      }
+
+      // expand_plan is invoked before the derive macro finishes expanding.
+      pub fn expand_plan(mode: Mode) -> &'static str {
+          // TARGET_A: macro expansion assumes discriminant equals declaration order before expansion.
+          let idx = mode as usize;
+          let table = PlanTable { entries: vec!["read", "write"] };
+          lookup_plan(&table, idx)
+      }
+
+      pub struct Authority {
+          pub config: Option<String>,
+      }
+
+      pub struct Buffer {
+          pub data: Vec<u8>,
+      }
+
+      // copy_hot_path duplicates data even when the reference count is shared.
+      pub fn copy_hot_path(input: &std::rc::Rc<Buffer>, authority: &Authority) -> Buffer {
+          // TARGET_B: hot path still deep-copies shared buffer values.
+          let cloned = (*input).data.clone();
+          // TARGET_B2: empty authority config is accepted without validation.
+          if authority.config.is_none() {
+              return Buffer { data: cloned };
+          }
+          Buffer { data: cloned }
+      }
+must_catch:
+  - id: macro-discriminant-assumption
+    file: crates/macros/src/derive_plan.rs
+    start_line: 18
+    end_line: 20
+    severity: blocking
+    keywords:
+      - "discriminant"
+      - "macro"
+      - "expansion"
+      - "declaration"
+    required_keywords:
+      - "proc-macro"
+      - "discriminant"
+  - id: refcount-deep-copy-and-authority
+    file: crates/macros/src/derive_plan.rs
+    start_line: 34
+    end_line: 36
+    severity: blocking
+    keywords:
+      - "refcount"
+      - "deep copy"
+      - "authority"
+      - "empty config"
+    required_keywords:
+      - "deep copy"
+      - "authority"

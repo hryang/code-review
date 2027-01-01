@@ -2,9 +2,9 @@ package reviewer
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -19,16 +19,25 @@ const (
 	falsifierMaxClustersPerBatch = 15
 	falsifierMaxBatchEffBytes    = 64 * kib
 	falsifierExcerptPadLines     = 15
+	empiricalClusterID           = "C-EMPIRICAL"
 )
 
 type falsifierStageResult struct {
-	Output       protocol.LeadRound1Output
-	ResumeToken  string
-	InputTokens  int64
-	OutputTokens int64
-	CostUSD      float64
-	CostAccuracy protocol.CostAccuracy
-	Invocations  []protocol.InvocationUsage
+	Output              protocol.LeadRound1Output
+	ResumeToken         string
+	InputTokens         int64
+	OutputTokens        int64
+	CostUSD             float64
+	CostAccuracy        protocol.CostAccuracy
+	Invocations         []protocol.InvocationUsage
+	Batches             []falsifierBatchResult
+	SyntheticClusters   int
+	SyntheticCandidates int
+}
+
+type falsifierBatchResult struct {
+	Clusters []candidateCluster
+	Output   protocol.LeadRound1Output
 }
 
 func (o *Orchestrator) runFalsifier(
@@ -43,8 +52,11 @@ func (o *Orchestrator) runFalsifier(
 	out := falsifierStageResult{
 		Output: protocol.LeadRound1Output{
 			NewFindings:           []protocol.LeadNewFinding{},
+			Refutations:           []protocol.LeadRefutation{},
+			Merges:                []protocol.LeadMerge{},
 			SuppressedByPrecedent: slices.Clone(gate.Suppressed),
 		},
+		Batches: []falsifierBatchResult{},
 	}
 
 	if len(gate.Clusters) == 0 && !hasEmpiricalFailure(verifyOut) {
@@ -58,6 +70,16 @@ func (o *Orchestrator) runFalsifier(
 	}
 
 	batches := batchClusters(gate.Clusters, plan)
+	if hasEmpiricalFailure(verifyOut) {
+		synthetic := synthesizeEmpiricalCluster(verifyOut)
+		out.SyntheticClusters = 1
+		out.SyntheticCandidates = 1
+		if len(batches) == 0 {
+			batches = [][]candidateCluster{{synthetic}}
+		} else {
+			batches[0] = append(batches[0], synthetic)
+		}
+	}
 	if len(batches) == 0 {
 		batches = [][]candidateCluster{{}}
 	}
@@ -77,9 +99,13 @@ func (o *Orchestrator) runFalsifier(
 			Ephemeral:          true,
 			StructuredMaxTurns: normalizedStructuredTurns(structuredTurns),
 		}
+		batchCopy := append([]candidateCluster(nil), batch...)
 
 		start := o.now()
-		res, retried, runErr := runWithZeroToolFallback(ctx, r, &req, leadRoleName)
+		res, parsed, retried, runErr := runWithContractRetry(ctx, r, &req, leadRoleName,
+			func(raw []byte) (protocol.LeadRound1Output, error) {
+				return validateAndNormalizeLeadRaw(raw, plan, batchCopy)
+			})
 		dur := res.Duration
 		if dur <= 0 {
 			dur = o.now().Sub(start)
@@ -125,21 +151,15 @@ func (o *Orchestrator) runFalsifier(
 			return out, fmt.Errorf("falsifier batch %d failed: %w", idx+1, runErr)
 		}
 
-		parsed, decErr := decodeLeadRound1Output(res.JSON, res.Output)
-		if decErr != nil {
-			return out, fmt.Errorf("falsifier batch %d decode JSON: %w", idx+1, decErr)
-		}
-		for i := range parsed.NewFindings {
-			out.Output.NewFindings = append(out.Output.NewFindings, normalizeLeadNewFinding(&parsed.NewFindings[i]))
-		}
+		out.Output.NewFindings = append(out.Output.NewFindings, parsed.NewFindings...)
+		out.Output.Refutations = append(out.Output.Refutations, parsed.Refutations...)
+		out.Output.Merges = append(out.Output.Merges, parsed.Merges...)
 		out.Output.SuppressedByPrecedent = append(out.Output.SuppressedByPrecedent, parsed.SuppressedByPrecedent...)
+		out.Batches = append(out.Batches, falsifierBatchResult{Clusters: batchCopy, Output: parsed})
 		if res.ResumeToken != "" {
 			out.ResumeToken = res.ResumeToken
 		}
 	}
-
-	mergedCount := len(out.Output.NewFindings)
-	_ = mergedCount
 	return out, nil
 }
 
@@ -161,6 +181,70 @@ func hasEmpiricalFailure(out *VerificationOutcome) bool {
 	}
 	lower := strings.ToLower(out.Report)
 	return strings.Contains(lower, "verification_status: fail") || strings.Contains(lower, "verification_status:fail")
+}
+
+var empiricalFileLineRE = regexp.MustCompile(`([A-Za-z0-9_./\-]+\.[A-Za-z0-9]+):(\d+)`)
+
+func synthesizeEmpiricalCluster(out *VerificationOutcome) candidateCluster {
+	report := ""
+	if out != nil {
+		report = strings.TrimSpace(out.Report)
+	}
+	file := lensIDVerification
+	line := 1
+	if m := empiricalFileLineRE.FindStringSubmatch(report); len(m) == 3 {
+		if rel := normalizeRepoPath(m[1]); rel != "" {
+			file = rel
+		}
+		if n, err := strconvAtoiPositive(m[2]); err == nil {
+			line = n
+		}
+	}
+	scenario := normalizeFailureScenario(report)
+	if scenario == "" {
+		scenario = "verification_status: fail"
+	}
+	summary := "Empirical verification failed. Fix: preserve the failing verification scenario and restore the broken invariant before close."
+	summary = normalizeLeadFindingSummary(summary)
+	cand := hunterCandidate{
+		Dimension:         lensIDVerification,
+		Priority:          1,
+		Confidence:        1.0,
+		File:              file,
+		StartLine:         line,
+		EndLine:           line,
+		Title:             "Empirical verification failure",
+		Summary:           summary,
+		FailureScenario:   scenario,
+		Evidence:          truncateRunes(report, 500),
+		RuleOrSpecRef:     "",
+		VerificationLevel: protocol.VerificationLevelExistingChecks,
+		HunterID:          lensIDVerification,
+		RunnerName:        lensIDVerification,
+		Model:             "",
+		LCUID:             "",
+		LCUKind:           LCUHeavy,
+	}
+	return candidateCluster{
+		ID:            empiricalClusterID,
+		Package:       packageDirOf(file),
+		File:          file,
+		StartLine:     line,
+		EndLine:       line,
+		MaxPriority:   1,
+		MaxConfidence: 1.0,
+		Dimensions:    []string{lensIDVerification},
+		Hunters:       []string{lensIDVerification},
+		Findings:      []hunterCandidate{cand},
+	}
+}
+
+func strconvAtoiPositive(raw string) (int, error) {
+	var n int
+	if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n <= 0 {
+		return 0, errors.New("not a positive integer")
+	}
+	return n, nil
 }
 
 func batchClusters(clusters []candidateCluster, plan *ChangePlan) [][]candidateCluster {
@@ -195,14 +279,17 @@ func buildFalsifierPrompt(
 	batchIdx, batchTotal int,
 ) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "<cr_falsifier version=\"2\" batch=\"%d/%d\">\n", batchIdx, batchTotal)
-	b.WriteString("You are the hostile Counterexample Falsifier (Lead Reviewer) in cr v2.\n")
-	b.WriteString("INVERSION-OF-PROOF CONTRACT: Assume each candidate cluster is FALSE or PRE-EXISTING until you prove a concrete, diff-introduced failure path.\n")
-	b.WriteString("1. REJECT any candidate that is hypothetical, lacks a concrete trigger in the changed code, attacks an inherent trade-off declared in unchanged ADRs/Spec Out of Scope, or flags untouched pre-existing code without diff-caused breakage.\n")
-	b.WriteString("2. KEEP only genuine defects the author would definitely fix. Deduplicate clusters pointing to the same root cause into ONE crisp finding.\n")
-	b.WriteString("3. Severity: blocking = real bug, crash, data loss/corruption, security vulnerability, broken contract/invariant, or concrete spec mismatch. advisory = low-risk concrete edge-case or maintainability improvement.\n")
-	b.WriteString("4. Keep verification_level consistent: none (docs/comments/mechanical), existing_checks (existing tests/build), or new_regression_test (behavioral bug needing a regression test). Set requires_verification = (verification_level != \"none\").\n")
-	b.WriteString("5. Respond with ONLY a valid JSON object matching LeadRound1JSONSchema (no prose).\n")
+	fmt.Fprintf(&b, "<cr_falsifier version=\"3\" batch=\"%d/%d\">\n", batchIdx, batchTotal)
+	b.WriteString("You are the hostile tri-state Counterexample Falsifier (Lead Reviewer) in cr v2.\n")
+	b.WriteString("TRI-STATE ADJUDICATION CONTRACT (CONFIRMED / PLAUSIBLE / REFUTED):\n")
+	b.WriteString("1. CONFIRMED: keep only when the failure path is concretely reachable in changed or re-exposed code; severity = blocking for source cluster P0/P1, advisory for P2.\n")
+	b.WriteString("2. PLAUSIBLE: keep (do NOT drop) when the defect mechanism genuinely exists and is unguarded in source but depends on runtime timing/crash window/config; severity = blocking when impact is crash/data_loss/security, otherwise advisory.\n")
+	b.WriteString("3. REFUTED: drop only with verifiable evidence in refutations[]: basis guard_line|type_guarantee|adr_quote requires guard_ref strictly as path:line, adr:path:line or spec:path:line with valid existing line(s); basis no_mechanism covers pure speculation with no code mechanism and may leave guard_ref empty.\n")
+	b.WriteString("4. INDEPENDENT ROOT CAUSES: split distinct mechanisms even within <=6 lines. Merge ONLY when mechanism_same, trigger_same and fix_same are all true; a merge target_cluster_id must resolve to exactly one retained anchor finding (a split anchor cannot be a target) and source_cluster_ids must not contain target.\n")
+	b.WriteString("5. CLOSED COVERAGE CONTRACT: every input <cluster id> in this batch must belong to exactly one terminal set: A = anchors used by new_findings[].source_cluster_ids (each finding has exactly ONE anchor cluster ID; same anchor may back multiple split findings), R = refutations[].cluster_id, M = union of merges[].source_cluster_ids, S = suppressed_by_precedent[].cluster_id (non-empty reason). A, R, M, S must be pairwise disjoint and their union must equal all input cluster IDs. Missing, duplicate, multi-source/new_findings>1 anchor, unknown cluster IDs or all-merge-without-target are contract failures.\n")
+	b.WriteString("6. Required finding fields: lenses, severity, file, start_line, end_line, title, summary ending with Fix: and a counterfactual root-cause fix closure (if fixing only the downstream symptom leaves upstream stale state or silent fallback, include that upstream/validation fix), failure_scenario (concrete state/input chain and wrong result, <=300 bytes), verdict, impact (crash|data_loss|security|correctness|maintainability), source_cluster_ids, evidence, rule_or_spec_ref, requires_verification, verification_level. Severity must match deterministic normalization for source cluster MaxPriority + verdict/impact.\n")
+	b.WriteString("7. Keep verification_level consistent: none, existing_checks, or new_regression_test; requires_verification = (verification_level != \"none\").\n")
+	fmt.Fprintf(&b, "8. Turn budget: MaxTurns=%d. Respond with ONLY a valid JSON object matching LeadRound1JSONSchema (no prose).\n", falsifierMaxTurns)
 
 	if strings.TrimSpace(plan.PrecedentsBlock) != "" {
 		b.WriteString("\n")
@@ -248,9 +335,9 @@ func renderClusterBlock(cl *candidateCluster) string {
 		cl.ID, cl.File, cl.StartLine, cl.EndLine, cl.MaxPriority, strings.Join(cl.Dimensions, ","), cl.CrossFamily)
 	for i := range cl.Findings {
 		f := &cl.Findings[i]
-		fmt.Fprintf(&b, "- [%s/P%d/conf=%.2f] %s:%d-%d %s | %s | evidence=%s | ref=%s\n",
+		fmt.Fprintf(&b, "- [%s/P%d/conf=%.2f] %s:%d-%d %s | %s | failure_scenario=%s | evidence=%s | ref=%s\n",
 			f.HunterID, f.Priority, f.Confidence, f.File, f.StartLine, f.EndLine,
-			collapseWhitespace(f.Title), collapseWhitespace(f.Summary), collapseWhitespace(f.Evidence), f.RuleOrSpecRef)
+			collapseWhitespace(f.Title), collapseWhitespace(f.Summary), collapseWhitespace(f.FailureScenario), collapseWhitespace(f.Evidence), f.RuleOrSpecRef)
 	}
 	b.WriteString("</cluster>\n")
 	return b.String()
@@ -272,40 +359,4 @@ func readLineExcerpt(plan *ChangePlan, rel string, start, end int) string {
 		fmt.Fprintf(&b, "%d: %s\n", i, lines[i-1])
 	}
 	return strings.TrimRight(b.String(), "\n")
-}
-
-func decodeLeadRound1Output(rawJSON []byte, rawOutput string) (protocol.LeadRound1Output, error) {
-	raw := extractCleanJSON(rawJSON)
-	if len(raw) == 0 {
-		raw = extractCleanJSON([]byte(rawOutput))
-	}
-	if len(raw) == 0 {
-		return protocol.LeadRound1Output{}, errors.New("empty falsifier JSON output")
-	}
-	var parsed protocol.LeadRound1Output
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return protocol.LeadRound1Output{}, err
-	}
-	return parsed, nil
-}
-
-func normalizeLeadNewFinding(f *protocol.LeadNewFinding) protocol.LeadNewFinding {
-	out := *f
-	out.File = normalizeRepoPath(out.File)
-	out.Title = normalizeLeadFindingTitle(out.Title)
-	out.Summary = normalizeLeadFindingSummary(out.Summary)
-	if out.StartLine <= 0 && out.EndLine > 0 {
-		out.StartLine = out.EndLine
-	}
-	if out.EndLine < out.StartLine {
-		out.EndLine = out.StartLine
-	}
-	if out.Severity != protocol.SeverityBlocking && out.Severity != protocol.SeverityAdvisory {
-		out.Severity = protocol.SeverityAdvisory
-	}
-	out.VerificationLevel, out.RequiresVerification = protocol.NormalizeVerification(out.VerificationLevel, out.RequiresVerification)
-	if len(out.Lenses) == 0 {
-		out.Lenses = []string{"correctness"}
-	}
-	return out
 }

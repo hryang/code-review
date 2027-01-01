@@ -999,14 +999,14 @@ func TestReplyVerificationLevelGatesAndEmpiricalSandbox(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	sr.OnRole("hunter", testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.95,"file":"calc/calc.go","start_line":3,"end_line":3,"title":"Double adds 1","summary":"wrong math","evidence":"calc/calc.go:3","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.95,"file":"calc/calc.go","start_line":3,"end_line":3,"title":"Double adds 1","summary":"wrong math Fix: return x * 2","failure_scenario":"Double(2) returns 3 instead of 4","evidence":"calc/calc.go:3","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`)},
 	})
 	sr.OnRole("verification", testutil.ScriptedResponse{
 		Result: protocol.RunResult{Output: "OK\n"},
 	})
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
 		Result: protocol.RunResult{
-			JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"calc/calc.go","start_line":3,"end_line":3,"title":"Double adds 1 instead of multiplying","summary":"wrong math","evidence":"calc/calc.go:3","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"suppressed_by_precedent":[]}`),
+			JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"calc/calc.go","start_line":3,"end_line":3,"title":"Double adds 1 instead of multiplying","summary":"wrong math Fix: return x * 2","failure_scenario":"Double(2) returns 3 instead of 4","verdict":"confirmed","impact":"correctness","source_cluster_ids":["C-001"],"evidence":"calc/calc.go:3","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`),
 		},
 	})
 	// Round 2: LLM tries to mark F-001 fixed AND emits a delta advisory; no test touched -> clamped to partial while delta survives!
@@ -1119,7 +1119,7 @@ func TestReplyRevertToOpenedRoundClampsMissingRegressionTest(t *testing.T) {
 
 	sr := testutil.NewScriptedRunner()
 	sr.OnRole("hunter", testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.95,"file":"calc/calc.go","start_line":3,"end_line":3,"title":"wrong math","summary":"bug","evidence":"calc/calc.go:3","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.95,"file":"calc/calc.go","start_line":3,"end_line":3,"title":"wrong math","summary":"bug Fix: return x * 2","failure_scenario":"Double(2) returns 3 instead of 4","evidence":"calc/calc.go:3","rule_or_spec_ref":"","verification_level":"new_regression_test"}]}`)},
 	})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
 		Result: protocol.RunResult{
@@ -1129,7 +1129,7 @@ func TestReplyRevertToOpenedRoundClampsMissingRegressionTest(t *testing.T) {
 	})
 	sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
 		Result: protocol.RunResult{
-			JSON:        []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"calc/calc.go","start_line":3,"end_line":3,"title":"wrong math","summary":"bug","evidence":"calc/calc.go:3","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"suppressed_by_precedent":[]}`),
+			JSON:        []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"calc/calc.go","start_line":3,"end_line":3,"title":"wrong math","summary":"bug Fix: return x * 2","failure_scenario":"Double(2) returns 3 instead of 4","verdict":"confirmed","impact":"correctness","source_cluster_ids":["C-001"],"evidence":"calc/calc.go:3","rule_or_spec_ref":"","requires_verification":true,"verification_level":"new_regression_test"}],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`),
 			ResumeToken: "tok-rev-1",
 		},
 	})

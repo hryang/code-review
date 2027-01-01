@@ -45,7 +45,7 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 			return protocol.RunResult{Output: "## Verification\nPassed.\n"}, nil
 		})
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 		})
 
 		var stdout, stderr bytes.Buffer
@@ -84,7 +84,7 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 			},
 		})
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 		})
 
 		var stdout, stderr bytes.Buffer
@@ -125,7 +125,7 @@ func TestStartCLIVerificationSandboxProbeAndEnvUnavailable(t *testing.T) {
 			Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)},
 		})
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 		})
 
 		var stdout, stderr bytes.Buffer

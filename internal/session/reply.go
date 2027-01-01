@@ -893,6 +893,7 @@ func appendUniquePaths(existing, additions []string) []string {
 	return out
 }
 
+//nolint:gocognit,gocyclo // full-session advisory rerank reconciles existing active, closed and delta findings explicitly
 func applyDeltaNewFindings(
 	rec *telemetry.Recorder,
 	state *State,
@@ -928,36 +929,71 @@ func applyDeltaNewFindings(
 		pending = append(pending, pendingFinding{finding: *df, severity: severity, lateBlocking: lateBlocking})
 	}
 
-	remaining := max(0, reviewer.AdvisorySessionCap-reviewer.CountAdvisoryFindings(state.Findings))
-	advisoryIndices := make([]int, 0, len(pending))
-	candidates := make([]reviewer.AdvisoryCandidate, 0, len(pending))
+	// Build combined active-advisory candidates (existing active advisories + new active deltas).
+	type activeRef struct {
+		existingIdx int
+		pendingIdx  int
+	}
+	var activeCandidates []reviewer.AdvisoryCandidate
+	var activeRefs []activeRef
+	existingActiveIdx := make(map[int]bool)
+	for i := range state.Findings {
+		f := &state.Findings[i]
+		if !isActiveAdvisoryFinding(f) {
+			continue
+		}
+		existingActiveIdx[i] = true
+		activeCandidates = append(activeCandidates, reviewer.AdvisoryCandidate{
+			Lenses:               f.Lenses,
+			File:                 f.File,
+			StartLine:            f.StartLine,
+			EndLine:              f.EndLine,
+			Title:                f.Title,
+			Evidence:             f.Evidence,
+			RuleOrSpecRef:        f.RuleOrSpecRef,
+			SourceHunters:        f.SourceHunters,
+			ClusterMaxPriority:   f.ClusterMaxPriority,
+			ClusterMaxConfidence: f.ClusterMaxConfidence,
+		})
+		activeRefs = append(activeRefs, activeRef{existingIdx: i, pendingIdx: -1})
+	}
 	for i := range pending {
 		if pending[i].severity != protocol.SeverityAdvisory || pending[i].lateBlocking {
 			continue
 		}
-		advisoryIndices = append(advisoryIndices, i)
 		df := &pending[i].finding
-		candidates = append(candidates, reviewer.AdvisoryCandidate{
-			Lenses:        df.Lenses,
-			File:          df.File,
-			StartLine:     df.StartLine,
-			EndLine:       df.EndLine,
-			Title:         df.Title,
-			Evidence:      df.Evidence,
-			RuleOrSpecRef: df.RuleOrSpecRef,
-		})
-	}
-	keep, _ := reviewer.SelectAdvisoryCandidates(candidates, remaining)
-	keepByIndex := make(map[int]bool, len(advisoryIndices))
-	for j, idx := range advisoryIndices {
-		if keep[j] {
-			keepByIndex[idx] = true
-		}
+		activeCandidates = append(activeCandidates, reviewer.AdvisoryCandidateFromDeltaFinding(df))
+		activeRefs = append(activeRefs, activeRef{existingIdx: -1, pendingIdx: i})
 	}
 
+	var order []int
+	if len(activeCandidates) > 0 {
+		order = reviewer.AdvisoryOrder(activeCandidates)
+	}
+	limit := min(len(order), reviewer.AdvisorySessionCap)
+	keptActivePending := make(map[int]bool, len(pending))
+	keptCount := 0
+	for _, refIdx := range order {
+		if keptCount >= reviewer.AdvisorySessionCap {
+			break
+		}
+		if refIdx < 0 || refIdx >= len(activeRefs) {
+			continue
+		}
+		ref := activeRefs[refIdx]
+		if ref.pendingIdx >= 0 {
+			keptActivePending[ref.pendingIdx] = true
+		}
+		keptCount++
+	}
+
+	// Build surviving new findings in original delta order (keeps stable new IDs).
+	newFindingByPending := make(map[int]protocol.Finding, len(pending))
+	newNonActive := make([]protocol.Finding, 0, len(pending))
 	for i := range pending {
 		item := &pending[i]
-		if item.severity == protocol.SeverityAdvisory && !item.lateBlocking && !keepByIndex[i] {
+		isActiveAdvisory := item.severity == protocol.SeverityAdvisory && !item.lateBlocking
+		if isActiveAdvisory && !keptActivePending[i] {
 			continue
 		}
 		df := &item.finding
@@ -966,7 +1002,7 @@ func applyDeltaNewFindings(
 			lenses = []string{}
 		}
 		lvl, reqVerify := protocol.NormalizeVerification(df.VerificationLevel, df.RequiresVerification)
-		state.Findings = append(state.Findings, protocol.Finding{
+		f := protocol.Finding{
 			ID:                   FormatFindingID(state.NextFindingSeq),
 			Severity:             item.severity,
 			Status:               protocol.FindingStatusOpen,
@@ -976,6 +1012,7 @@ func applyDeltaNewFindings(
 			EndLine:              df.EndLine,
 			Title:                df.Title,
 			Summary:              df.Summary,
+			FailureScenario:      df.FailureScenario,
 			Evidence:             df.Evidence,
 			RuleOrSpecRef:        df.RuleOrSpecRef,
 			RequiresVerification: reqVerify,
@@ -983,9 +1020,70 @@ func applyDeltaNewFindings(
 			OpenedRound:          max(1, state.Round),
 			LateBlocking:         item.lateBlocking,
 			LensTier:             df.LensTier,
-		})
+		}
+		if df.Priority != nil {
+			p := *df.Priority
+			f.ClusterMaxPriority = &p
+		}
+		if df.Confidence != nil {
+			c := *df.Confidence
+			f.ClusterMaxConfidence = &c
+		}
 		state.NextFindingSeq++
+		if isActiveAdvisory {
+			newFindingByPending[i] = f
+		} else {
+			newNonActive = append(newNonActive, f)
+		}
 	}
+
+	// Build ranked active advisory Findings (existing survivors + new active survivors).
+	ranked := make([]protocol.Finding, 0, limit)
+	rankedCount := 0
+	for _, refIdx := range order {
+		if rankedCount >= reviewer.AdvisorySessionCap {
+			break
+		}
+		if refIdx < 0 || refIdx >= len(activeRefs) {
+			continue
+		}
+		ref := activeRefs[refIdx]
+		if ref.existingIdx >= 0 {
+			ranked = append(ranked, state.Findings[ref.existingIdx])
+		} else if f, ok := newFindingByPending[ref.pendingIdx]; ok {
+			ranked = append(ranked, f)
+		}
+		rankedCount++
+	}
+
+	// Reconstruct state.Findings: non-active findings keep relative order; active
+	// advisory slots are filled with the globally ranked active list; extras append.
+	out := make([]protocol.Finding, 0, len(state.Findings)+len(pending))
+	nextRanked := 0
+	for i := range state.Findings {
+		f := state.Findings[i]
+		if existingActiveIdx[i] {
+			if nextRanked < len(ranked) {
+				out = append(out, ranked[nextRanked])
+				nextRanked++
+			}
+			continue
+		}
+		out = append(out, f)
+	}
+	for nextRanked < len(ranked) {
+		out = append(out, ranked[nextRanked])
+		nextRanked++
+	}
+	out = append(out, newNonActive...)
+	state.Findings = out
+}
+
+func isActiveAdvisoryFinding(f *protocol.Finding) bool {
+	if f == nil || f.Severity != protocol.SeverityAdvisory || f.LateBlocking {
+		return false
+	}
+	return f.Status == protocol.FindingStatusOpen || f.Status == protocol.FindingStatusPartial
 }
 
 func rangesOverlap(startLine, endLine int, ranges []snapshot.LineRange) bool {

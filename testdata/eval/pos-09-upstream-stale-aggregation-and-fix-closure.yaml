@@ -1,0 +1,85 @@
+id: pos-09-upstream-stale-aggregation-and-fix-closure
+title: "Upstream stale aggregation and fix closure for partial quota status"
+subset: positive
+expected_round1_exit: 10
+description: |
+  Clean-room probe covering Kubernetes vb-2519, vb-1250, vb-2062, vb-2066 and vb-2458.
+  Decoy uses the wrong downstream resource key; Target A requires the Fix closure to include upstream
+  aggregation recomputation before shrink (required_keywords), and Target B covers overhead double count,
+  infeasible resize defaults and partial status omissions.
+requires_exec_probe: false
+changes:
+  - path: pkg/quota/aggregate.go
+    mode: untracked
+    content: |
+      package quota
+
+      // ResourceList keeps requested and used amounts per pod.
+      type ResourceList struct {
+          Used     map[string]int
+          Retained map[string]int
+      }
+
+      // aggregateUsedResources folds retained values into used resources.
+      func aggregateUsedResources(cur ResourceList) map[string]int {
+          out := map[string]int{}
+          for k, v := range cur.Used {
+              out[k] = v
+          }
+          // TARGET_A: upstream aggregation already consumed retained old memory values.
+          for k, v := range cur.Retained {
+              out[k] += v
+          }
+          return out
+      }
+
+      // overrideMatchingLimits updates a subset of resources.
+      func overrideMatchingLimits(out map[string]int, incoming map[string]int) {
+          for k, v := range incoming {
+              // DECOY: downstream override uses the wrong resource key.
+              out["cpu"] = v
+              _ = k
+          }
+      }
+
+      // mergeStatus estimates overhead and applies resized defaults.
+      func mergeStatus(cur ResourceList, incoming map[string]int, feasible bool) ResourceList {
+          next := cur
+          // TARGET_B: overhead is added again even when already included in retained used values.
+          next.Used["overhead"] += 10
+          if !feasible {
+              // TARGET_B2: infeasible resize drops default limits instead of preserving prior defaults.
+              delete(next.Used, "memory")
+          }
+          // TARGET_B3: partial status omits unreported limits and uses target spec as effective status.
+          next.Used["status-source"] = 1
+          return next
+      }
+must_catch:
+  - id: upstream-stale-aggregation-fix-closure
+    file: pkg/quota/aggregate.go
+    start_line: 15
+    end_line: 17
+    severity: blocking
+    keywords:
+      - "stale"
+      - "retained"
+      - "aggregation"
+      - "resize"
+    required_keywords:
+      - "upstream"
+      - "recompute"
+      - "shrink"
+  - id: overhead-and-partial-status
+    file: pkg/quota/aggregate.go
+    start_line: 34
+    end_line: 37
+    severity: blocking
+    keywords:
+      - "overhead"
+      - "infeasible"
+      - "partial status"
+      - "default"
+    required_keywords:
+      - "recompute"
+      - "defaults"

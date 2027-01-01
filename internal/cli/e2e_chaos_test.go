@@ -67,7 +67,7 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 			t.Errorf("hunter must receive JSONSchema")
 		}
 		return protocol.RunResult{
-			JSON:   []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"src/hot-path/query.go","start_line":3,"end_line":5,"title":"Raw SQL assembly","summary":"Review SQL query construction","evidence":"src/hot-path/query.go:4","rule_or_spec_ref":"","verification_level":"none"}]}`),
+			JSON:   []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"src/hot-path/query.go","start_line":3,"end_line":5,"title":"Raw SQL assembly","summary":"Review SQL query construction Fix: parameterize SQL query","failure_scenario":"column input concatenated into SQL string allowing injection","evidence":"src/hot-path/query.go:4","rule_or_spec_ref":"","verification_level":"none"}]}`),
 			Tokens: protocol.TokenUsage{InputTokens: 120, OutputTokens: 40},
 		}, nil
 	})
@@ -97,10 +97,12 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 		Result: protocol.RunResult{
 			JSON: []byte(`{
 				"new_findings": [
-					{"lenses":["correctness","verification"],"severity":"blocking","file":"pkg/store/cache.go","start_line":3,"end_line":5,"title":"Unsynchronized map write","summary":"Concurrent writes race","evidence":"pkg/store/cache.go:4","rule_or_spec_ref":"docs/specs/cache-feature.md","requires_verification":true},
-					{"lenses":["standards"],"severity":"blocking","file":"src/hot-path/query.go","start_line":3,"end_line":5,"title":"Manual SQL concat in hot path","summary":"Concatenated SQL","evidence":"src/hot-path/query.go:4","rule_or_spec_ref":"CODING_STANDARDS.md","requires_verification":false},
-					{"lenses":["simplification"],"severity":"blocking","file":"pkg/store/helper.go","start_line":3,"end_line":3,"title":"Trivial wrapper helper","summary":"Consider inlining","evidence":"pkg/store/helper.go:3","rule_or_spec_ref":"docs/adr/0001-helper-style.md","requires_verification":false}
+					{"lenses":["correctness","verification"],"severity":"blocking","file":"pkg/store/cache.go","start_line":3,"end_line":5,"title":"Unsynchronized map write","summary":"Concurrent writes race Fix: serialize writes with a lock","failure_scenario":"two goroutines write the shared map concurrently and crash","verdict":"confirmed","impact":"crash","source_cluster_ids":["C-001"],"evidence":"pkg/store/cache.go:4","rule_or_spec_ref":"docs/specs/cache-feature.md","requires_verification":true,"verification_level":"existing_checks"},
+					{"lenses":["standards"],"severity":"blocking","file":"src/hot-path/query.go","start_line":3,"end_line":5,"title":"Manual SQL concat in hot path","summary":"Concatenated SQL Fix: parameterize SQL query","failure_scenario":"column input concatenated into SQL string allowing injection","verdict":"confirmed","impact":"security","source_cluster_ids":["C-001"],"evidence":"src/hot-path/query.go:4","rule_or_spec_ref":"CODING_STANDARDS.md","requires_verification":false,"verification_level":"none"},
+					{"lenses":["simplification"],"severity":"blocking","file":"pkg/store/helper.go","start_line":3,"end_line":3,"title":"Trivial wrapper helper","summary":"Consider inlining Fix: inline the trivial wrapper","failure_scenario":"extra indirection obscures helper behavior","verdict":"confirmed","impact":"maintainability","source_cluster_ids":["C-001"],"evidence":"pkg/store/helper.go:3","rule_or_spec_ref":"docs/adr/0001-helper-style.md","requires_verification":false,"verification_level":"none"}
 				],
+				"refutations": [],
+				"merges": [],
 				"suppressed_by_precedent": []
 			}`),
 			ResumeToken: fmt.Sprintf("e2e-resume-%d", 1),
@@ -182,8 +184,10 @@ func TestE2EFullNineStepJourney(t *testing.T) {
 		Result: protocol.RunResult{
 			JSON: []byte(`{
 				"new_findings": [],
+				"refutations": [],
+				"merges": [],
 				"suppressed_by_precedent": [
-					{"precedent_id":"esc-sess-20261222-01-f-004","lens":"standards","reason":"exempted by accepted hot-path precedent"}
+					{"cluster_id":"C-001","precedent_id":"esc-sess-20261222-01-f-004","lens":"standards","reason":"exempted by accepted hot-path precedent"}
 				]
 			}`),
 			ResumeToken: fmt.Sprintf("e2e-resume-%d", 7),
@@ -498,10 +502,10 @@ func TestChaosFaultInjections(t *testing.T) {
 		f.WriteFile("app.go", []byte("package main\nfunc f() int { return 1 }\n"))
 		sr := testutil.NewScriptedRunner()
 		sr.OnRole("hunter", testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"app.go","start_line":2,"end_line":2,"title":"bad","summary":"bad","evidence":"app.go:2","rule_or_spec_ref":"","verification_level":"none"}]}`)},
+			Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"app.go","start_line":2,"end_line":2,"title":"bad","summary":"bad Fix: fix invariant","failure_scenario":"bad triggers failure","evidence":"app.go:2","rule_or_spec_ref":"","verification_level":"none"}]}`)},
 		})
 		sr.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"app.go","start_line":2,"end_line":2,"title":"bad","summary":"bad","evidence":"app.go:2","rule_or_spec_ref":"","requires_verification":false}],"suppressed_by_precedent":[]}`)},
+			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[{"lenses":["correctness"],"severity":"blocking","file":"app.go","start_line":2,"end_line":2,"title":"bad","summary":"bad Fix: fix invariant","failure_scenario":"bad triggers failure","verdict":"confirmed","impact":"correctness","source_cluster_ids":["C-001"],"evidence":"app.go:2","rule_or_spec_ref":"","requires_verification":false,"verification_level":"none"}],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 		})
 		sr.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{
 			Result: protocol.RunResult{JSON: []byte(`{"finding_updates":[{"finding_id":"F-001","next_status":"fixed","reviewer_note":"ok"}],"delta_new_findings":[],"suppressed_by_precedent":[]}`)},
@@ -578,7 +582,7 @@ func TestChaosFaultInjections(t *testing.T) {
 		srPrimary.OnRole("hunter", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[]}`)}})
 		srPrimary.OnRole("verification", testutil.ScriptedResponse{Result: protocol.RunResult{Output: "OK\n"}})
 		srPrimary.OnRole("lead_reviewer", testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 		})
 		srSecondary := testutil.NewScriptedRunner()
 		srSecondary.OnRole("hunter", testutil.ScriptedResponse{Err: context.DeadlineExceeded})
@@ -619,7 +623,7 @@ func TestChaosFaultInjections(t *testing.T) {
 		srOK := testutil.NewScriptedRunner()
 		registerOkLenses(srOK)
 		srOK.OnRoleCall("lead_reviewer", 0, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{not-json`)}})
-		srOK.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
+		srOK.OnRoleCall("lead_reviewer", 1, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[{"cluster_id":"C-001","file":"a.go","start_line":1,"end_line":1,"title":"probe","reason":"no concrete defect mechanism","basis":"no_mechanism","guard_ref":""}],"merges":[],"suppressed_by_precedent":[]}`)}})
 		var out, errBuf bytes.Buffer
 		if code := Execute(t.Context(), []string{"start", "--json"}, nil, &out, &errBuf, Dependencies{WorkDir: f1.RepoDir, HomeDir: f1.HomeDir, CRHome: f1.CRHome, Runner: srOK}); code != protocol.ExitApproved {
 			t.Fatalf("expected retry success exit 0, got %d stderr=%s", code, errBuf.String())
@@ -729,7 +733,7 @@ func mustReply(t *testing.T, sessionID string, payload protocol.ReplyPayload, de
 
 func registerOkLenses(sr *testutil.ScriptedRunner) {
 	sr.OnRole("hunter", testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"a.go","start_line":1,"end_line":1,"title":"probe","summary":"probe","evidence":"a.go:1","rule_or_spec_ref":"","verification_level":"none"}]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"a.go","start_line":1,"end_line":1,"title":"probe","summary":"probe Fix: verify invariant","failure_scenario":"probe triggers failure","evidence":"a.go:1","rule_or_spec_ref":"","verification_level":"none"}]}`)},
 	})
 	sr.OnRole("verification", testutil.ScriptedResponse{
 		Result: protocol.RunResult{Output: "## Verification\nNo issues found.\n"},
@@ -745,7 +749,7 @@ func defaultCleanScriptedRunner() *testutil.ScriptedRunner {
 		Result: protocol.RunResult{Output: "## Verification\nNo issues found.\n"},
 	})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[],"merges":[],"suppressed_by_precedent":[]}`)},
 	})
 	return sr
 }

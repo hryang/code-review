@@ -1,6 +1,6 @@
 # `cr` 跨模块协议、状态枚举与配置文件键树速查表
 
-本文档冻结 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 22](./specs/22-reasoning-tiering-compiled-packing-and-evidence-normalization/spec.md)共享的**退出码、状态枚举、`~/.cr/`（`CR_HOME`）持久化文件名、配置文件键树、CLI `--json` 载荷及 `Lead Reviewer` 输出 Schema**，避免多工单并行实施时出现字段名或枚举值漂移。
+本文档冻结 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 26](./specs/26-state-lifecycle-contract-tracing-and-three-state-falsification/spec.md)共享的**退出码、状态枚举、`~/.cr/`（`CR_HOME`）持久化文件名、配置文件键树、CLI `--json` 载荷及 `Lead Reviewer` 输出 Schema**，避免多工单并行实施时出现字段名或枚举值漂移。
 
 全局标志与环境变量：`--config <path>`（显式指定配置文件，优先级高于 `CR_CONFIG` 与 `<CR_HOME>/config.yaml`）、`--no-telemetry`、`CR_HOME`（默认 `~/.cr`）、`CR_CONFIG`、`CR_CAPTURE_REPLAY=1`（可选：默认关闭，在会话目录 `replay/` 下捕获 `<= 8 MiB` 脱敏提示词与原始输出供离线重放）。
 
@@ -195,8 +195,15 @@ telemetry:
       "start_line": 42,
       "end_line": 58,
       "title": "并发写入 map 未加锁导致竞态崩溃",
-      "summary": "Write 路径直接操作共享 map。",
+      "summary": "Write 路径直接操作共享 map。 Fix: 加锁并覆盖所有写出口。",
+      "failure_scenario": "并发调用 Write -> 同时写 map -> runtime fatal error",
       "evidence": "go test -race ./pkg/store 触发 WARNING: DATA RACE at cache.go:47",
+      "verdict": "confirmed",
+      "impact": "crash",
+      "source_cluster_ids": ["C-001"],
+      "source_hunters": ["primary-heavy:heavy-01"],
+      "cluster_max_priority": 1,
+      "cluster_max_confidence": 0.88,
       "rule_or_spec_ref": "CODING_STANDARDS.md#3",
       "requires_verification": true,
       "verification_level": "new_regression_test",
@@ -223,6 +230,8 @@ telemetry:
   "next_action_hint": "请修复 F-001 并运行测试，通过 cr reply 提交验证输出或附依据的 Rebuttal。"
 }
 ```
+
+> Spec 26 起，`Finding` 新增可选字段 `failure_scenario`、`verdict`、`impact`、`source_cluster_ids`、`source_hunters`、`cluster_max_priority`、`cluster_max_confidence`（后者由 Go 从来源 cluster 填充，不要求 LLM 直接输出），并持久化于 `session.json`；Round 2 delta Finding 的 `failure_scenario`/`priority`/`confidence` 为可选。`LeadRound1JSONSchema` 的 `new_findings` 不要求模型回传 `source_hunters`/`cluster_max_*`，由 Go 按 `source_cluster_ids` 填充。
 
 标准 `warnings[].code` 枚举：`"spec_source_not_found"`、`"lens_timeout"`、`"lens_failed"`、`"verification_env_unavailable"`、`"orphan_precedent_scope"`、`"unpromoted_precedents"`、`"skipped_untracked_files"`、`"corrupt_telemetry_lines"`、`"high_token_amplification"`、`"lens_max_turns"`（Spec 20：透镜触及轮次硬上限后经零工具收尾重试产出报告，内容未完成核查）、`"spec_blob_compare_failed"`（Spec 21：`cr reply` 只读 Git 对象比对 `Spec` Blob 或生成 `<spec_delta_diff>` 失败时降级告警，不阻塞回复）。
 `architecture` 透镜激活时，触发的确定性结构信号列表（`design_doc_change` | `topology_or_manifest_change` | `contract_or_boundary_change` | `substantial_code_rewrite` | `explicit_config`）同时记录于 `<cr_knowledge_pack>` 与本地遥测事件 `stats/events.jsonl`（`runner_invocation.architecture_signals`）；跳过时记录 `lens_runs[].skip_reason: "no_architectural_signals"`。`architecture` 触发零工具单轮超时兜底重试时，遥测 `stats/events.jsonl` 的 `runner_invocation.skip_or_error_code` 记录 `"zero_tool_retry_ok"` 或 `"zero_tool_retry_failed"`。Spec 20 将同一零工具重试推广到 `claude` 轮次触顶：首个调用事件记 `status: "error"`、`skip_or_error_code: "max_turns_exceeded"`，重试事件沿用上述两个值。
@@ -327,18 +336,29 @@ Round 2..N 实证预跑与后置确定性钳制（Spec 12 / Spec 21 / Spec 22）
         "start_line": 10,
         "end_line": 20,
         "title": "...",
-        "summary": "...",
+        "failure_scenario": "具体输入/状态链与错误结果",
+        "verdict": "plausible",
+        "impact": "data_loss",
+        "source_cluster_ids": ["C-001"],
+        "summary": "... Fix: 经过反事实闭环自检的根因修复范围",
         "evidence": "非空源码位置/调用链/报错堆栈引用",
         "rule_or_spec_ref": "...",
         "requires_verification": true,
         "verification_level": "new_regression_test"
       }
     ],
+    "refutations": [
+      { "cluster_id": "C-002", "file": "path/to/file.go", "start_line": 88, "end_line": 92, "title": "...", "reason": "...", "basis": "guard_line", "guard_ref": "path/to/file.go:72" }
+    ],
+    "merges": [
+      { "target_cluster_id": "C-001", "target_title": "...", "source_cluster_ids": ["C-003"], "mechanism_same": true, "trigger_same": true, "fix_same": true }
+    ],
     "suppressed_by_precedent": [
-      { "precedent_id": "...", "lens": "...", "reason": "...", "file": "path/to/file.go", "start_line": 10, "end_line": 20 }
+      { "cluster_id": "C-004", "precedent_id": "...", "lens": "...", "reason": "...", "file": "path/to/file.go", "start_line": 10, "end_line": 20 }
     ]
   }
   ```
+  Hunter 候选与 Lead Round 1 Finding 均必填 `failure_scenario`（`<=300` 字节）；`refutations[].basis` 枚举 `guard_line|type_guarantee|adr_quote|no_mechanism`，前三种 `guard_ref` 必须符合严格语法（快照 `file:line`/`adr:path:line`/`spec:path:line`）；每个 `new_findings.source_cluster_ids` 恰好 1 个 anchor cluster（同 anchor 可拆多条 finding），`merges.target_cluster_id` 必须解析到本批恰好一条保留 anchor Finding（拆分多条 Finding 的 anchor 不可作 target）且 source 不含 target、三要素布尔全真；`suppressed_by_precedent[].cluster_id` 参与覆盖；四类终态集合互斥且并集覆盖全部输入 cluster（含 `C-EMPIRICAL` 合成 cluster）。Go 侧按来源 cluster `MaxPriority` 与 `verdict`/`impact` 确定性归一化 `severity`（`confirmed`: P0/P1 -> blocking，P2 -> advisory；`plausible`: `crash|data_loss|security` -> blocking，其余 advisory）。Round 2 `delta_new_findings` 可携带可选 `failure_scenario`（`<=300` 字节）、`priority`（0–2，缺省 2）、`confidence`（0–1，缺省 0.5），缺省不改变既有状态机与退出码。
 - **第 2..N 轮增量复核（Round 2..N）**：
   ```json
   {
@@ -364,6 +384,9 @@ Round 2..N 实证预跑与后置确定性钳制（Spec 12 / Spec 21 / Spec 22）
         "end_line": 5,
         "title": "...",
         "summary": "...",
+        "failure_scenario": "可选：具体输入/状态链与错误结果（<=300 字节）",
+        "priority": 2,
+        "confidence": 0.5,
         "evidence": "...",
         "rule_or_spec_ref": "...",
         "requires_verification": true,
@@ -374,8 +397,8 @@ Round 2..N 实证预跑与后置确定性钳制（Spec 12 / Spec 21 / Spec 22）
     "suppressed_by_precedent": []
   }
   ```
-  `delta_new_findings` 返回后仍须经过引擎后置 **Delta Scope Lock** 行区间硬过滤；在 Spec 21 下，当 `delta_new_findings` 指向本轮未改动代码行且来源含 `spec`（或本轮触发 `Spec` 变更重审）时，仅当 Go 引擎解析 `rule_or_spec_ref` / `evidence` 中的 `spec_path:start-end` 并与 `<spec_delta_diff>` 在对应 `Spec` 文件上的变更行区间（扩展至所属最小 Markdown 标题小节范围）确有交集时才豁免增量锁，引用未改旧条款的条目即使标记 `is_downstream_breakage: true` 仍由 `delta_scope_lock_filtered` 拦截。输出经单根因精简规范化（`title <= 80` 字符、`summary <= 400` 字节、`<= 2` 段证据引用），`advisory` 每会话保留上限 `10` 条（按多透镜共识数降序 > 具具体规则/规格或证据引用 > 路径与起始行号字典序截留），不进入 Round 2..N `<findings_ledger>` 与 `<closed_findings_anchors>`；`IsFinalCheck` 终检仅附 `<advisory_dedupe_hints>` 单行 `file:line | title` 去重提示，不重发摘要与证据正文。
-- **Lead Reviewer 验证包与工具策略（Spec 21；Round 1 工具策略已由 Spec 23 §六取代）**：Spec 21 原 Round 1 请求为 `DisableTools: true`、`MaxTurns: 0`（Spec 23 起按候选可执行性条件开放只读工具），prompt 仅含 `<candidate_clusters>`（每簇附 `<= 6 KiB eff` 的 `<r0_snippet>`），不含 `<net_diff>`。Round 2..N 非终检请求不含 `<delta_diff>` 与 `<net_diff>`，按每条 `open`/`partial` 阻塞 **Finding** 输出 `<verification_packet finding_id="...">`（含紧凑 `history_summary`、`author_response`、匹配原文件与相关测试/引用文件的 `<delta_hunks>` 以及相关 `<cr_empirical_test_run>` 摘录），其余未归属增量以 `<unowned_delta_summary truncated="true|false">` 摘要（`<= 16 KiB eff`，超限截断）；验证包完整且无截断时 `DisableTools: true`、`MaxTurns: 0`，`IsFinalCheck` 或任何截断时 `DisableTools: false` 并在 prompt 中限定最多 `1` 轮并行 `Read`。`finding_updates` 仅输出本轮待审阻塞项（`open`/`partial`）的状态变化，Go 侧过滤非待审项。阻塞准入要求三要件（`1x–10x` 可触发条件、非空源码/文档/执行证据行、数据丢失/安全/静默假绿/崩溃/契约破坏后果）与单根因精简契约写入 Round 1 与 Round 2..N prompt；Go 侧对归一化 Lead **Finding** 执行空白折叠与 UTF-8 安全截断（标题按 rune `<= 80` 字符、摘要 `<= 400` 字节）。
+  `delta_new_findings` 返回后仍须经过引擎后置 **Delta Scope Lock** 行区间硬过滤；在 Spec 21 下，当 `delta_new_findings` 指向本轮未改动代码行且来源含 `spec`（或本轮触发 `Spec` 变更重审）时，仅当 Go 引擎解析 `rule_or_spec_ref` / `evidence` 中的 `spec_path:start-end` 并与 `<spec_delta_diff>` 在对应 `Spec` 文件上的变更行区间（扩展至所属最小 Markdown 标题小节范围）确有交集时才豁免增量锁，引用未改旧条款的条目即使标记 `is_downstream_breakage: true` 仍由 `delta_scope_lock_filtered` 拦截。输出经单根因精简规范化（`title <= 80` 字符、`summary <= 750` 字节（Spec 26 由 `400` 字节放宽；Lead Round 1 与 Hunter 的 `summary` 须以经过反事实闭环自检的 `Fix:` 收尾，Round 2 delta 保持既有状态机、`Fix:` 非强制，可选 `failure_scenario`/`priority`(0–2 默认 2)/`confidence`(0–1 默认 0.5)）、`<= 2` 段证据引用），`advisory` 每会话保留上限 `15` 条（Spec 26 由 `10` 条提升；仅对活跃 advisory（`open|partial`；closed/`lateBlocking` 不参与）在 Round 1/Reply 按来源 cluster 跨猎手共识 > 维度权重 `security > correctness > architecture > spec > standards` > 优先级/置信度 > 具体规则/规格或证据引用 > 规范路径与起始行号重排，保留既有 Finding ID，被挤出者移出活跃列表；Round 2 delta 使用 consensus=1 fallback 键；废除单猎手下纯路径字典序淘汰），不进入 Round 2..N `<findings_ledger>` 与 `<closed_findings_anchors>`；`IsFinalCheck` 终检仅附 `<advisory_dedupe_hints>` 单行 `file:line | title` 去重提示，不重发摘要与证据正文。
+- **Lead Reviewer 验证包与工具策略（Spec 21；Round 1 工具策略已由 Spec 23 §六取代）**：Spec 21 原 Round 1 请求为 `DisableTools: true`、`MaxTurns: 0`（Spec 23 起按候选可执行性条件开放只读工具），prompt 仅含 `<candidate_clusters>`（每簇附 `<= 6 KiB eff` 的 `<r0_snippet>`），不含 `<net_diff>`。Round 2..N 非终检请求不含 `<delta_diff>` 与 `<net_diff>`，按每条 `open`/`partial` 阻塞 **Finding** 输出 `<verification_packet finding_id="...">`（含紧凑 `history_summary`、`author_response`、匹配原文件与相关测试/引用文件的 `<delta_hunks>` 以及相关 `<cr_empirical_test_run>` 摘录），其余未归属增量以 `<unowned_delta_summary truncated="true|false">` 摘要（`<= 16 KiB eff`，超限截断）；验证包完整且无截断时 `DisableTools: true`、`MaxTurns: 0`，`IsFinalCheck` 或任何截断时 `DisableTools: false` 并在 prompt 中限定最多 `1` 轮并行 `Read`。`finding_updates` 仅输出本轮待审阻塞项（`open`/`partial`）的状态变化，Go 侧过滤非待审项。阻塞准入要求三要件（`1x–10x` 可触发条件、非空源码/文档/执行证据行、数据丢失/安全/静默假绿/崩溃/契约破坏后果）与单根因精简契约写入 Round 1 与 Round 2..N prompt；Go 侧对归一化 Lead **Finding** 执行空白折叠与 UTF-8 安全截断（标题按 rune `<= 80` 字符、摘要 `<= 750` 字节；Spec 26 由 `400` 字节放宽）。
 
 ## 六、Spec 23 增量协议与遥测契约（`PR-1` ～ `PR-4`）
 
@@ -394,9 +417,62 @@ Round 2..N 实证预跑与后置确定性钳制（Spec 12 / Spec 21 / Spec 22）
 - **CLI 命令扩展**：
   - `cr start --tier base|plus`：选择单猎手 `base` 或跨家族双猎手 `plus` 模式。
   - `cr bench [--repo <dir>] [--base <ref>] [--instruction <path>] [--tier base|plus] [--exec-verify] [--blind=true|false] [--hermetic=true|false]`：解析 Validation Bench `instruction.md` base64 坐标（`merge_base_sha > base_commit > base_sha > greptile-base`），默认物化盲审快照并运行 Round 1，严格向 `stdout` 输出 `{"comments": [{"file_path", "start_line", "end_line", "severity", "body"}]}` JSON；成功退出 `0`，仅运行期故障/预检失败退出 `1`。
-  - `cr bench suite --data-dir <dir> [--preset distributed-12|distributed-54|all] [--tasks ...] [--repos ...] [--max-files N] [--limit N] [--tier base|plus] [--runner <name>] [--model <model>] [--concurrency N] [--hermetic=true|false] [--blind=true|false] [--exec-verify] [--grader-cmd <cmd>] [--grader-runner claude] [--grader-model claude-sonnet-5-5] [--judge-precision] [--structured-turns 1|2] [--max-cost-usd 5.0] [--reserve-per-pr-usd X] [--json] [--out <dir>] [--keep-snapshots]`：批量评测 Validation Bench 预设/过滤子集，输出人类可读表或 `--json` 结构化 `SuiteReport`（字段：`schema_version`、`preset`、`tier`/`tier_requested`、`runner`/`runners`、`grader`/`grader_runner`/`grader_model`、`judge_runner`/`judge_model`、`hermetic`/`hermetic_mode`、`blind`、`budget_halted`/`budget_halted_reason`/`budget_overrun_usd`、`max_cost_usd`、`reserve_per_pr_usd`、`total_cost_usd`/`cost_accuracy`、`completed_prs`/`failed_prs`/`skipped_budget_prs`、`p0_p1_recall`/`overall_recall`/`raw_precision`/`judged_precision`/`f1`、`unmatched_comments`/`judged_true_positives`/`unjudged_comments`、`audit{contacted_hosts,blocked_egress_attempts,blocked_egress_scope}`、`results[]`）；`--out` 写入 `report.json`、`prs/<task>/result.json`、`review.json`、`grading.json`。预算触顶/超预留等待飞行中 PR 完成并以 `exit 0` 输出报告；存在失败 PR 时输出报告并 `exit 1`。
+  - `cr bench suite --data-dir <dir> [--preset distributed-12|distributed-54|all] [--tasks ...] [--repos ...] [--max-files N] [--limit N] [--tier base|plus] [--runner <name>] [--model <model>] [--concurrency N] [--hermetic=true|false] [--blind=true|false] [--exec-verify] [--grader-cmd <cmd>] [--grader-runner claude] [--grader-model claude-sonnet-5-5] [--judge-precision] [--structured-turns 1|2] [--max-cost-usd 5.0] [--reserve-per-pr-usd X] [--json] [--out <dir>] [--keep-snapshots]`：批量评测 Validation Bench 预设/过滤子集，输出人类可读表或 `--json` 结构化 `SuiteReport`（字段：`schema_version`、`preset`、`tier`/`tier_requested`、`runner`/`runners`、`grader`/`grader_runner`/`grader_model`、`judge_runner`/`judge_model`、`hermetic`/`hermetic_mode`、`blind`、`budget_halted`/`budget_halted_reason`/`budget_overrun_usd`、`max_cost_usd`、`reserve_per_pr_usd`、`total_cost_usd`/`cost_accuracy`、`completed_prs`/`failed_prs`/`skipped_budget_prs`、`p0_p1_recall`/`overall_recall`/`raw_precision`/`judged_precision`/`f1`、`unmatched_comments`/`judged_true_positives`/`unjudged_comments`、`audit{contacted_hosts,blocked_egress_attempts,blocked_egress_scope}`、`results[]`）；`--out` 写入 `report.json`、`prs/<task>/result.json`、`review.json`、`grading.json`（含 `pair_scores` 与 `issue_best_matches`，见 §八）及 `stage_diagnostics.json`。预算触顶/超预留等待飞行中 PR 完成并以 `exit 0` 输出报告；存在失败 PR 时输出报告并 `exit 1`。
   - **Hermetic 与盲审契约**：`--hermetic=true` 硬拒 `agy`/`qoder`/未知 Runner；`claude` 要求 `ANTHROPIC_API_KEY`/`runners.claude.api_key_env`/`apiKeyHelper` 之一并使用 `--bare`、`Read,Grep,Glob` 只读工具；`codex` 使用仅含 `auth.json` 的隔离 `CODEX_HOME` 并禁用 `browser_use`/`computer_use`/`apps`/`plugins`/`hooks`/`multi_agent`/`image_generation`；Runner 子进程经 `HTTPS_PROXY` 指向进程内白名单代理并由 macOS Seatbelt 限制出网与文件访问（Linux v0.1 Fail-Closed）。盲审快照仅含两枚合成提交（`cr-bench <snapshot@invalid>`、固定 epoch 与 `base snapshot`/`head snapshot` 消息）并剥离第三方评审/Agent 配置；`--blind=false` 保留原始提交历史但仍做配置剥离。`Round1Result` 新增 `cost_usd`/`cost_accuracy`/`invocations[]` 供预算结算。
 - **内部推理与阶段角色**：
   - `ReasoningEffort` 新增 `"xhigh"`（Codex `-c model_reasoning_effort="xhigh"`，Agy `--effort xhigh`）。
   - Stage 1 使用 `Role: "hunter"`（直出 `HunterOutputSchema` JSON）与多 LCU 全局规格对齐 `Role: "spec_contract"`；Stage 2/3 使用 `Role: "lead_reviewer"`（`LeadRound1JSONSchema` / `LeadRound2JSONSchema`）。
 - **Codex Runner 安全与计费契约**：移除 `ReadOnlyDirs -> --add-dir` 可写根映射；强制注入 `-c approval_policy="never"`、`-c web_search="disabled"`、`--disable collab`、`--disable multi_agent_v2` 及新建临时会话 `--ephemeral`；累加 `cached_input_tokens`、`cache_write_input_tokens`、`turn.completed` 轮次并钳制 `uncached_input_tokens = max(0, input - cached - cache_write)`。
+
+## 八、状态生命周期五视角、三态反证与漏斗归因协议契约（ADR-0017 / Spec 26）
+
+本节定义 [ADR-0017](./adr/0017-in-context-lifecycle-angles-and-three-state-refutation.md) 与 [Spec 26](./specs/26-state-lifecycle-contract-tracing-and-three-state-falsification/spec.md) 对 `cr v2` 协议、参数与基准产物的增量契约（注：对应 Go 实现落地前按目标契约冻结）：
+
+- **`HunterOutputSchema` 与 `LeadRound1JSONSchema` 扩展**：
+  - 候选与首轮仲裁新增必填 `failure_scenario`（具体输入/状态链与错误结果）；`LeadRound1JSONSchema` 新增 `verdict`（`"confirmed"` | `"plausible"`）。
+  - `summary` 须包含经过反事实闭环自检的 `Fix:`，UTF-8 安全截断上限由 `400` 字节放宽至 `750` 字节，`Fix:` 尾段 `<=300` 字节，`failure_scenario <=300` 字节；基准 `comments[].body` 顺序为 `**title** -> summary 非 Fix 前缀 -> Failure scenario -> Fix: 尾段 -> Evidence`，匹配关键段最坏 `80+~40+300+300=720 <= 800` 字符完整保留，summary 前缀按剩余预算截断，evidence 在 800 窗口后另设上限。
+  - 三态举证倒置：`CONFIRMED` 保留（P0/P1 → `blocking`，P2 → `advisory`）；源码存在真实无守卫缺陷机制的 `PLAUSIBLE` 保留（崩溃/丢数据/安全泄露 → `blocking`，其余 → `advisory`）；`REFUTED` 当 `basis` 为 `guard_line`/`type_guarantee`/`adr_quote` 时须引用可验证的 `guard_ref`；`basis=no_mechanism`（纯臆测、无对应代码机制）可无 `guard_ref`。
+- **聚类、装箱与 Advisory 容量参数**：
+  - `gateClusterLineDist`: `20 -> 6` 行；仅当 `(缺陷机制, 触发条件, 代码修复)` 三要素全部重合时才允许合并。
+  - 200K+ 档位重型 LCU：`HardBytes` `88 KiB -> 64 KiB`、`MaxFiles` `18 -> 8`；重型（primary 与显式 `models.plus[]`）自适应轮次 `MaxTurns = min(10, max(5, 4 + len(Files)))`，light 保持 `StructuredMaxTurns` 归一化（默认 1，bench 默认 2），`spec_contract` 3、falsifier 4；`<=8` 文件且有效 diff `<=64 KiB` 才单重型 LCU，10–15 文件在字节允许时拆 2 片；bench heavy 预留按 `projected_heavy_units=max(1,ceil(changed_files/8))` × `adaptive_turn_factor=max(1, ceil(adaptiveMaxTurns/6.0))` 放大。
+  - `AdvisorySessionCap`: `10 -> 15`；`LeadNewFinding`/`Finding` 透传 `source_cluster_ids` 与来源 cluster 元数据（`source_hunters`、`cluster_max_priority`、`cluster_max_confidence`），排序权重同上；仅对活跃 advisory（`open|partial`；closed 与 `lateBlocking` 不参与）在 Round 1/Reply 会话全量重排保留前 15 条，保留既有 Finding ID（输出为排序顺序），被挤出者从 `state.Findings` 活跃列表移除；Round 2 delta 使用 fallback 键（consensus=1、lenses 维度权重、可选 `priority` 默认 2、可选 `confidence` 默认 0.5）。
+- **`Round1Result.StageDiagnostics` 与 `prs/<task>/stage_diagnostics.json`**：
+  - 零 Token 采集四阶段漏斗计数与受限丢弃摘要（不改变单 PR `cr bench` 严格向 `stdout` 输出 `{"comments": [...]}` 的契约）：
+    ```json
+    {
+      "schema_version": 1,
+      "truncated": false,
+      "stage1_candidates": 4,
+      "stage2a_dropped_count": 1,
+      "stage2a_surviving_candidates": 3,
+      "stage2a_clusters": 2,
+      "stage2_synthetic_clusters": 0,
+      "stage2_synthetic_candidates": 0,
+      "stage2a_dropped": [
+        { "file": "pkg/unrelated.go", "line": 41, "candidate_count": 1, "reason": "off_diff" }
+      ],
+      "stage2b_refuted_clusters": 1,
+      "stage2b_refuted_candidates": 1,
+      "stage2b_merged_clusters": 0,
+      "stage2b_merged_candidates": 0,
+      "stage2b_suppressed_clusters": 0,
+      "stage2b_suppressed_candidates": 0,
+      "stage2b_kept_clusters": 1,
+      "stage2b_kept_candidates": 2,
+      "stage2b_dropped": [
+        { "cluster_id": "C-002", "file": "pkg/wal/index.go", "line": 88, "candidate_count": 1, "reason": "refuted_with_guard", "guard_ref": "pkg/wal/index.go:72" }
+      ],
+      "stage2b_merged": [],
+      "stage2b_suppressed": [],
+      "advisory_trimmed_findings": 0,
+      "advisory_trimmed": [],
+      "final_findings": 2,
+      "final_kept_findings_emitted": 2
+    }
+    ```
+  - `hasEmpiricalFailure` 时合成 `C-EMPIRICAL` 并追加到第一个 falsifier batch，计入 `stage2_synthetic_clusters/candidates`（缺省 0，不并入 `stage1_candidates`/`stage2a_surviving_*`）。计数闭合：`stage1_candidates == stage2a_dropped_count + stage2a_surviving_candidates`；`stage2a_clusters + stage2_synthetic_clusters == refuted_clusters + merged_clusters + suppressed_clusters + kept_clusters`；`stage2a_surviving_candidates + stage2_synthetic_candidates == refuted_candidates + merged_candidates + suppressed_candidates + kept_candidates`；`final_kept_findings_emitted == final_findings + advisory_trimmed_findings`；`stage2a_dropped[].reason ∈ {invalid_file, missing_content, off_diff, precedent}`；`stage2b_dropped[].reason ∈ {refuted_with_guard, refuted_no_mechanism}`；摘要 `<= 120` runes、JSON `<= 16 KiB`（超限截断明细并置 `truncated: true`，计数不截断）。`StageDiagnostics` 不写入 `session.json` 或 `cr start --json`；`--out` 对每个已派发 PR 写出 `stage_diagnostics.json`（无 Round 1 结果的失败 PR 写 `{schema_version:1,available:false,error}`；`skipped_budget` 不写）。
+- **`grading.json` 逐对打分持久化**：
+  - `pair_scores_source`：`builtin` | `external_best_only` | `external_unavailable`；
+  - `pair_scores[]`：保存全部 `(issue_index, comment_index, confidence)` 三元组并按 `(issue_index, comment_index)` 升序排列；零 issue/零 comment 时无论来源均为 `[]`；否则外部 `--grader-cmd` 恒为 `null`；
+  - `issue_best_matches[]`：按 Ground Truth 顺序每条缺陷一条，字段 `issue_id`、可空 `best_comment_index`（无配对/无法反查 `null`）、可空 `best_confidence`（builtin 恒取全部 pairs 的 argmax 评论，低于 0.6 的 0.55 必须保留；仅无配对/无 comment 为 `null`；external 无 `confidence` 字段为 `null`）、`matched`（builtin: `best_comment_index != null && best_confidence != null && best_confidence >= 0.6`；external: 按 `found`），用于识别 `0.50–0.59` 擦边样本；外部按规范化 `filePath`+`line`+`body` 精确反查 `matchedComment`，重复取最小下标；保留既有 `unmatchedComments`/`issueResults`。
+- **`cr eval` 回归接口兼容扩展**：`--case` 支持逗号分隔多个 case ID（trim/去重；未知 ID 启动前 `exit 1`）；评测 `Anchor` 新增向后兼容 `required_keywords`（同一条 Finding AND 命中，缺省不启用），`keywords` 保持 OR；关键词检索面包含 `Finding.FailureScenario`。

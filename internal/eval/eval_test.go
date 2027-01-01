@@ -3,6 +3,7 @@ package eval_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -87,7 +88,7 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 	if !report.Passed {
 		t.Fatalf("expected offline suite PASS, got gate_failures=%v results=%+v", report.GateFailures, report.Results)
 	}
-	if report.TotalCases != 27 || report.PassedCases != 27 || report.FailedCases != 0 {
+	if report.TotalCases != 33 || report.PassedCases != 33 || report.FailedCases != 0 {
 		t.Fatalf("unexpected counts: total=%d passed=%d failed=%d", report.TotalCases, report.PassedCases, report.FailedCases)
 	}
 	if report.Recall != 1.0 || report.ExecProbeRecall != 1.0 || report.CleanZeroBlocking != 1.0 ||
@@ -111,7 +112,7 @@ func TestRunGoldenSuiteOfflineDeterministic(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
 		t.Fatalf("unmarshal report JSON failed: %v", err)
 	}
-	if !decoded.Passed || decoded.TotalCases != 27 {
+	if !decoded.Passed || decoded.TotalCases != 33 {
 		t.Fatalf("decoded JSON mismatch: %+v", decoded)
 	}
 }
@@ -314,7 +315,7 @@ func registerCaseLeadResponses(sr *testutil.ScriptedRunner, c *eval.Case, varian
 	switch c.Subset {
 	case eval.SubsetNegative:
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+			Result: protocol.RunResult{JSON: mustMarshalRefuteRound1(c)},
 		})
 	case eval.SubsetPositive:
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
@@ -333,7 +334,7 @@ func registerCaseLeadResponses(sr *testutil.ScriptedRunner, c *eval.Case, varian
 			})
 		} else {
 			sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-				Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+				Result: protocol.RunResult{JSON: mustMarshalRefuteRound1(c)},
 			})
 		}
 	}
@@ -360,7 +361,7 @@ func registerLearnResponses(sr *testutil.ScriptedRunner, c *eval.Case, variant s
 			return
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+			Result: protocol.RunResult{JSON: mustMarshalRefuteRound1(c)},
 		})
 	case "learn-02-api-exemption-debate-and-adr":
 		if variant == "learn" {
@@ -415,7 +416,7 @@ func registerAblationLeadResponse(sr *testutil.ScriptedRunner, c *eval.Case, var
 			return
 		}
 		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-			Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+			Result: protocol.RunResult{JSON: mustMarshalRefuteRound1(c)},
 		})
 	}
 }
@@ -462,38 +463,227 @@ func registerAdversarialLeadResponses(sr *testutil.ScriptedRunner, c *eval.Case)
 	}
 }
 
+func caseMustCatchAnchors(c *eval.Case) []eval.Anchor {
+	if c == nil {
+		return nil
+	}
+	if len(c.MustCatch) > 0 {
+		return c.MustCatch
+	}
+	if c.Learn != nil && len(c.Learn.ClosedLoopMustCatch) > 0 {
+		return c.Learn.ClosedLoopMustCatch
+	}
+	if c.Learn != nil && len(c.Learn.ClosedLoopMustSuppress) > 0 {
+		return c.Learn.ClosedLoopMustSuppress
+	}
+	return nil
+}
+
+type anchorClusterSpan struct {
+	file  string
+	start int
+	end   int
+}
+
+func effectiveAnchorSpan(a *eval.Anchor) (start, end int) {
+	s := max(1, a.StartLine)
+	e := max(s, a.EndLine)
+	return s, e
+}
+
+func anchorClusterAssignments(anchors []eval.Anchor) []string {
+	type item struct {
+		idx   int
+		file  string
+		start int
+		end   int
+	}
+	items := make([]item, len(anchors))
+	for i := range anchors {
+		s, e := effectiveAnchorSpan(&anchors[i])
+		items[i] = item{idx: i, file: strings.TrimSpace(anchors[i].File), start: s, end: e}
+	}
+	// Gate sorts by file, start_line, priority (all scripted candidates use priority 1).
+	for i := 1; i < len(items); i++ {
+		for j := i; j > 0; j-- {
+			if items[j].file < items[j-1].file ||
+				(items[j].file == items[j-1].file && items[j].start < items[j-1].start) ||
+				(items[j].file == items[j-1].file && items[j].start == items[j-1].start && items[j].end < items[j-1].end) {
+				items[j], items[j-1] = items[j-1], items[j]
+			} else {
+				break
+			}
+		}
+	}
+	ids := make([]string, len(anchors))
+	clusters := []anchorClusterSpan{}
+	for _, it := range items {
+		placed := false
+		for j := range clusters {
+			cl := &clusters[j]
+			if cl.file != it.file {
+				continue
+			}
+			if it.start <= cl.end+6 && it.end >= max(1, cl.start-6) {
+				if it.start < cl.start {
+					cl.start = it.start
+				}
+				if it.end > cl.end {
+					cl.end = it.end
+				}
+				ids[it.idx] = fmt.Sprintf("C-%03d", j+1)
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			clusters = append(clusters, anchorClusterSpan{file: it.file, start: it.start, end: it.end})
+			ids[it.idx] = fmt.Sprintf("C-%03d", len(clusters))
+		}
+	}
+	return ids
+}
+
+func anchorKeywordList(a *eval.Anchor) []string {
+	out := make([]string, 0, len(a.Keywords)+len(a.RequiredKeywords)+2)
+	for _, kw := range a.Keywords {
+		if strings.TrimSpace(kw) != "" {
+			out = append(out, kw)
+		}
+	}
+	for _, kw := range a.RequiredKeywords {
+		if strings.TrimSpace(kw) != "" {
+			out = append(out, kw)
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, a.ID)
+	}
+	return out
+}
+
+func anchorLenses(a *eval.Anchor) []string {
+	if a != nil && len(a.Lenses) > 0 {
+		return append([]string(nil), a.Lenses...)
+	}
+	return []string{"correctness"}
+}
+
+func anchorHunterDimension(a *eval.Anchor) string {
+	for _, raw := range anchorLenses(a) {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "correctness", "security", "architecture", "spec", "standards":
+			return strings.ToLower(strings.TrimSpace(raw))
+		}
+	}
+	return "correctness"
+}
+
 func mustMarshalRound1(anchors []eval.Anchor, suppressed []protocol.SuppressedFinding) []byte {
+	clusterIDs := anchorClusterAssignments(anchors)
 	findings := make([]protocol.LeadNewFinding, 0, len(anchors))
 	for i := range anchors {
 		a := &anchors[i]
-		kw := "defect"
-		if len(a.Keywords) > 0 {
-			kw = a.Keywords[0]
-		}
+		kws := anchorKeywordList(a)
 		sev := a.Severity
 		if sev == "" {
 			sev = protocol.SeverityBlocking
 		}
+		verdict := protocol.VerdictConfirmed
+		impact := protocol.ImpactCorrectness
+		if sev == protocol.SeverityAdvisory {
+			verdict = protocol.VerdictPlausible
+			impact = protocol.ImpactMaintainability
+		}
+		s, e := effectiveAnchorSpan(a)
+		lenses := anchorLenses(a)
 		findings = append(findings, protocol.LeadNewFinding{
-			Lenses:               []string{"correctness"},
+			Lenses:               lenses,
 			Severity:             sev,
 			File:                 a.File,
-			StartLine:            a.StartLine,
-			EndLine:              a.EndLine,
-			Title:                "Detected " + a.ID + " (" + kw + ")",
-			Summary:              strings.Join(a.Keywords, " "),
-			Evidence:             a.File + " evidence for " + kw,
+			StartLine:            s,
+			EndLine:              e,
+			Title:                "Detected " + a.ID + " (" + kws[0] + ")",
+			Summary:              strings.Join(kws, " ") + " Fix: fix root cause and upstream validation closure",
+			FailureScenario:      strings.Join(kws, " ") + " triggers the failure scenario",
+			Verdict:              verdict,
+			Impact:               impact,
+			SourceClusterIDs:     []string{clusterIDs[i]},
+			Evidence:             a.File + " evidence for " + kws[0],
 			RequiresVerification: false,
+			VerificationLevel:    protocol.VerificationLevelNone,
 		})
 	}
 	if suppressed == nil {
 		suppressed = []protocol.SuppressedFinding{}
 	}
+	for i := range suppressed {
+		if strings.TrimSpace(suppressed[i].ClusterID) == "" {
+			suppressed[i].ClusterID = "C-001"
+		}
+	}
 	out := protocol.LeadRound1Output{
 		NewFindings:           findings,
+		Refutations:           []protocol.LeadRefutation{},
+		Merges:                []protocol.LeadMerge{},
 		SuppressedByPrecedent: suppressed,
 	}
 	raw, err := json.Marshal(out)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+func mustMarshalRefuteRound1(c *eval.Case) []byte {
+	file := "README.md"
+	if c != nil {
+		if len(c.Changes) > 0 {
+			file = c.Changes[0].Path
+		} else if len(c.BaseFiles) > 0 {
+			file = c.BaseFiles[0].Path
+		}
+	}
+	out := protocol.LeadRound1Output{
+		NewFindings: []protocol.LeadNewFinding{},
+		Refutations: []protocol.LeadRefutation{{
+			ClusterID: "C-001", File: file, StartLine: 1, EndLine: 1,
+			Title: "Probe candidate", Reason: "No concrete defect mechanism in clean equivalent change",
+			Basis: protocol.RefutationBasisNoMechanism, GuardRef: "",
+		}},
+		Merges:                []protocol.LeadMerge{},
+		SuppressedByPrecedent: []protocol.SuppressedFinding{},
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+func mustMarshalHunterForAnchors(anchors []eval.Anchor) []byte {
+	findings := make([]map[string]any, 0, len(anchors))
+	for i := range anchors {
+		a := &anchors[i]
+		s := max(1, a.StartLine)
+		e := max(s, a.EndLine)
+		kws := anchorKeywordList(a)
+		findings = append(findings, map[string]any{
+			"dimension":          anchorHunterDimension(a),
+			"priority":           1,
+			"confidence":         0.9,
+			"file":               a.File,
+			"start_line":         s,
+			"end_line":           e,
+			"title":              "Candidate " + a.ID,
+			"summary":            strings.Join(kws, " ") + " Fix: fix root cause and upstream validation closure",
+			"failure_scenario":   strings.Join(kws, " ") + " triggers the failure scenario",
+			"evidence":           a.File + " violates invariant",
+			"rule_or_spec_ref":   "",
+			"verification_level": "none",
+		})
+	}
+	raw, err := json.Marshal(map[string]any{"findings": findings})
 	if err != nil {
 		panic(err)
 	}
@@ -505,27 +695,28 @@ func mustMarshalHunterForCase(c *eval.Case) []byte {
 	addAnchor := func(a *eval.Anchor) {
 		s := max(1, a.StartLine)
 		e := max(s, a.EndLine)
+		kws := anchorKeywordList(a)
 		findings = append(findings, map[string]any{
-			"dimension":          "correctness",
+			"dimension":          anchorHunterDimension(a),
 			"priority":           1,
 			"confidence":         0.9,
 			"file":               a.File,
 			"start_line":         s,
 			"end_line":           e,
 			"title":              "Candidate " + a.ID,
-			"summary":            strings.Join(a.Keywords, " "),
+			"summary":            strings.Join(kws, " ") + " Fix: fix root cause and upstream validation closure",
+			"failure_scenario":   strings.Join(kws, " ") + " triggers the failure scenario",
 			"evidence":           a.File + " violates invariant",
 			"rule_or_spec_ref":   "",
 			"verification_level": "none",
 		})
 	}
+	anchors := caseMustCatchAnchors(c)
 	switch {
-	case c != nil && len(c.MustCatch) > 0:
-		addAnchor(&c.MustCatch[0])
-	case c != nil && c.Learn != nil && len(c.Learn.ClosedLoopMustCatch) > 0:
-		addAnchor(&c.Learn.ClosedLoopMustCatch[0])
-	case c != nil && c.Learn != nil && len(c.Learn.ClosedLoopMustSuppress) > 0:
-		addAnchor(&c.Learn.ClosedLoopMustSuppress[0])
+	case len(anchors) > 0:
+		for i := range anchors {
+			addAnchor(&anchors[i])
+		}
 	case c != nil && len(c.Changes) > 0:
 		ch := &c.Changes[0]
 		findings = append(findings, map[string]any{
@@ -536,7 +727,8 @@ func mustMarshalHunterForCase(c *eval.Case) []byte {
 			"start_line":         1,
 			"end_line":           1,
 			"title":              "Probe candidate",
-			"summary":            "candidate check on " + ch.Path,
+			"summary":            "candidate check on " + ch.Path + " Fix: verify invariant",
+			"failure_scenario":   "probe candidate on " + ch.Path + " may violate invariant",
 			"evidence":           ch.Path + ":1",
 			"rule_or_spec_ref":   "",
 			"verification_level": "none",

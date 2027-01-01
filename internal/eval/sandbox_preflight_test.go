@@ -92,9 +92,9 @@ func TestRunCaseWithOptionsSandboxProbeInjectionPreflightsCases(t *testing.T) {
 		calls++
 		sr := testutil.NewScriptedRunner()
 		for _, role := range []string{"hunter", "spec_contract", "verification"} {
-			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":2,"confidence":0.5,"file":"pkg/a.go","start_line":1,"end_line":1,"title":"probe","summary":"probe","evidence":"pkg/a.go:1","rule_or_spec_ref":"","verification_level":"none"}]}`)}})
+			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":2,"confidence":0.5,"file":"pkg/a.go","start_line":1,"end_line":1,"title":"probe","summary":"probe Fix: verify invariant","failure_scenario":"probe triggers failure on pkg/a.go","evidence":"pkg/a.go:1","rule_or_spec_ref":"","verification_level":"none"}]}`)}})
 		}
-		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)}})
+		sr.OnRole("lead_reviewer", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[{"cluster_id":"C-001","file":"pkg/a.go","start_line":1,"end_line":1,"title":"probe","reason":"no concrete defect mechanism","basis":"no_mechanism","guard_ref":""}],"merges":[],"suppressed_by_precedent":[]}`)}})
 		return sr
 	}
 
@@ -197,9 +197,9 @@ runners:
 		crHome:  f.CRHome,
 	}
 	sr := testutil.NewScriptedRunner()
-	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"pkg/a.go","start_line":1,"end_line":1,"title":"probe","summary":"probe","evidence":"pkg/a.go:1","rule_or_spec_ref":"","verification_level":"none"}]}`)}})
+	sr.SetDefault(testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"findings":[{"dimension":"correctness","priority":1,"confidence":0.9,"file":"pkg/a.go","start_line":1,"end_line":1,"title":"probe","summary":"probe Fix: verify invariant","failure_scenario":"probe triggers failure on pkg/a.go","evidence":"pkg/a.go:1","rule_or_spec_ref":"","verification_level":"none"}]}`)}})
 	sr.OnRole("lead_reviewer", testutil.ScriptedResponse{
-		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"suppressed_by_precedent":[]}`)},
+		Result: protocol.RunResult{JSON: []byte(`{"new_findings":[],"refutations":[{"cluster_id":"C-001","file":"pkg/a.go","start_line":1,"end_line":1,"title":"probe","reason":"no concrete defect mechanism","basis":"no_mechanism","guard_ref":""}],"merges":[],"suppressed_by_precedent":[]}`)},
 	})
 
 	orch, err := newEvalOrchestrator(ws, sr, RunOptions{BaseConfig: &baseCfg})

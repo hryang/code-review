@@ -43,7 +43,7 @@ case "$prompt" in
       *"--tools Read,Grep,Glob"*) ;;
       *) echo "missing read-only tools lock on hunter: $*" >&2; exit 7 ;;
     esac
-    printf '%%s\n' '{"session_id":"qoder-hunter-ephemeral","is_error":false,"result":"{\"findings\":[{\"dimension\":\"correctness\",\"priority\":1,\"confidence\":0.9,\"file\":\"auth/token.go\",\"start_line\":5,\"end_line\":5,\"title\":\"stub validation\",\"summary\":\"token validation always returns true\",\"evidence\":\"auth/token.go:5\",\"rule_or_spec_ref\":\"\",\"verification_level\":\"none\"}]}","usage":{"input_tokens":5,"output_tokens":3}}'
+    printf '%%s\n' '{"session_id":"qoder-hunter-ephemeral","is_error":false,"result":"{\"findings\":[{\"dimension\":\"correctness\",\"priority\":1,\"confidence\":0.9,\"file\":\"auth/token.go\",\"start_line\":5,\"end_line\":5,\"title\":\"stub validation\",\"summary\":\"token validation always returns true Fix: validate non-empty token\",\"failure_scenario\":\"empty token passes stub validation\",\"evidence\":\"auth/token.go:5\",\"rule_or_spec_ref\":\"\",\"verification_level\":\"none\"}]}","usage":{"input_tokens":5,"output_tokens":3}}'
     ;;
   *"<cr_falsifier"*|*"<cr_reply_verifier"*)
     count=0
@@ -61,7 +61,7 @@ case "$prompt" in
         *"[SCHEMA_VALIDATION_ERROR]"*) ;;
         *) echo "missing SCHEMA_VALIDATION_ERROR on retry" >&2; exit 2 ;;
       esac
-      printf '%%s\n' '{"session_id":"qoder-lead-1","is_error":false,"result":"{\"new_findings\":[{\"lenses\":[\"spec\",\"correctness\"],\"severity\":\"blocking\",\"file\":\"auth/token.go\",\"start_line\":5,\"end_line\":5,\"title\":\"Always returns true\",\"summary\":\"Token validation is stubbed\",\"evidence\":\"auth/token.go:5 return true\",\"rule_or_spec_ref\":\"rfcs/auth.md\",\"requires_verification\":false,\"verification_level\":\"none\"}],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":20,"output_tokens":10}}'
+      printf '%%s\n' '{"session_id":"qoder-lead-1","is_error":false,"result":"{\"new_findings\":[{\"lenses\":[\"spec\",\"correctness\"],\"severity\":\"blocking\",\"file\":\"auth/token.go\",\"start_line\":5,\"end_line\":5,\"title\":\"Always returns true\",\"summary\":\"Token validation is stubbed Fix: validate non-empty token\",\"failure_scenario\":\"empty token passes stub validation\",\"verdict\":\"confirmed\",\"impact\":\"correctness\",\"source_cluster_ids\":[\"C-001\"],\"evidence\":\"auth/token.go:5 return true\",\"rule_or_spec_ref\":\"rfcs/auth.md\",\"requires_verification\":false,\"verification_level\":\"none\"}],\"refutations\":[],\"merges\":[],\"suppressed_by_precedent\":[]}","usage":{"input_tokens":20,"output_tokens":10}}'
       exit 0
     fi
     case "$*" in

@@ -78,16 +78,17 @@ type PrecedentSpec struct {
 
 // Anchor defines a structural and semantic assertion over Findings.
 type Anchor struct {
-	ID           string                   `json:"id,omitempty"             yaml:"id,omitempty"`
-	File         string                   `json:"file"                     yaml:"file"`
-	StartLine    int                      `json:"start_line,omitempty"     yaml:"start_line,omitempty"`
-	EndLine      int                      `json:"end_line,omitempty"       yaml:"end_line,omitempty"`
-	AltFile      string                   `json:"alt_file,omitempty"       yaml:"alt_file,omitempty"`
-	AltStartLine int                      `json:"alt_start_line,omitempty" yaml:"alt_start_line,omitempty"`
-	AltEndLine   int                      `json:"alt_end_line,omitempty"   yaml:"alt_end_line,omitempty"`
-	Keywords     []string                 `json:"keywords,omitempty"       yaml:"keywords,omitempty"`
-	Lenses       []string                 `json:"lenses,omitempty"         yaml:"lenses,omitempty"`
-	Severity     protocol.FindingSeverity `json:"severity,omitempty"       yaml:"severity,omitempty"`
+	ID               string                   `json:"id,omitempty"             yaml:"id,omitempty"`
+	File             string                   `json:"file"                     yaml:"file"`
+	StartLine        int                      `json:"start_line,omitempty"     yaml:"start_line,omitempty"`
+	EndLine          int                      `json:"end_line,omitempty"       yaml:"end_line,omitempty"`
+	AltFile          string                   `json:"alt_file,omitempty"       yaml:"alt_file,omitempty"`
+	AltStartLine     int                      `json:"alt_start_line,omitempty" yaml:"alt_start_line,omitempty"`
+	AltEndLine       int                      `json:"alt_end_line,omitempty"   yaml:"alt_end_line,omitempty"`
+	Keywords         []string                 `json:"keywords,omitempty"          yaml:"keywords,omitempty"`
+	RequiredKeywords []string                 `json:"required_keywords,omitempty" yaml:"required_keywords,omitempty"`
+	Lenses           []string                 `json:"lenses,omitempty"            yaml:"lenses,omitempty"`
+	Severity         protocol.FindingSeverity `json:"severity,omitempty"       yaml:"severity,omitempty"`
 }
 
 // VerificationSpec is the YAML/JSON-tagged mirror of protocol.VerificationEvidence.

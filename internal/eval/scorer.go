@@ -101,6 +101,9 @@ func MatchAnchor(anchor *Anchor, findings []protocol.Finding) bool {
 		if !anchorKeywordsMatch(anchor.Keywords, f) {
 			continue
 		}
+		if !anchorRequiredKeywordsMatch(anchor.RequiredKeywords, f) {
+			continue
+		}
 		return true
 	}
 	return false
@@ -157,11 +160,15 @@ func anchorRangeOverlap(aStart, aEnd int, f *protocol.Finding) bool {
 	return fStart <= aEnd && fEnd >= aStart
 }
 
+func anchorHaystack(f *protocol.Finding) string {
+	return strings.ToLower(f.Title + "\n" + f.Summary + "\n" + f.FailureScenario + "\n" + f.Evidence)
+}
+
 func anchorKeywordsMatch(keywords []string, f *protocol.Finding) bool {
 	if len(keywords) == 0 {
 		return true
 	}
-	haystack := strings.ToLower(f.Title + "\n" + f.Summary + "\n" + f.Evidence)
+	haystack := anchorHaystack(f)
 	for _, kw := range keywords {
 		trimmed := strings.ToLower(strings.TrimSpace(kw))
 		if trimmed != "" && strings.Contains(haystack, trimmed) {
@@ -169,6 +176,20 @@ func anchorKeywordsMatch(keywords []string, f *protocol.Finding) bool {
 		}
 	}
 	return false
+}
+
+func anchorRequiredKeywordsMatch(keywords []string, f *protocol.Finding) bool {
+	if len(keywords) == 0 {
+		return true
+	}
+	haystack := anchorHaystack(f)
+	for _, kw := range keywords {
+		trimmed := strings.ToLower(strings.TrimSpace(kw))
+		if trimmed != "" && !strings.Contains(haystack, trimmed) {
+			return false
+		}
+	}
+	return true
 }
 
 // RunSuite executes all evaluation Cases via the real cli.Execute seam using

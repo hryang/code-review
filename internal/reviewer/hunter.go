@@ -2,7 +2,6 @@ package reviewer
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -168,7 +167,6 @@ func buildHunterJobs(cfg *config.Config, plan *ChangePlan, tier protocol.ReviewT
 		role:         roleHunter,
 		disableTools: false,
 		effort:       protocol.ReasoningEffortHigh,
-		maxTurns:     hunterMaxTurns,
 	}
 	lightSpec := hunterSpec{
 		id:           "primary-light",
@@ -186,11 +184,13 @@ func buildHunterJobs(cfg *config.Config, plan *ChangePlan, tier protocol.ReviewT
 	jobs := make([]hunterJob, 0, len(plan.HeavyLCUs)*2+len(plan.LightLCUs)+1)
 	for i := range plan.HeavyLCUs {
 		lcu := &plan.HeavyLCUs[i]
-		jobs = append(jobs, hunterJob{spec: primaryHeavy, lcu: lcu, prompt: buildHunterPrompt(plan, lcu, true)})
+		spec := primaryHeavy
+		spec.maxTurns = adaptiveMaxTurnsForFiles(len(lcu.Files))
+		jobs = append(jobs, hunterJob{spec: spec, lcu: lcu, prompt: buildHunterPrompt(plan, lcu, true, spec.maxTurns)})
 	}
 	for i := range plan.LightLCUs {
 		lcu := &plan.LightLCUs[i]
-		jobs = append(jobs, hunterJob{spec: lightSpec, lcu: lcu, prompt: buildHunterPrompt(plan, lcu, false)})
+		jobs = append(jobs, hunterJob{spec: lightSpec, lcu: lcu, prompt: buildHunterPrompt(plan, lcu, false, lightSpec.maxTurns)})
 	}
 	if tier == protocol.ReviewTierPlus && len(plan.HeavyLCUs) > 0 {
 		secSpecs, warn := resolvePlusSecondarySpecs(cfg, primaryHeavy.runnerName, disableAutoDiscovery)
@@ -200,7 +200,9 @@ func buildHunterJobs(cfg *config.Config, plan *ChangePlan, tier protocol.ReviewT
 		for _, sec := range secSpecs {
 			for i := range plan.HeavyLCUs {
 				lcu := &plan.HeavyLCUs[i]
-				jobs = append(jobs, hunterJob{spec: sec, lcu: lcu, prompt: buildHunterPrompt(plan, lcu, true)})
+				spec := sec
+				spec.maxTurns = adaptiveMaxTurnsForFiles(len(lcu.Files))
+				jobs = append(jobs, hunterJob{spec: spec, lcu: lcu, prompt: buildHunterPrompt(plan, lcu, true, spec.maxTurns)})
 			}
 		}
 	}
@@ -259,7 +261,7 @@ func (o *Orchestrator) executeHunterJob(
 	}
 
 	start := o.now()
-	res, retried, runErr := runWithZeroToolFallback(ctx, r, &req, label)
+	res, parsed, retried, runErr := runWithContractRetry(ctx, r, &req, label, validateAndNormalizeHunterRaw)
 	dur := res.Duration
 	if dur <= 0 {
 		dur = o.now().Sub(start)
@@ -297,19 +299,6 @@ func (o *Orchestrator) executeHunterJob(
 		return nil, summary, tokens, fmt.Errorf("hunter %s failed: %w", label, runErr)
 	}
 
-	raw := extractCleanJSON(res.JSON)
-	if len(raw) == 0 {
-		raw = extractCleanJSON([]byte(res.Output))
-	}
-	var parsed HunterOutput
-	if len(raw) > 0 {
-		if decErr := json.Unmarshal(raw, &parsed); decErr != nil {
-			summary.Status = statusError
-			summary.SkipReason = "invalid_json"
-			return nil, summary, tokens, fmt.Errorf("hunter %s decode JSON: %w", label, decErr)
-		}
-	}
-
 	lcuID := "global"
 	lcuKind := LCUHeavy
 	if job.lcu != nil {
@@ -345,7 +334,6 @@ func resolvePlusSecondarySpecs(cfg *config.Config, primaryRunner string, disable
 				isSecondary:  true,
 				disableTools: false,
 				effort:       protocol.ReasoningEffortHigh,
-				maxTurns:     hunterMaxTurns,
 			})
 		}
 		return specs, nil
@@ -379,7 +367,6 @@ func resolvePlusSecondarySpecs(cfg *config.Config, primaryRunner string, disable
 				isSecondary:  true,
 				disableTools: false,
 				effort:       protocol.ReasoningEffortHigh,
-				maxTurns:     hunterMaxTurns,
 			}}, nil
 		}
 	}
@@ -388,6 +375,13 @@ func resolvePlusSecondarySpecs(cfg *config.Config, primaryRunner string, disable
 		Code:    "plus_fallback_base",
 		Message: "tier plus requested but no models.plus or distinct cross-family runner found; running base tier",
 	}
+}
+
+func adaptiveMaxTurnsForFiles(files int) int {
+	if files < 0 {
+		files = 0
+	}
+	return min(10, max(5, 4+files))
 }
 
 func normalizedStructuredTurns(turns int) int {

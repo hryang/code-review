@@ -16,7 +16,7 @@ import (
 
 const (
 	gateHunkPadLines    = 5
-	gateClusterLineDist = 20
+	gateClusterLineDist = 6
 )
 
 type lineSpan struct {
@@ -25,16 +25,17 @@ type lineSpan struct {
 }
 
 type candidateCluster struct {
-	ID          string
-	Package     string
-	File        string
-	StartLine   int
-	EndLine     int
-	MaxPriority int
-	Dimensions  []string
-	Hunters     []string
-	CrossFamily bool
-	Findings    []hunterCandidate
+	ID            string
+	Package       string
+	File          string
+	StartLine     int
+	EndLine       int
+	MaxPriority   int
+	MaxConfidence float64
+	Dimensions    []string
+	Hunters       []string
+	CrossFamily   bool
+	Findings      []hunterCandidate
 }
 
 type gateResult struct {
@@ -43,6 +44,7 @@ type gateResult struct {
 	RawCount       int
 	ValidCount     int
 	DroppedOffDiff int
+	Dropped        []protocol.Stage2ADroppedEntry
 }
 
 var (
@@ -51,7 +53,12 @@ var (
 )
 
 func runDeterministicGate(plan *ChangePlan, raw []hunterCandidate) gateResult {
-	res := gateResult{RawCount: len(raw)}
+	res := gateResult{RawCount: len(raw), Dropped: []protocol.Stage2ADroppedEntry{}}
+	recordDrop := func(rawFile string, line int, reason, precedentID string) {
+		res.Dropped = append(res.Dropped, protocol.Stage2ADroppedEntry{
+			File: rawFile, Line: max(0, line), CandidateCount: 1, Reason: reason, PrecedentID: precedentID,
+		})
+	}
 	if len(raw) == 0 {
 		return res
 	}
@@ -71,11 +78,21 @@ func runDeterministicGate(plan *ChangePlan, raw []hunterCandidate) gateResult {
 		c := raw[i]
 		norm := normalizeRepoPath(c.File)
 		if norm == "" {
+			recordDrop(c.File, c.StartLine, "invalid_file", "")
 			continue
 		}
 		isDeleted := deletedFiles[norm]
 		lineCount, exists := probeFileLineCount(plan, norm, isDeleted, lineCountCache)
-		if !exists && !changedSet[norm] {
+		if !exists {
+			if changedSet[norm] {
+				recordDrop(norm, c.StartLine, "missing_content", "")
+			} else {
+				recordDrop(norm, c.StartLine, "invalid_file", "")
+			}
+			continue
+		}
+		if lineCount == 0 {
+			recordDrop(norm, c.StartLine, "missing_content", "")
 			continue
 		}
 		c.File = norm
@@ -85,11 +102,13 @@ func runDeterministicGate(plan *ChangePlan, raw []hunterCandidate) gateResult {
 		citesDiff := citesDiffCausality(&c, changedSet, symbols)
 		if !onDiff && !citesDiff {
 			res.DroppedOffDiff++
+			recordDrop(norm, c.StartLine, "off_diff", "")
 			continue
 		}
 
 		if sup, matched := matchExemptionPrecedent(plan.Precedents, &c); matched {
 			res.Suppressed = append(res.Suppressed, sup)
+			recordDrop(norm, c.StartLine, "precedent", sup.PrecedentID)
 			continue
 		}
 
@@ -218,8 +237,8 @@ func probeFileLineCount(plan *ChangePlan, rel string, isDeleted bool, cache map[
 	if body == "" {
 		if src != nil {
 			if info, err := fs.Stat(src, rel); err == nil && !info.IsDir() {
-				cache[rel] = 1
-				return 1, true
+				cache[rel] = 0
+				return 0, true
 			}
 		}
 		cache[rel] = -1
@@ -399,15 +418,16 @@ func clusterCandidates(items []gatedCandidate) []candidateCluster {
 		}
 		if !placed {
 			clusters = append(clusters, candidateCluster{
-				ID:          fmt.Sprintf("C-%03d", len(clusters)+1),
-				Package:     packageDirOf(c.File),
-				File:        c.File,
-				StartLine:   c.StartLine,
-				EndLine:     c.EndLine,
-				MaxPriority: c.Priority,
-				Dimensions:  uniqueAppend(nil, c.Dimension),
-				Hunters:     uniqueAppend(nil, c.HunterID),
-				Findings:    []hunterCandidate{c},
+				ID:            fmt.Sprintf("C-%03d", len(clusters)+1),
+				Package:       packageDirOf(c.File),
+				File:          c.File,
+				StartLine:     c.StartLine,
+				EndLine:       c.EndLine,
+				MaxPriority:   c.Priority,
+				MaxConfidence: c.Confidence,
+				Dimensions:    uniqueAppend(nil, c.Dimension),
+				Hunters:       uniqueAppend(nil, hunterMetadataID(c.HunterID, c.LCUID)),
+				Findings:      []hunterCandidate{c},
 			})
 		}
 	}
@@ -424,12 +444,15 @@ func mergeIntoCluster(cl *candidateCluster, c *hunterCandidate) {
 	if c.Priority < cl.MaxPriority {
 		cl.MaxPriority = c.Priority
 	}
+	if c.Confidence > cl.MaxConfidence {
+		cl.MaxConfidence = c.Confidence
+	}
 	cl.Dimensions = uniqueAppend(cl.Dimensions, c.Dimension)
 	prevRunner := cl.Findings[0].RunnerName
 	if c.RunnerName != "" && prevRunner != "" && !strings.EqualFold(c.RunnerName, prevRunner) {
 		cl.CrossFamily = true
 	}
-	cl.Hunters = uniqueAppend(cl.Hunters, c.HunterID)
+	cl.Hunters = uniqueAppend(cl.Hunters, hunterMetadataID(c.HunterID, c.LCUID))
 	cl.Findings = append(cl.Findings, *c)
 }
 
@@ -439,4 +462,16 @@ func uniqueAppend(dst []string, val string) []string {
 		return dst
 	}
 	return append(dst, v)
+}
+
+func hunterMetadataID(hunterID, lcuID string) string {
+	h := strings.TrimSpace(hunterID)
+	l := strings.TrimSpace(lcuID)
+	if l != "" && l != "global" {
+		if h == "" {
+			return l
+		}
+		return h + ":" + l
+	}
+	return h
 }

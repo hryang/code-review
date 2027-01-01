@@ -20,13 +20,15 @@ import (
 
 const evalSandboxReasonCode = "nested_kernel_sandbox_unavailable"
 
+const evalCommandName = "eval"
+
 func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.Writer, deps *Dependencies) int {
-	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
+	fs := flag.NewFlagSet(evalCommandName, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {}
 	dirFlag := fs.String("dir", "", "directory containing YAML eval cases (defaults to <repo>/testdata/eval)")
 	subsetFlag := fs.String("subset", "", "filter subset (positive|negative|adversarial|ablation|learn|architecture)")
-	caseFlag := fs.String("case", "", "filter single case ID")
+	caseFlag := fs.String("case", "", "filter case ID(s); comma-separated for multiple")
 	runnerName := fs.String("runner", "agy", "runner binary name when no EvalRunnerFactory is injected (agy|codex|qoder|claude; accepts qodercli alias)")
 	baselinePath := fs.String("baseline", "", "optional baseline JSON report path for parity comparison")
 	minRecall := fs.Float64("min-recall", -1, "override minimum recall threshold in [0, 1]")
@@ -67,7 +69,12 @@ func runEval(ctx context.Context, args []string, _ io.Reader, stdout, stderr io.
 		_, _ = fmt.Fprintf(stderr, "eval: %v\n", err)
 		return protocol.ExitRuntimeError
 	}
-	cases := filterEvalCases(allCases, subsetFilter, strings.TrimSpace(*caseFlag))
+	caseIDs, unknownCases := parseCaseFilter(*caseFlag, allCases)
+	if len(unknownCases) > 0 {
+		_, _ = fmt.Fprintf(stderr, "eval: unknown --case ID(s): %s\n", strings.Join(unknownCases, ", "))
+		return protocol.ExitRuntimeError
+	}
+	cases := filterEvalCases(allCases, subsetFilter, caseIDs)
 	if len(cases) == 0 {
 		_, _ = fmt.Fprintf(stderr, "eval: no eval cases matched filters (subset=%q case=%q)\n", subsetFilter, *caseFlag)
 		return protocol.ExitRuntimeError
@@ -236,14 +243,47 @@ func parseEvalThresholds(minRecall float64) (eval.Thresholds, error) {
 	return thresholds, nil
 }
 
-func filterEvalCases(cases []eval.Case, subset eval.Subset, caseID string) []eval.Case {
+func parseCaseFilter(raw string, all []eval.Case) (ids, unknown []string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	known := make(map[string]bool, len(all))
+	for i := range all {
+		known[all[i].ID] = true
+	}
+	seen := make(map[string]bool)
+	unknownSeen := make(map[string]bool)
+	for part := range strings.SplitSeq(trimmed, ",") {
+		id := strings.TrimSpace(part)
+		if id == "" || seen[id] {
+			continue
+		}
+		if !known[id] {
+			if !unknownSeen[id] {
+				unknown = append(unknown, id)
+				unknownSeen[id] = true
+			}
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids, unknown
+}
+
+func filterEvalCases(cases []eval.Case, subset eval.Subset, caseIDs []string) []eval.Case {
 	out := make([]eval.Case, 0, len(cases))
+	wanted := make(map[string]bool, len(caseIDs))
+	for _, id := range caseIDs {
+		wanted[id] = true
+	}
 	for i := range cases {
 		c := &cases[i]
 		if subset != "" && c.Subset != subset {
 			continue
 		}
-		if caseID != "" && c.ID != caseID {
+		if len(wanted) > 0 && !wanted[c.ID] {
 			continue
 		}
 		out = append(out, *c)
@@ -334,7 +374,7 @@ func loadEvalBaselineReport(filePath string) (eval.SuiteReport, error) {
 
 func printEvalHelp(w io.Writer) {
 	_, _ = fmt.Fprintf(w, `Usage:
-  cr eval [--dir <path>] [--subset <positive|negative|adversarial|ablation|learn|architecture>] [--case <id>] [--runner <agy|codex|qoder|claude>] [--baseline <report.json>] [--min-recall <float>] [--allow-known-failures <id,id,...>] [--json]
+  cr eval [--dir <path>] [--subset <positive|negative|adversarial|ablation|learn|architecture>] [--case <id|id,id,...>] [--runner <agy|codex|qoder|claude>] [--baseline <report.json>] [--min-recall <float>] [--allow-known-failures <id,id,...>] [--json]
 
 Runs golden evaluation cases and prints the report strictly to stdout (never writes inside the repo).
 Without --allow-known-failures strict SuiteReport.Passed controls exit codes; with a non-empty comma-separated exact case ID allowlist, acceptance_passed controls 0/10 exit codes.
@@ -382,7 +422,7 @@ func writeEvalSandboxWarning(w io.Writer, result verify.SandboxProbeResult) erro
 	return enc.Encode(evalSandboxWarning{
 		Level:     "warning",
 		Code:      evalSandboxReasonCode,
-		Component: "eval",
+		Component: evalCommandName,
 		Mechanism: result.Mechanism,
 		Reason:    result.Reason,
 		Message:   "nested kernel sandbox (Seatbelt/bwrap) unavailable; selected eval cases are single-round non-empirical, continuing; run from a native terminal for empirical cases",

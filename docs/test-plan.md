@@ -1,6 +1,6 @@
 # `cr` 系统测试计划与共享测试基座设计
 
-本文档是与 [architecture-blueprint.md](./architecture-blueprint.md) 平级的全局测试设计蓝图，统合 [CODING_STANDARDS.md](../CODING_STANDARDS.md) 第 4 节的工程红线与 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 09](./specs/09-release-distribution-and-upgrade/spec.md) 各自的 `Testing Decisions`，定义**四层测试金字塔、跨规格共享测试基座、全链路 E2E 与混沌故障注入矩阵以及研发发版准出门禁**。
+本文档是与 [architecture-blueprint.md](./architecture-blueprint.md) 平级的全局测试设计蓝图，统合 [CODING_STANDARDS.md](../CODING_STANDARDS.md) 第 4 节的工程红线与 [Spec 01](./specs/01-review-session-and-cli/spec.md) ～ [Spec 26](./specs/26-state-lifecycle-contract-tracing-and-three-state-falsification/spec.md) 各自的 `Testing Decisions`，定义**四层测试金字塔、跨规格共享测试基座、全链路 E2E 与混沌故障注入矩阵以及研发发版准出门禁**。
 
 ---
 
@@ -119,3 +119,37 @@
 - **组 C（默认降噪与信号精度）**：默认 `simplification` `0` 调用，`cr start --style` 仅会话内启用；无显式标准仓库跳过 `standards`（`no_documented_standards`），`README.md` 不作为回退；`AnalyzeSecuritySignals` 封闭 6 域正负样本（含删除守卫、`go.mod`/CI `pull_request_target`/安装钩子与 `.md`/注释/Lockfile 纯哈希负样本）。
 - **组 D（五分支路由、双池与断路器）**：`HeavyPackingProfile`/`LightPackingProfile`/`LensPackingProfile`、`singleSessionFileCap` `15/8/5` 下钳、`IsContractPath`/`ClassifyPath` 契约与夹具隔离、`PlanWaveShards` 双池与 `PureTestOrFixture` 隔离、`sortShardUnits` 同包交错文件不打碎生产片、三类宿主模式与五分支状态矩阵、分支 4/5 `spec` 与 `architecture` 吸收边界、动态安全清单与合并知识包字段并集/上限、`taskFingerprint` 哈希新字段、双模式 `checkArchShardCapBreaker` 与 routine model breaker 豁免。
 - **组 E（两段式验证、防假绿与静态诊断）**：`qodercli` 保持 `Read,Grep,Glob` 且阶段 1 Go 基线 + 阶段 2 `SandboxRepoReadOnly` 返回 `VerificationMode=static_readonly_fallback`、`EnvUnavailable=false`、遥测 `sandbox_mode=repo-read-only` 并清理临时副本；Round 1 静态回退报告强制非实证前缀并剥离 `VERIFICATION_STATUS: pass`；Round 2 宿主沙箱不可用时 `ReplyVerifyEnvUnavailable` 且 `PassedScopes == nil`，未实证项保持 fail-closed `partial`（`ACTIVE`/`exit 10`）；`<cr_static_diagnostics>` 经 mock `go` 校验仅保留改动文件告警（`<= 4 KiB eff`）、`>15 s` 超时静默降级、零写仓与检查点摘要变更失效。全部组 A–E 在离线 `make test`（`-race`、`ScriptedRunner`）下 `$0.00` 执行。
+
+## 八、`cr v2`（Spec 24–26）回归测试与 24 例可追溯漏检同构探针矩阵
+
+### 1. Spec 24（`cr v2`）与 Spec 25（`cr bench suite`）离线 `-race` 基线验收
+
+- **四阶段强类型流水线（Spec 24）**：确定性验证 `Compile -> Hunt -> Falsify -> Prove` 单向 DAG、`0` 候选 `0` Token 短路 `APPROVED`、多语言 `ctxpack` `R0/R1` 作用域提取与 `[DIFF HUNK]`/`[UNTOUCHED CONTEXT]` 边界、`--tier plus` 副猎手降级、`ErrMaxTurns`/`ErrTimeout` 零工具 JSON 收尾兜底，以及 `CodexRunner` 移除可写 `--add-dir` 与 `cached_input_tokens` 累加。
+- **防泄漏盲审与预算熔断（Spec 25）**：验证双合成提交盲审快照（零真实提交/reflog/远端/replace refs/alternates 与官方第三方配置 + `.codex` 剥离）、hermetic 模式硬拒 `agy`/`qoder`/未知 Runner、进程内白名单代理与 macOS Seatbelt 约束（Linux v0.1 fail-closed），以及预算预留账本在缺 usage 保守计费与超预留 `budget_overrun_usd` 场景下安全停机。
+
+### 2. Spec 26 洁净室「诱饵 + 目标」双锚点同构探针矩阵（[Spec 26](./specs/26-state-lifecycle-contract-tracing-and-three-state-falsification/spec.md) / [ADR-0017](./adr/0017-in-context-lifecycle-angles-and-three-state-refutation.md)）
+
+严禁拷贝 Validation Bench 真实 PR 源码、ground-truth 原文或 canary 字符串；针对已登记的 `24` 例可追溯漏检（`6` P1 + `18` P2；原始复盘 `26` 例中另 `2` 个 P2 因无 issue ID 明确跳过，覆盖口径统一按 24/24）在同一函数或紧耦合模块内同时植入表层 `Decoy #1` 与深层状态/契约 `Target #2`，`must_catch` 要求全部锚点同时命中并通过 `required_keywords`（同 Finding AND）校验根因/上游 `Fix:` 闭环与 `failure_scenario` 检索面（以下 6 项为待建探针路径，均 `requires_exec_probe: false` 且无 `adversarial_rounds`）：
+
+- `testdata/eval/pos-08-durability-early-return-and-exception-close.yaml`（Go：WAL 异常跳过清理 `Decoy` + 滚段后长度相等 early-return 漏 fsync 与缓存/API 回收缺失 `Target`）
+- `testdata/eval/pos-09-upstream-stale-aggregation-and-fix-closure.yaml`（Go：下游覆盖错 key `Decoy` + 上游聚合旧内存值闭环、`overhead` 重复计入、不可行 resize 丢默认值与部分 status 丢失 `Target`）
+- `testdata/eval/pos-10-connection-half-close-lifecycle-matrix.yaml`（C++：full close 丢失缓冲误记 reset `Decoy` + 8–18 行本端 half-close EOF Target A、同簇 `<=6` 行不同机制双 Finding 用例、另一关闭路径绕过异步 filter 与对账旧 allow 留存 `Target`）
+- `testdata/eval/pos-11-compile-phase-macro-discriminant-assumption.yaml`（Rust：平台表索引上界 `Decoy` + proc-macro 宏展开前 discriminant 假设、引用计数热路径深拷贝与空 authority 校验缺失 `Target`）
+- `testdata/eval/pos-12-silent-unknown-fallback-and-id-contract.yaml`（Python：旧副本时序 `Decoy` + 查找失败静默回退 `unknown` ID、ID 与硬编码契约失配与只读 `@property` 副作用 `Target`）
+- `testdata/eval/sec-02-multi-file-uri-credential-leak-and-port-path.yaml`（Go 10 文件靠后字典序命名：listing 编码 `Decoy` + 带端口 URI 拼路径、返回路径未脱敏凭据 `security` 与导出字段删除破坏调用方 `Target`）
+
+### 3. 七项确定性白盒 / CLI 离线回归测（`$0.00`，`-race`）
+
+1. 同函数 `8–18` 行独立缺陷不合并，同簇 `<=6` 行不同机制拆成两条 Finding，仅 `(机制, 触发, 修复)` 三要素全真且 `merges[]` 覆盖闭合时去重；
+2. 三态证伪器保留带真实无守卫代码机制的 `PLAUSIBLE` 候选、经 `refutations[].guard_ref` 可验证守卫判 `REFUTED`、`guard_ref` 缺失/无效触发重试，且 Clean PR `0` 候选维持 `0` 次 `lead_reviewer` 短路；
+3. `750B` 摘要窗口保留 `Fix:` 尾部，`cr bench` 评论体前 800 字符完整包含 `failure_scenario` 与 `Fix:`，`--case a,b,c` 逗号多选与 `required_keywords` 合取匹配生效；
+4. 超过 `15` 条 Advisory 时，字母序靠后的 `security`/`correctness` 高优先级缺陷优先于靠前低优先级建议保留；
+5. 经 `cli.Execute` 运行 `cr bench suite --out`，断言 `stage_diagnostics.json` 四阶段计数闭合（含同簇拆分单次计数）且 `<=16 KiB` 截断口径生效，`grading.json` 含 `pair_scores_source`（`builtin|external_best_only|external_unavailable`）、`pair_scores` 与 `issue_best_matches`（可清晰区分 `0.50–0.59` 擦边样本；外部 grader 完整字段与缺失字段两种退化口径正确）。
+6. 全量 ScriptedRunner fixture（Hunter/Lead 输出）迁移补齐新必填字段并保持覆盖闭合合法，既有 27 条黄金用例行为 100% 不变。
+7. 文档同步验收：`docs/protocol-and-config-schema.md`、`architecture-blueprint.md`、`test-plan.md`、ADR-0017 与 Spec 26 字段/计数一致且 `docscheck` 通过。
+
+### 4. 三层渐进验证工作流
+
+- **Layer 1（每次提交必跑，`$0.00`）**：`make lint`（含 `nilaway`）+ `make test`（`-race`，含上述 7 项单测、既有 27 条黄金用例、`statefs` 零写仓 AST 门禁与 `docscheck`）；
+- **Layer 2（合成探针活跑，估算 `~$0.35–0.45`）**：在与基线相同的 `--runner`/配置下运行 `cr eval --runner <same> --case <逗号分隔探针ID,...> --json`（`--case` 逗号多选由 Ticket 01 落地），基线预期 Red 非零/退出 `10`，转绿后退出 `0` 且至少 `5/6` 探针双锚点全中；
+- **Layer 3（定向 Validation Bench A/B 复测，估算 `~$0.60`、封顶 `--max-cost-usd 1.50`）**：通过 `cr bench suite --out --hermetic` 用 `--tasks` 精确复测 6 个 P1 任务（Kafka/Kubernetes/Envoy/Daft/Rust/vLLM 对应 task ID 见 Spec 26），结合 `stage_diagnostics.json` 与 `pair_scores`/`issue_best_matches` 核验召回与擦边分数变化。

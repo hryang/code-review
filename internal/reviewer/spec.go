@@ -406,7 +406,7 @@ func specPathPriority(relPath string) int {
 		}
 	}
 	base := strings.ToLower(path.Base(relPath))
-	for _, kw := range []string{"spec", "rfc", "design", "proposal"} {
+	for _, kw := range []string{lensIDSpec, "rfc", "design", "proposal"} {
 		if strings.Contains(base, kw) {
 			priority++
 			break

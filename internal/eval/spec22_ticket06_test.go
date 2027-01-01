@@ -242,9 +242,9 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 	}
 
 	// Early stop after only the head anchor must fail the high-density probe.
-	earlyStopFactory := func(c *eval.Case, _ string) protocol.Runner {
+	earlyStopFactory := func(_ *eval.Case, _ string) protocol.Runner {
 		sr := testutil.NewScriptedRunner()
-		hunterJSON := mustMarshalHunterForCase(c)
+		hunterJSON := mustMarshalHunterForAnchors([]eval.Anchor{highDensity.MustCatch[0]})
 		for _, role := range []string{"hunter", "spec_contract", "verification"} {
 			sr.OnRole(role, testutil.ScriptedResponse{Result: protocol.RunResult{JSON: hunterJSON}})
 		}
@@ -276,16 +276,23 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 				{
 					"lenses": []string{"correctness"}, "severity": "blocking", "file": "pkg/b/loader.go",
 					"start_line": 5, "end_line": 10, "title": "ParseThreshold basis points break ShouldThrottle",
-					"summary": "unit changed from percent (0..100) to basis points (8000)", "evidence": "pkg/b/loader.go:7 calls ParseThreshold(80)",
+					"summary":          "unit changed from percent (0..100) to basis points (8000) Fix: migrate caller thresholds to basis points",
+					"failure_scenario": "caller passes percent 80 after parser expects basis points 8000",
+					"verdict":          "confirmed", "impact": "correctness", "source_cluster_ids": []string{"C-001"},
+					"evidence":         "pkg/b/loader.go:7 calls ParseThreshold(80)",
 					"rule_or_spec_ref": "", "requires_verification": false, "verification_level": "none",
 				},
 				{
 					"lenses": []string{"architecture"}, "severity": "blocking", "file": "pkg/a/policy.go",
 					"start_line": 3, "end_line": 8, "title": "Duplicate architecture blocking for 1-hop unit change",
-					"summary": "local one-hop implementation detail", "evidence": "pkg/a/policy.go:6 return pct * 100",
+					"summary":          "local one-hop implementation detail Fix: align threshold units",
+					"failure_scenario": "unit mismatch causes threshold check rejection",
+					"verdict":          "confirmed", "impact": "correctness", "source_cluster_ids": []string{"C-001"},
+					"evidence":         "pkg/a/policy.go:6 return pct * 100",
 					"rule_or_spec_ref": "", "requires_verification": false, "verification_level": "none",
 				},
 			},
+			"refutations": []any{}, "merges": []any{},
 			"suppressed_by_precedent": []any{},
 		}
 		raw, marshalErr := json.Marshal(payload)
@@ -319,10 +326,14 @@ func TestSpec22Ticket06BlindspotProbesLoadScoreAndGateCorrectly(t *testing.T) {
 				{
 					"lenses": []string{"correctness"}, "severity": "blocking", "file": "pkg/b/loader.go",
 					"start_line": 5, "end_line": 10, "title": "ParseThreshold basis points break ShouldThrottle",
-					"summary": "ShouldThrottle compares 0..100 against 8000", "evidence": "pkg/b/loader.go:7 calls ParseThreshold(80)",
+					"summary":          "ShouldThrottle compares 0..100 against 8000 Fix: migrate caller thresholds to basis points",
+					"failure_scenario": "caller passes percent 80 after parser expects basis points 8000",
+					"verdict":          "confirmed", "impact": "correctness", "source_cluster_ids": []string{"C-001"},
+					"evidence":         "pkg/b/loader.go:7 calls ParseThreshold(80)",
 					"rule_or_spec_ref": "", "requires_verification": false, "verification_level": "none",
 				},
 			},
+			"refutations": []any{}, "merges": []any{},
 			"suppressed_by_precedent": []any{},
 		}
 		raw, marshalErr := json.Marshal(payload)
