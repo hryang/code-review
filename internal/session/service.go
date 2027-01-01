@@ -42,6 +42,7 @@ type StartOptions struct {
 	Orchestrator             protocol.ReviewOrchestrator
 	OnRound1Result           func(protocol.Round1Result)
 	DisablePlusAutoDiscovery bool
+	StructuredMaxTurns       int
 	NoTelemetry              bool
 	Stderr                   io.Writer
 	Now                      func() time.Time
@@ -236,6 +237,7 @@ func runStandardStartFlow(
 		Tier:                     tier,
 		MaxInputTokens:           cfg.MaxInputTokens,
 		DisablePlusAutoDiscovery: opts.DisablePlusAutoDiscovery,
+		StructuredMaxTurns:       opts.StructuredMaxTurns,
 	})
 	if opts.OnRound1Result != nil {
 		opts.OnRound1Result(res)

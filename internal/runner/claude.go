@@ -495,7 +495,7 @@ func buildClaudeArgs(req *protocol.RunRequest, resumeToken string, sandboxMode p
 		args = append(args, "--max-turns", strconv.Itoa(req.MaxTurns))
 	}
 	if req.DisableTools {
-		args = append(args, "--tools", "")
+		args = append(args, "--tools", "", "--disallowed-tools", claudeReadOnlyDisallowed)
 	} else {
 		tools, allowed, disallowed := claudeSandboxToolArgs(sandboxMode)
 		args = append(args,

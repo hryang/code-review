@@ -41,6 +41,7 @@ type SuiteOptions struct {
 	GraderRunner         string
 	GraderModel          string
 	JudgePrecision       bool
+	StructuredTurns      int
 	MaxCostUSD           float64
 	ReservePerPRUSD      float64
 	ReservePerPRSet      bool
@@ -78,30 +79,34 @@ type prOutcome struct {
 func finitePositive(v float64) bool    { return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 }
 func finiteNonNegative(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 }
 
-func graderCallBudgetFor(graderRunner, graderModel string) float64 {
-	quote := pricing.Resolve(graderRunner, graderModel, pricing.TierLight, nil)
-	return 20000*quote.Rates.InputPer1M/1e6 + 2000*quote.Rates.OutputPer1M/1e6
+func callBudgetForRates(rates pricing.Rates, inputTokens, outputTokens float64) float64 {
+	return inputTokens*rates.InputPer1M/1e6 + outputTokens*rates.OutputPer1M/1e6
 }
 
-func computeReserveBudgets(cfg *config.Config, tier protocol.ReviewTier, execVerify, builtinGrader, judge bool, graderRunner, graderModel string) reserveBudgets {
+func graderCallBudgetFor(graderRunner, graderModel string, turns int) float64 {
+	quote := pricing.Resolve(graderRunner, graderModel, pricing.TierLight, nil)
+	factor := float64(normalizedGraderTurns(turns))
+	return callBudgetForRates(quote.Rates, 20000*factor, 2000*factor)
+}
+
+func computeReserveBudgets(cfg *config.Config, _ protocol.ReviewTier, execVerify, builtinGrader, judge bool, graderRunner, graderModel string, structuredTurns int) reserveBudgets {
+	factor := float64(normalizedGraderTurns(structuredTurns))
 	lightQuote := pricing.Resolve(cfg.Models.Light.Runner, cfg.Models.Light.Model, pricing.TierLight, cfg.Models.Light.Pricing)
-	lightBudget := 30000*lightQuote.Rates.InputPer1M/1e6 + 2000*lightQuote.Rates.OutputPer1M/1e6
-	heavyBudget := roleCallBudgetFor(cfg.Models.Heavy.Runner, cfg.Models.Heavy.Model)
-	leadBudget := roleCallBudgetFor(cfg.LeadReviewer.Runner, cfg.LeadReviewer.Model)
-	falsifierBudget := 40000*pricing.Resolve(cfg.LeadReviewer.Runner, cfg.LeadReviewer.Model, pricing.TierHeavy, nil).Rates.InputPer1M/1e6 +
-		4000*pricing.Resolve(cfg.LeadReviewer.Runner, cfg.LeadReviewer.Model, pricing.TierHeavy, nil).Rates.OutputPer1M/1e6
+	heavyQuote := pricing.Resolve(cfg.Models.Heavy.Runner, cfg.Models.Heavy.Model, pricing.TierHeavy, cfg.Models.Heavy.Pricing)
+	leadQuote := pricing.Resolve(cfg.LeadReviewer.Runner, cfg.LeadReviewer.Model, pricing.TierHeavy, cfg.Models.Heavy.Pricing)
+	lightBudget := callBudgetForRates(lightQuote.Rates, 30000*factor, 2000*factor)
+	heavyBudget := callBudgetForRates(heavyQuote.Rates, 120000, 8000)
+	leadBudget := callBudgetForRates(leadQuote.Rates, 120000, 8000)
+	falsifierBudget := callBudgetForRates(leadQuote.Rates, 40000, 4000)
 	review := lightBudget + heavyBudget + falsifierBudget
 	for i := range cfg.Models.Plus {
-		review += roleCallBudgetFor(cfg.Models.Plus[i].Runner, cfg.Models.Plus[i].Model)
-	}
-	if tier == protocol.ReviewTierPlus && len(cfg.Models.Plus) == 0 {
-		review -= heavyBudget
-		review += heavyBudget
+		plusQuote := pricing.Resolve(cfg.Models.Plus[i].Runner, cfg.Models.Plus[i].Model, pricing.TierHeavy, cfg.Models.Plus[i].Pricing)
+		review += callBudgetForRates(plusQuote.Rates, 120000, 8000)
 	}
 	if execVerify {
 		review += leadBudget
 	}
-	graderBudget := graderCallBudgetFor(graderRunner, graderModel)
+	graderBudget := graderCallBudgetFor(graderRunner, graderModel, normalizedGraderTurns(structuredTurns))
 	initial := review
 	if builtinGrader {
 		initial += graderBudget
@@ -110,11 +115,6 @@ func computeReserveBudgets(cfg *config.Config, tier protocol.ReviewTier, execVer
 		initial += graderBudget
 	}
 	return reserveBudgets{initial: initial, heavyCallBudget: heavyBudget, graderCallBudget: graderBudget}
-}
-
-func roleCallBudgetFor(runnerName, model string) float64 {
-	quote := pricing.Resolve(runnerName, model, pricing.TierHeavy, nil)
-	return 120000*quote.Rates.InputPer1M/1e6 + 8000*quote.Rates.OutputPer1M/1e6
 }
 
 func loadBenchConfig(crHome, homeDir, configPath string) (config.Config, error) {
@@ -292,7 +292,7 @@ func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
 			_, _ = fmt.Fprintln(opts.Stderr, "bench suite: warning: plus_fallback_base: tier plus requested but models.plus is empty; running base tier")
 		}
 	}
-	budgets := computeReserveBudgets(&cfg, effectiveTier, opts.ExecVerify, builtinGrader, judgeActive, graderRunner, graderModel)
+	budgets := computeReserveBudgets(&cfg, effectiveTier, opts.ExecVerify, builtinGrader, judgeActive, graderRunner, graderModel, opts.StructuredTurns)
 	initialReserve := budgets.initial
 	if opts.ReservePerPRSet {
 		initialReserve = opts.ReservePerPRUSD
@@ -544,6 +544,7 @@ func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *Gro
 		Orchestrator:             run.orch,
 		OnRound1Result:           func(res protocol.Round1Result) { round1 = res; gotResult = true },
 		DisablePlusAutoDiscovery: true,
+		StructuredMaxTurns:       normalizedGraderTurns(run.opts.StructuredTurns),
 		NoTelemetry:              run.opts.NoTelemetry,
 		Stderr:                   run.opts.Stderr,
 		Now:                      run.opts.Now,
@@ -551,11 +552,27 @@ func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *Gro
 	if startErr != nil {
 		out.result.Status = statusFailed
 		out.result.Error = sanitizeUnknownErr(startErr)
-		out.allUsageMissing = false
-		out.reviewCostKnown = true
+		out.result.GraderCostKnown = true
 		out.graderCostKnown = true
-		out.result.ReviewCostUSD = 0
-		out.accuracy = protocol.CostAccuracyExact
+		if !gotResult {
+			out.allUsageMissing = false
+			out.reviewCostKnown = true
+			out.result.ReviewCostUSD = 0
+			out.accuracy = protocol.CostAccuracyExact
+			return out
+		}
+		out.result.ReviewCostUSD, out.accuracy = reviewCostParts(&round1, true)
+		reviewAllMissing, reviewKnown := classifyReviewUsage(true, &round1)
+		probe := &prOutcome{}
+		allKnown := chargeMissingInvocations(&round1, probe)
+		if reviewAllMissing {
+			out.allUsageMissing = true
+			out.reviewCostKnown = false
+		} else {
+			out.allUsageMissing = false
+			out.reviewCostKnown = reviewKnown && allKnown
+			out.missingChargeUSD = probe.missingChargeUSD
+		}
 		return out
 	}
 	comments := MapFindingsToComments(env.Findings)
@@ -570,7 +587,8 @@ func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *Gro
 	issues := gt.Issues
 	grade := GradePR(ctx, run.graderRunner, issues, comments, &GraderOptions{
 		Runner: run.graderName, Model: run.graderModel, GraderCmd: run.opts.GraderCmd, JudgePrecision: run.judgeActive,
-		Timeout: run.opts.GraderTimeout, CRHome: run.crHome, WorkDir: snapDir,
+		StructuredTurns: normalizedGraderTurns(run.opts.StructuredTurns),
+		Timeout:         run.opts.GraderTimeout, CRHome: run.crHome, WorkDir: snapDir,
 	})
 	out.grade = grade
 	out.accuracy = mergeCostAccuracy(out.accuracy, grade.GraderCostAccuracy)
@@ -824,6 +842,7 @@ func Run(ctx context.Context, opts *Options) (Output, error) {
 		Tier:                     tier,
 		Orchestrator:             orch,
 		DisablePlusAutoDiscovery: true,
+		StructuredMaxTurns:       normalizedGraderTurns(opts.StructuredTurns),
 		NoTelemetry:              opts.NoTelemetry,
 		Stderr:                   opts.Stderr,
 		Now:                      opts.Now,

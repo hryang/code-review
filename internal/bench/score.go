@@ -121,13 +121,14 @@ func graderRunnerOrDefault(g *GraderOptions) (runnerName, model string) {
 
 // GraderOptions configures the built-in matcher, precision judge, and external grader hook.
 type GraderOptions struct {
-	Runner         string
-	Model          string
-	GraderCmd      string
-	JudgePrecision bool
-	Timeout        time.Duration
-	CRHome         string
-	WorkDir        string
+	Runner          string
+	Model           string
+	GraderCmd       string
+	JudgePrecision  bool
+	StructuredTurns int
+	Timeout         time.Duration
+	CRHome          string
+	WorkDir         string
 }
 
 // GradeOutcome is the scoring result for one PR.
@@ -230,6 +231,7 @@ func callZeroToolRunner(
 	ctx context.Context,
 	r protocol.Runner,
 	role, model, prompt, schema, workDir string,
+	maxTurns int,
 ) (protocol.RunResult, error) {
 	req := protocol.RunRequest{
 		Role:         role,
@@ -239,7 +241,7 @@ func callZeroToolRunner(
 		JSONSchema:   schema,
 		Model:        model,
 		Effort:       protocol.ReasoningEffortLow,
-		MaxTurns:     1,
+		MaxTurns:     normalizedGraderTurns(maxTurns),
 		DisableTools: true,
 		Ephemeral:    true,
 	}
@@ -431,7 +433,7 @@ func GradePR(
 		return out
 	}
 	acc := &gradingAccumulator{}
-	allPairs, gradeErr := collectBatchPairs(ctx, r, runnerName, model, opts.WorkDir, issues, comments, acc)
+	allPairs, gradeErr := collectBatchPairs(ctx, r, runnerName, model, opts.WorkDir, issues, comments, acc, opts.StructuredTurns)
 	if gradeErr != nil {
 		return GradeOutcome{Status: statusGradingFailed, Error: gradeErr.Error(), GraderCostUSD: acc.costUSD, GraderCostKnown: acc.costKnown, GraderMissingCalls: acc.missing}
 	}
@@ -480,6 +482,7 @@ func collectBatchPairs(
 	issues []Issue,
 	comments []Comment,
 	acc *gradingAccumulator,
+	structuredTurns int,
 ) ([]pairConfidence, error) {
 	chunkIssues := max(1, min(len(issues), maxGraderPairsPerCall/max(1, len(comments))))
 	allPairs := make([]pairConfidence, 0, len(issues)*len(comments))
@@ -490,7 +493,7 @@ func collectBatchPairs(
 		var parsed graderPairsResponse
 		var lastErr error
 		for range 2 {
-			res, err := callZeroToolRunner(ctx, r, "bench_grader", model, prompt, graderPairsSchema, workDir)
+			res, err := callZeroToolRunner(ctx, r, "bench_grader", model, prompt, graderPairsSchema, workDir, structuredTurns)
 			acc.add(res, runnerName, model)
 			if err != nil {
 				lastErr = err
@@ -555,7 +558,7 @@ func judgeUnmatched(
 	var lastErr error
 	var parsed judgeResponse
 	for range 2 {
-		res, err := callZeroToolRunner(ctx, r, "bench_precision_judge", model, prompt, judgeSchema, opts.WorkDir)
+		res, err := callZeroToolRunner(ctx, r, "bench_precision_judge", model, prompt, judgeSchema, opts.WorkDir, opts.StructuredTurns)
 		acc.add(res, runnerName, model)
 		if err != nil {
 			lastErr = err
@@ -765,4 +768,11 @@ func gradeExternalGrader(ctx context.Context, issues []Issue, comments []Comment
 		}
 	}
 	return out
+}
+
+func normalizedGraderTurns(turns int) int {
+	if turns == 1 {
+		return 1
+	}
+	return 2
 }

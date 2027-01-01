@@ -736,7 +736,7 @@ func TestBenchSuiteScoringThresholdTieJudge(t *testing.T) {
 		if strings.Contains(req.Prompt, "org/repo") || strings.Contains(req.Prompt, "https://github.com") {
 			t.Fatalf("grader prompt leaked repo identity: %s", req.Prompt)
 		}
-		if !req.DisableTools || req.MaxTurns != 1 || req.Effort != protocol.ReasoningEffortLow {
+		if !req.DisableTools || req.MaxTurns != 2 || req.Effort != protocol.ReasoningEffortLow {
 			t.Fatalf("grader request not zero-tool/low effort: %+v", req)
 		}
 	}

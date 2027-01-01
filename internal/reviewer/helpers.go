@@ -255,7 +255,14 @@ func runWithZeroToolFallback(
 	}
 	rescueReq := *req
 	rescueReq.DisableTools = true
-	rescueReq.MaxTurns = 1
+	switch {
+	case req.StructuredMaxTurns > 1:
+		rescueReq.MaxTurns = req.StructuredMaxTurns
+	case req.DisableTools && req.MaxTurns > 1:
+		rescueReq.MaxTurns = req.MaxTurns
+	default:
+		rescueReq.MaxTurns = 1
+	}
 	rescueReq.Effort = protocol.ReasoningEffortNone
 	rescueReq.Prompt = req.Prompt + "\n\n[FINALIZE_NOW]\nPrevious " + stageLabel +
 		" run hit its turn/time cap. Do NOT call any tools. Immediately output ONLY a valid JSON object matching the required schema based strictly on what is in this prompt.\n"

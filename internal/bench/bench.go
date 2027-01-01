@@ -60,6 +60,7 @@ type Options struct {
 	Blind                bool
 	Hermetic             bool
 	KeepSnapshots        bool
+	StructuredTurns      int
 	Deps                 RuntimeDeps
 	GitRemoteURLTemplate string
 }

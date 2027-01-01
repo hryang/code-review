@@ -62,13 +62,14 @@ func (o *Orchestrator) runHunters(
 	tier protocol.ReviewTier,
 	rec *telemetry.Recorder,
 	disableAutoDiscovery bool,
+	structuredTurns int,
 ) (hunterStageResult, error) {
 	var out hunterStageResult
 	if len(plan.HeavyLCUs) == 0 && len(plan.LightLCUs) == 0 {
 		return out, nil
 	}
 
-	jobs, planWarns := buildHunterJobs(cfg, plan, tier, disableAutoDiscovery)
+	jobs, planWarns := buildHunterJobs(cfg, plan, tier, disableAutoDiscovery, structuredTurns)
 	out.Warnings = append(out.Warnings, planWarns...)
 
 	concurrency := max(1, cfg.Concurrency)
@@ -92,7 +93,7 @@ func (o *Orchestrator) runHunters(
 			}
 			defer func() { <-sem }()
 
-			cands, summary, tokens, err := o.executeHunterJob(ctx, cfg, plan, j, rec)
+			cands, summary, tokens, err := o.executeHunterJob(ctx, cfg, plan, j, rec, structuredTurns)
 			mu.Lock()
 			defer mu.Unlock()
 			if primaryErr := collectHunterOutcome(&out, j, cands, &summary, &tokens, err); primaryErr != nil && firstErr == nil {
@@ -157,7 +158,7 @@ func collectHunterOutcome(
 	return nil
 }
 
-func buildHunterJobs(cfg *config.Config, plan *ChangePlan, tier protocol.ReviewTier, disableAutoDiscovery bool) ([]hunterJob, []protocol.Warning) {
+func buildHunterJobs(cfg *config.Config, plan *ChangePlan, tier protocol.ReviewTier, disableAutoDiscovery bool, structuredTurns int) ([]hunterJob, []protocol.Warning) {
 	primaryHeavy := hunterSpec{
 		id:           "primary-heavy",
 		runnerName:   cfg.Models.Heavy.Runner,
@@ -178,7 +179,7 @@ func buildHunterJobs(cfg *config.Config, plan *ChangePlan, tier protocol.ReviewT
 		role:         roleHunter,
 		disableTools: true,
 		effort:       protocol.ReasoningEffortMedium,
-		maxTurns:     1,
+		maxTurns:     normalizedStructuredTurns(structuredTurns),
 	}
 
 	var warns []protocol.Warning
@@ -219,6 +220,7 @@ func (o *Orchestrator) executeHunterJob(
 	plan *ChangePlan,
 	job *hunterJob,
 	rec *telemetry.Recorder,
+	structuredTurns int,
 ) (cands []hunterCandidate, summary protocol.LensRunSummary, tokens protocol.TokenUsage, err error) {
 	label := job.spec.role
 	if job.lcu != nil {
@@ -243,16 +245,17 @@ func (o *Orchestrator) executeHunterJob(
 	}
 
 	req := protocol.RunRequest{
-		Role:         job.spec.role,
-		WorkDir:      plan.RepoRoot,
-		SandboxMode:  protocol.SandboxRepoReadOnly,
-		Prompt:       job.prompt,
-		JSONSchema:   HunterOutputSchema,
-		Model:        job.spec.model,
-		Effort:       job.spec.effort,
-		MaxTurns:     job.spec.maxTurns,
-		DisableTools: job.spec.disableTools,
-		Ephemeral:    true,
+		Role:               job.spec.role,
+		WorkDir:            plan.RepoRoot,
+		SandboxMode:        protocol.SandboxRepoReadOnly,
+		Prompt:             job.prompt,
+		JSONSchema:         HunterOutputSchema,
+		Model:              job.spec.model,
+		Effort:             job.spec.effort,
+		MaxTurns:           job.spec.maxTurns,
+		DisableTools:       job.spec.disableTools,
+		Ephemeral:          true,
+		StructuredMaxTurns: normalizedStructuredTurns(structuredTurns),
 	}
 
 	start := o.now()
@@ -385,4 +388,14 @@ func resolvePlusSecondarySpecs(cfg *config.Config, primaryRunner string, disable
 		Code:    "plus_fallback_base",
 		Message: "tier plus requested but no models.plus or distinct cross-family runner found; running base tier",
 	}
+}
+
+func normalizedStructuredTurns(turns int) int {
+	if turns <= 1 {
+		return 1
+	}
+	if turns == 2 {
+		return 2
+	}
+	return 2
 }

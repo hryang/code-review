@@ -27,6 +27,7 @@ func runBench(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	blind := fs.Bool("blind", true, "enable blind review snapshot sanitization")
 	hermetic := fs.Bool("hermetic", true, "enable hermetic anti-leak sandbox")
 	keepSnapshots := fs.Bool("keep-snapshots", false, "keep sanitized snapshots under CR_HOME for debugging")
+	structuredTurns := fs.Int("structured-turns", 2, "max turns for zero-tool structured output calls (1 or 2; bench defaults to 2)")
 	if err := fs.Parse(args); err != nil {
 		return protocol.ExitRuntimeError
 	}
@@ -37,6 +38,10 @@ func runBench(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	tier := protocol.ReviewTier(strings.TrimSpace(*tierFlag))
 	if tier != "" && !tier.Valid() {
 		_, _ = fmt.Fprintf(stderr, "bench: invalid --tier %q (must be base or plus)\n", *tierFlag)
+		return protocol.ExitRuntimeError
+	}
+	if *structuredTurns != 1 && *structuredTurns != 2 {
+		_, _ = fmt.Fprintf(stderr, "bench: --structured-turns must be 1 or 2\n")
 		return protocol.ExitRuntimeError
 	}
 	repoRoot := strings.TrimSpace(*repoFlag)
@@ -88,6 +93,7 @@ func runBench(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 		Blind:                *blind,
 		Hermetic:             *hermetic,
 		KeepSnapshots:        *keepSnapshots,
+		StructuredTurns:      *structuredTurns,
 		Deps:                 d,
 		GitRemoteURLTemplate: remoteTemplate,
 	})
@@ -128,6 +134,7 @@ func runBenchSuite(ctx context.Context, args []string, stdout, stderr io.Writer,
 	asJSON := fs.Bool("json", false, "output structured JSON report to stdout")
 	outDir := fs.String("out", "", "directory for report.json and per-PR artifacts")
 	keepSnapshots := fs.Bool("keep-snapshots", false, "keep sanitized snapshots under CR_HOME for debugging")
+	structuredTurns := fs.Int("structured-turns", 2, "max turns for zero-tool structured output calls (1 or 2; bench defaults to 2)")
 	if err := fs.Parse(args); err != nil {
 		return protocol.ExitRuntimeError
 	}
@@ -161,12 +168,17 @@ func runBenchSuite(ctx context.Context, args []string, stdout, stderr io.Writer,
 		_, _ = fmt.Fprintf(stderr, "bench suite: --reserve-per-pr-usd must be finite and > 0\n")
 		return protocol.ExitRuntimeError
 	}
+	if *structuredTurns != 1 && *structuredTurns != 2 {
+		_, _ = fmt.Fprintf(stderr, "bench suite: --structured-turns must be 1 or 2\n")
+		return protocol.ExitRuntimeError
+	}
 	opts := &bench.SuiteOptions{
 		DataDir: strings.TrimSpace(*dataDir), Preset: *preset, TasksCSV: *tasksCSV, ReposCSV: *reposCSV,
 		MaxFiles: *maxFiles, Limit: *limit, Concurrency: *concurrency, Tier: tier,
 		Runner: *runnerFlag, Model: *modelFlag, Blind: *blind, Hermetic: *hermetic, ExecVerify: *execVerify,
 		GraderCmd: *graderCmd, GraderRunner: *graderRunner, GraderModel: *graderModel, JudgePrecision: *judgePrecision,
-		MaxCostUSD: *maxCost, ReservePerPRUSD: *reservePerPR, ReservePerPRSet: reserveSet,
+		StructuredTurns: *structuredTurns,
+		MaxCostUSD:      *maxCost, ReservePerPRUSD: *reservePerPR, ReservePerPRSet: reserveSet,
 		KeepSnapshots: *keepSnapshots, OutDir: strings.TrimSpace(*outDir), Stderr: stderr,
 	}
 	if deps != nil {

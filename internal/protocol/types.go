@@ -811,20 +811,21 @@ func SupportsEphemeralWorktreeExec(r Runner) bool {
 
 // RunRequest describes one invocation sent to an external Agent CLI runner.
 type RunRequest struct {
-	Role             string
-	WorkDir          string
-	SandboxMode      SandboxMode
-	ReadOnlyDirs     []string
-	Prompt           string
-	JSONSchema       string
-	ResumeToken      string
-	Model            string
-	Effort           ReasoningEffort
-	MaxTurns         int
-	DisableTools     bool
-	Timeout          time.Duration
-	Ephemeral        bool
-	CleanOrphanRetry bool
+	Role               string
+	WorkDir            string
+	SandboxMode        SandboxMode
+	ReadOnlyDirs       []string
+	Prompt             string
+	JSONSchema         string
+	ResumeToken        string
+	Model              string
+	Effort             ReasoningEffort
+	MaxTurns           int
+	DisableTools       bool
+	Timeout            time.Duration
+	Ephemeral          bool
+	CleanOrphanRetry   bool
+	StructuredMaxTurns int
 }
 
 // ConversationCleaner is optionally implemented by Runners whose headless CLI
@@ -868,6 +869,7 @@ type Round1Request struct {
 	PriorInputTokens         int64
 	MaxInputTokens           int64
 	DisablePlusAutoDiscovery bool
+	StructuredMaxTurns       int
 }
 
 // Round1Result carries normalized Round 1 arbitration results.

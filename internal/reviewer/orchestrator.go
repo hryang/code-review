@@ -60,7 +60,7 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 		wg        sync.WaitGroup
 	)
 	wg.Go(func() {
-		hunterRes, hunterErr = o.runHunters(ctx, &cfg, plan, tier, rec, req.DisablePlusAutoDiscovery)
+		hunterRes, hunterErr = o.runHunters(ctx, &cfg, plan, tier, rec, req.DisablePlusAutoDiscovery, req.StructuredMaxTurns)
 	})
 
 	if !req.NoExecVerify && o.verificationRunner != nil {
@@ -126,7 +126,7 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	}
 
 	gate := runDeterministicGate(plan, hunterRes.Candidates)
-	falsifyRes, err := o.runFalsifier(ctx, &cfg, plan, &gate, verifyOut, rec)
+	falsifyRes, err := o.runFalsifier(ctx, &cfg, plan, &gate, verifyOut, rec, req.StructuredMaxTurns)
 	result.TotalInputTokens += falsifyRes.InputTokens
 	result.TotalOutputTokens += falsifyRes.OutputTokens
 	result.CostUSD += falsifyRes.CostUSD

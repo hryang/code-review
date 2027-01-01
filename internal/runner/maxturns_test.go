@@ -73,8 +73,8 @@ func TestClaudeRunnerMaxTurnsAndDisableToolsArgs(t *testing.T) {
 		if !hasArgPair(args, "--tools", "") {
 			t.Fatalf("disable tools must pass --tools \"\": %v", args)
 		}
-		if slices.Contains(args, "--allowed-tools") || slices.Contains(args, "--disallowed-tools") {
-			t.Fatalf("disable tools must omit allowed/disallowed tool lists: %v", args)
+		if slices.Contains(args, "--allowed-tools") || !slices.Contains(args, "--disallowed-tools") {
+			t.Fatalf("disable tools must keep explicit disallowed-tools and omit allowed-tools: %v", args)
 		}
 	})
 }

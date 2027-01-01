@@ -38,6 +38,7 @@ func (o *Orchestrator) runFalsifier(
 	gate *gateResult,
 	verifyOut *VerificationOutcome,
 	rec *telemetry.Recorder,
+	structuredTurns int,
 ) (falsifierStageResult, error) {
 	out := falsifierStageResult{
 		Output: protocol.LeadRound1Output{
@@ -64,16 +65,17 @@ func (o *Orchestrator) runFalsifier(
 	for idx, batch := range batches {
 		prompt := buildFalsifierPrompt(plan, batch, verifyOut, idx+1, len(batches))
 		req := protocol.RunRequest{
-			Role:         leadRoleName,
-			WorkDir:      plan.RepoRoot,
-			SandboxMode:  protocol.SandboxRepoReadOnly,
-			Prompt:       prompt,
-			JSONSchema:   LeadRound1JSONSchema,
-			Model:        model,
-			Effort:       protocol.ReasoningEffortHigh,
-			MaxTurns:     falsifierMaxTurns,
-			DisableTools: false,
-			Ephemeral:    true,
+			Role:               leadRoleName,
+			WorkDir:            plan.RepoRoot,
+			SandboxMode:        protocol.SandboxRepoReadOnly,
+			Prompt:             prompt,
+			JSONSchema:         LeadRound1JSONSchema,
+			Model:              model,
+			Effort:             protocol.ReasoningEffortHigh,
+			MaxTurns:           falsifierMaxTurns,
+			DisableTools:       false,
+			Ephemeral:          true,
+			StructuredMaxTurns: normalizedStructuredTurns(structuredTurns),
 		}
 
 		start := o.now()
