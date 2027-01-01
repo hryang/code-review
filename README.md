@@ -242,7 +242,7 @@ See [CODING_STANDARDS.md](./CODING_STANDARDS.md) and [GLOSSARY.md](./GLOSSARY.md
 
 ## Validation Bench (`cr bench suite`)
 
-`cr bench suite --data-dir <validation-bench-clone> --preset distributed-12 --json` evaluates the built-in Validation Bench v0.1 presets offline. By default `--hermetic=true` rejects `agy`/`qoder` runners, requires `claude` with `ANTHROPIC_API_KEY` (or `api_key_helper` settings) / `codex` with `~/.codex/auth.json`, and enforces a local egress allowlist via an in-process proxy plus macOS Seatbelt. To migrate a default `agy` config set all review roles at once:
+`cr bench suite --data-dir <validation-bench-clone> --preset distributed-12 --json` evaluates the built-in Validation Bench v0.1 presets offline. By default `--hermetic=true` rejects `agy`/`qoder` runners, requires `claude` with `ANTHROPIC_API_KEY` (or `apiKeyHelper` settings) / `codex` with `~/.codex/auth.json`, and enforces a local egress allowlist via an in-process proxy plus macOS Seatbelt. To migrate a default `agy` config set all review roles at once:
 
 ```yaml
 lead_reviewer:
@@ -254,4 +254,4 @@ models:
     runner: codex
 ```
 
-Use `--hermetic=false` explicitly to run with local subscription auth or unsupported platforms (Linux hermetic is fail-closed in v0.1). `--max-cost-usd` defaults to `5.0` (`0` means unlimited, explicit); missing usage is charged conservatively and per-PR overruns set `budget_halted_reason: reserve_overrun` with `budget_overrun_usd`.
+Note: the default built-in grader uses `claude` (`claude-sonnet-5-5`) and therefore also needs Claude credentials under hermetic; codex-only hermetic runs must pass `--grader-cmd` (or provide Claude auth). Use `--hermetic=false` explicitly to run with local subscription auth or unsupported platforms (Linux hermetic is fail-closed in v0.1). `--max-cost-usd` defaults to `5.0` (`0` means unlimited, explicit); missing usage is charged conservatively and per-PR overruns set `budget_halted_reason: reserve_overrun` with `budget_overrun_usd`.

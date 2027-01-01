@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/hryang/code-review/internal/procgroup"
 	"github.com/hryang/code-review/internal/snapshot"
 	"github.com/hryang/code-review/internal/statefs"
 )
@@ -28,7 +30,7 @@ var stripPaths = []string{
 	"cubic.yaml", ".cursor/BUGBOT.md", ".qodo", ".pr_agent.toml", ".dsh/skills", "REVIEW.md", ".devin", ".codex",
 }
 
-const fixedGitDate = "2000-01-01T00:00:00Z"
+const fixedGitDate = "1970-01-01T00:00:00Z"
 
 // SnapshotOptions controls snapshot materialization.
 type SnapshotOptions struct {
@@ -100,6 +102,7 @@ func runGit(ctx context.Context, dir string, env []string, args ...string) (stri
 	if len(env) > 0 {
 		cmd.Env = env
 	}
+	procgroup.Configure(cmd, 2*time.Second)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -132,17 +135,21 @@ func remoteURL(task *Task, template string) string {
 	return "https://github.com/" + task.Repo + ".git"
 }
 
-func ensureCacheCommit(ctx context.Context, cacheDir string, task *Task, sha string, env []string, template string) error {
+func ensureCacheCommit(ctx context.Context, cacheDir string, task *Task, sha string, env []string, template string, shallow bool) error {
 	if _, err := runGit(ctx, cacheDir, env, "cat-file", "-e", sha+"^{commit}"); err == nil {
 		return nil
 	}
 	url := remoteURL(task, template)
-	if _, err := runGit(ctx, cacheDir, env, "fetch", "--depth=1", "--no-tags", url, sha); err == nil {
+	depthArgs := []string{"--no-tags"}
+	if shallow {
+		depthArgs = []string{"--depth=1", "--no-tags"}
+	}
+	if _, err := runGit(ctx, cacheDir, env, append([]string{"fetch"}, append(depthArgs, url, sha)...)...); err == nil {
 		return nil
 	}
 	if task.PR > 0 {
 		ref := fmt.Sprintf("refs/pull/%d/head", task.PR)
-		if _, err := runGit(ctx, cacheDir, env, "fetch", "--depth=1", "--no-tags", url, ref); err == nil {
+		if _, err := runGit(ctx, cacheDir, env, append([]string{"fetch"}, append(depthArgs, url, ref)...)...); err == nil {
 			return nil
 		}
 	}
@@ -190,11 +197,12 @@ func MaterializeTaskSnapshot(ctx context.Context, task *Task, opts SnapshotOptio
 	errInit := initBareCache(ctx, cacheDir, gitHome)
 	errFetchBase := errInit
 	errFetchHead := error(nil)
+	headOnly := task.Snapshot == "head-only"
 	if errFetchBase == nil {
-		errFetchBase = ensureCacheCommit(ctx, cacheDir, task, task.MergeBaseSHA, env, opts.GitRemoteURLTemplate)
+		errFetchBase = ensureCacheCommit(ctx, cacheDir, task, task.MergeBaseSHA, env, opts.GitRemoteURLTemplate, true)
 	}
 	if errFetchBase == nil {
-		errFetchHead = ensureCacheCommit(ctx, cacheDir, task, task.HeadSHA, env, opts.GitRemoteURLTemplate)
+		errFetchHead = ensureCacheCommit(ctx, cacheDir, task, task.HeadSHA, env, opts.GitRemoteURLTemplate, headOnly)
 	}
 	mutex.Unlock()
 	if errFetchBase != nil {
@@ -202,6 +210,21 @@ func MaterializeTaskSnapshot(ctx context.Context, task *Task, opts SnapshotOptio
 	}
 	if errFetchHead != nil {
 		return "", nil, errFetchHead
+	}
+	if task.ChangedFiles > 0 && task.ChangedFiles < 300 {
+		nameOut, diffErr := runGit(ctx, cacheDir, env, "diff", "--name-only", task.MergeBaseSHA, task.HeadSHA)
+		if diffErr != nil {
+			return "", nil, diffErr
+		}
+		count := 0
+		for line := range strings.SplitSeq(nameOut, "\n") {
+			if strings.TrimSpace(line) != "" {
+				count++
+			}
+		}
+		if count != task.ChangedFiles {
+			return "", nil, fmt.Errorf("changed_files mismatch for %s: dataset=%d diff=%d", task.Task, task.ChangedFiles, count)
+		}
 	}
 	baseTree, err := runGit(ctx, cacheDir, env, "rev-parse", task.MergeBaseSHA+"^{tree}")
 	if err != nil {
@@ -237,9 +260,55 @@ func MaterializeLocalSnapshot(ctx context.Context, repoRoot, baseRef string, opt
 		return "", nil, err
 	}
 	if !opts.Blind {
-		return "", func() {}, nil
+		return materializeLocalOriginalSnapshot(ctx, repoRoot, baseRef, crHome, gitHome, opts)
 	}
 	return materializeSyntheticSnapshot(ctx, repoRoot, baseTree, captured.TreeSHA, crHome, gitHome, false, opts)
+}
+
+func materializeLocalOriginalSnapshot(ctx context.Context, repoRoot, baseRef, crHome, gitHome string, opts SnapshotOptions) (snapDir string, cleanup func(), err error) {
+	snapDir, err = opaqueSnapshotDir(crHome)
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup = func() {}
+	if !opts.KeepSnapshots {
+		cleanup = func() { _ = statefs.RemoveAllPath(snapDir) }
+	}
+	env := gitBaseEnv(gitHome)
+	if _, err = runGit(ctx, "", env, "clone", "-q", "--no-hardlinks", "file://"+filepath.Clean(repoRoot), snapDir); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	_, _ = runGit(ctx, snapDir, env, "config", "core.logAllRefUpdates", "false")
+	_, _ = runGit(ctx, snapDir, env, "config", "gc.auto", "0")
+	baseCommitRef := strings.TrimSpace(baseRef)
+	if baseCommitRef == "" {
+		baseCommitRef = "HEAD"
+	}
+	if _, err = runGit(ctx, snapDir, env, "tag", "-f", baseTagName, baseCommitRef+"^{commit}"); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	if _, err = runGit(ctx, snapDir, env, "reset", "-q", "--hard", "HEAD"); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	for _, rel := range stripPaths {
+		listOut, listErr := runGit(ctx, snapDir, env, "ls-files", "-z", "--", rel)
+		if listErr == nil && listOut != "" {
+			for path := range strings.SplitSeq(listOut, "\x00") {
+				if strings.TrimSpace(path) != "" {
+					_, _ = runGit(ctx, snapDir, env, "update-index", "--skip-worktree", "--", path)
+				}
+			}
+		}
+		full := filepath.Join(snapDir, filepath.FromSlash(rel))
+		if _, statErr := os.Lstat(full); statErr == nil {
+			_ = statefs.RemoveAllPath(full)
+		}
+	}
+	_ = statefs.RemovePath(filepath.Join(snapDir, ".git", "FETCH_HEAD"))
+	return snapDir, cleanup, nil
 }
 
 func materializeSyntheticSnapshot(
@@ -304,6 +373,11 @@ func materializeSyntheticSnapshot(
 	if _, err := runGit(ctx, snapDir, author, "commit", "-q", "--allow-empty", "--no-verify", "-m", "head snapshot"); err != nil {
 		cleanup()
 		return "", nil, err
+	}
+	headSHA, _ := runGit(ctx, snapDir, env, "rev-parse", "HEAD")
+	if branch, brErr := runGit(ctx, snapDir, env, "symbolic-ref", "--short", "HEAD"); brErr == nil && headSHA != "" {
+		_, _ = runGit(ctx, snapDir, env, "update-ref", "--no-deref", "HEAD", headSHA)
+		_, _ = runGit(ctx, snapDir, env, "update-ref", "-d", "refs/heads/"+branch)
 	}
 	_ = fromCache
 	return snapDir, cleanup, nil

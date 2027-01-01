@@ -58,6 +58,7 @@ func gitRun(t *testing.T, dir string, args ...string) string {
 //nolint:unparam // test helper keeps explicit parameters for readability
 func makeTaskRepo(t *testing.T, root, repo string) (dir, base, head string) {
 	t.Helper()
+	t.Setenv("CR_CONFIG", "")
 	dir = filepath.Join(root, filepath.FromSlash(repo))
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
@@ -404,6 +405,9 @@ func TestBenchSuiteHermeticClaudeSeatbeltProfileAndEnv(t *testing.T) {
 		t.Fatal("expected seatbelt launcher profile")
 	}
 	profile := profiles[0]
+	if strings.Contains(profile, `(subpath "/")`) {
+		t.Errorf("profile must not allow broad root read:\n%s", profile)
+	}
 	for _, want := range []string{"(deny network*)", "(allow network-outbound", "127.0.0.1:", ".ssh", "(deny file-write*)", "(deny file-read*"} {
 		if !strings.Contains(profile, want) {
 			t.Errorf("profile missing %q:\n%s", want, profile)

@@ -16,7 +16,7 @@ import (
 
 // StartRound1 executes the cr v2 four-stage typed pipeline:
 // Stage 0 (Compile) -> Stage 1 (Hunt, concurrent with optional Round 1 verification) -> Stage 2 (Gate + Falsify).
-func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Request) (protocol.Round1Result, error) { //nolint:gocritic // satisfies protocol.ReviewOrchestrator signature
+func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Request) (protocol.Round1Result, error) { //nolint:gocritic,gocyclo // satisfies protocol.ReviewOrchestrator signature
 	var result protocol.Round1Result
 	cfg, err := o.loadConfig()
 	if err != nil {
@@ -82,6 +82,17 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 		result.TotalOutputTokens += verifyOut.Tokens.OutputTokens
 		result.CostUSD += verifyOut.Tokens.CostUSD
 		result.CostAccuracy = mergeReviewCostAccuracy(result.CostAccuracy, verifyOut.Tokens.CostAccuracy)
+		result.Invocations = append(result.Invocations, protocol.InvocationUsage{
+			Role:         lensIDVerification,
+			Runner:       cfg.LeadReviewer.Runner,
+			Model:        cfg.LeadReviewer.Model,
+			InputTokens:  verifyOut.Tokens.InputTokens,
+			OutputTokens: verifyOut.Tokens.OutputTokens,
+			CostUSD:      verifyOut.Tokens.CostUSD,
+			CostAccuracy: verifyOut.Tokens.CostAccuracy,
+			CostKnown:    verifyOut.Tokens.CostAccuracy != "" || verifyOut.Tokens.InputTokens > 0 || verifyOut.Tokens.OutputTokens > 0,
+			Status:       "ok",
+		})
 		if verifyOut.EnvUnavailable {
 			msg := strings.TrimSpace(verifyOut.Reason)
 			if msg == "" {

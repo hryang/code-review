@@ -19,6 +19,7 @@ import (
 	"github.com/hryang/code-review/internal/reviewer"
 	"github.com/hryang/code-review/internal/session"
 	"github.com/hryang/code-review/internal/statefs"
+	"github.com/hryang/code-review/internal/verify"
 )
 
 // SuiteOptions configures cr bench suite.
@@ -142,20 +143,25 @@ func buildBenchOrchestrator(
 	stderr io.Writer,
 	now func() time.Time,
 	factory func(name string) (protocol.Runner, error),
-	deps RuntimeDeps,
+	deps *RuntimeDeps,
 ) protocol.ReviewOrchestrator {
 	if deps.Orchestrator != nil {
 		return deps.Orchestrator
 	}
+	verificationRunner := deps.VerificationRunner
+	if verificationRunner == nil {
+		verificationRunner = verify.NewExecutor()
+	}
 	return reviewer.NewOrchestrator(&reviewer.OrchestratorOptions{
-		HomeDir:       homeDir,
-		CRHome:        crHome,
-		ConfigPath:    configPath,
-		Config:        cfg,
-		RunnerFactory: factory,
-		NoTelemetry:   noTelemetry,
-		Stderr:        stderr,
-		Now:           now,
+		HomeDir:            homeDir,
+		CRHome:             crHome,
+		ConfigPath:         configPath,
+		Config:             cfg,
+		RunnerFactory:      factory,
+		VerificationRunner: verificationRunner,
+		NoTelemetry:        noTelemetry,
+		Stderr:             stderr,
+		Now:                now,
 	})
 }
 
@@ -204,17 +210,14 @@ func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
 		return report, errors.New("--reserve-per-pr-usd must be a finite positive number")
 	}
 	if opts.Limit < 0 {
-		return report, errors.New("--limit must be >= 1")
+		return report, errors.New("--limit must be >= 0 (0 disables)")
 	}
 	if opts.Model != "" && strings.TrimSpace(opts.Runner) == "" {
 		return report, errors.New("--model requires --runner")
 	}
-	tier := opts.Tier
-	if !tier.Valid() {
-		if tier != "" {
-			return report, fmt.Errorf("invalid --tier %q", opts.Tier)
-		}
-		tier = protocol.ReviewTierBase
+	requestedTier := opts.Tier
+	if requestedTier != "" && !requestedTier.Valid() {
+		return report, fmt.Errorf("invalid --tier %q", opts.Tier)
 	}
 	crHome, err := resolveBenchCRHome(opts.CRHome, opts.HomeDir)
 	if err != nil {
@@ -237,7 +240,20 @@ func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
 	if err != nil {
 		return report, err
 	}
+	if errs := cfg.Validate(); len(errs) > 0 {
+		return report, fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
+	}
+	if !opts.Hermetic && opts.Stderr != nil {
+		_, _ = fmt.Fprintln(opts.Stderr, "bench suite: warning: --hermetic=false disables anti-leak sandbox and runner restrictions")
+	}
 	applyRunnerOverrides(&cfg, opts.Runner, opts.Model)
+	tier := requestedTier
+	if tier == "" {
+		tier = protocol.ReviewTier(strings.TrimSpace(cfg.Session.DefaultTier))
+		if !tier.Valid() {
+			tier = protocol.ReviewTierBase
+		}
+	}
 	tierRequested := tier
 	builtinGrader := strings.TrimSpace(opts.GraderCmd) == ""
 	judgeActive := opts.JudgePrecision
@@ -253,14 +269,14 @@ func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
 	}
 	var hermetic *hermeticRuntime
 	if opts.Hermetic {
-		hermetic, err = newHermeticRuntime(ctx, &cfg, builtinGrader, judgeActive, graderRunner, opts.Deps, crHome, opts.HomeDir)
+		hermetic, err = newHermeticRuntime(ctx, &cfg, builtinGrader, judgeActive, graderRunner, &opts.Deps, crHome, opts.HomeDir)
 		if err != nil {
 			return report, err
 		}
 		defer hermetic.close()
 	}
-	factory := newBenchRunnerFactory(&cfg, hermetic, opts.Deps)
-	orch := buildBenchOrchestrator(&cfg, crHome, opts.HomeDir, opts.ConfigPath, opts.NoTelemetry, opts.Stderr, opts.Now, factory, opts.Deps)
+	factory := newBenchRunnerFactory(&cfg, hermetic, &opts.Deps)
+	orch := buildBenchOrchestrator(&cfg, crHome, opts.HomeDir, opts.ConfigPath, opts.NoTelemetry, opts.Stderr, opts.Now, factory, &opts.Deps)
 	var graderRunnerObj protocol.Runner
 	if builtinGrader || judgeActive {
 		graderRunnerObj, err = factory(graderRunner)
@@ -412,6 +428,7 @@ type suiteRun struct {
 	unlimited      bool
 }
 
+//nolint:gocognit // scheduler event loop implements the documented budget state machine
 func scheduleSuite(ctx context.Context, run *suiteRun) (results []Result, halted bool, reason string, overrun float64, audit Audit) {
 	tasks := run.tasks
 	results = make([]Result, len(tasks))
@@ -462,7 +479,7 @@ func scheduleSuite(ctx context.Context, run *suiteRun) (results []Result, halted
 		spent += prCost
 		if prCost > priorReserve+1e-9 {
 			overrun += prCost - priorReserve
-			if !halted {
+			if !run.unlimited && !halted {
 				halted = true
 				reason = "reserve_overrun"
 			}
@@ -494,9 +511,9 @@ func settleOutcome(out *prOutcome, priorReserve float64) (float64, protocol.Cost
 	return out.result.ReviewCostUSD + out.grade.GraderCostUSD + out.missingChargeUSD, accuracy
 }
 
-func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *GroundTruth) prOutcome {
+func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *GroundTruth) (out prOutcome) {
 	start := time.Now()
-	out := prOutcome{idx: idx, result: Result{TaskID: task.Task, Repo: task.Repo, PR: task.PR, Status: statusFailed, MatchedIssueIDs: []string{}, UnmatchedCommentsDetail: []UnmatchedComment{}}}
+	out = prOutcome{idx: idx, result: Result{TaskID: task.Task, Repo: task.Repo, PR: task.PR, Status: statusFailed, MatchedIssueIDs: []string{}, UnmatchedCommentsDetail: []UnmatchedComment{}}}
 	defer func() { out.result.DurationMs = time.Since(start).Milliseconds() }()
 	snapDir, cleanup, err := MaterializeTaskSnapshot(ctx, task, SnapshotOptions{
 		CRHome: run.crHome, GitRemoteURLTemplate: run.opts.GitRemoteURLTemplate, Blind: run.opts.Blind, KeepSnapshots: run.opts.KeepSnapshots,
@@ -529,17 +546,11 @@ func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *Gro
 	if startErr != nil {
 		out.result.Status = statusFailed
 		out.result.Error = sanitizeUnknownErr(startErr)
-		out.allUsageMissing, out.reviewCostKnown = classifyReviewUsage(gotResult, &round1)
-		out.result.ReviewCostUSD, out.accuracy = reviewCostParts(&round1, gotResult)
-		if !out.allUsageMissing {
-			missing := countMissingInvocations(&round1)
-			out.missingChargeUSD += float64(missing) * run.budgets.heavyCallBudget
-			if missing > 0 {
-				out.reviewCostKnown = false
-			}
-		}
-		out.result.GraderCostKnown = true
+		out.allUsageMissing = false
+		out.reviewCostKnown = true
 		out.graderCostKnown = true
+		out.result.ReviewCostUSD = 0
+		out.accuracy = protocol.CostAccuracyExact
 		return out
 	}
 	comments := MapFindingsToComments(env.Findings)
@@ -547,24 +558,32 @@ func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *Gro
 	out.result.CommentsList = comments
 	out.result.Comments = len(comments)
 	out.result.ReviewCostUSD, out.accuracy = reviewCostParts(&round1, gotResult)
-	out.allUsageMissing, out.reviewCostKnown = classifyReviewUsage(gotResult, &round1)
-	if !out.allUsageMissing {
-		missing := countMissingInvocations(&round1)
-		out.missingChargeUSD += float64(missing) * run.budgets.heavyCallBudget
-		if missing > 0 {
-			out.reviewCostKnown = false
-		}
-	}
+	reviewAllMissing, reviewKnown := classifyReviewUsage(gotResult, &round1)
+	probe := &prOutcome{}
+	reviewAllKnown := chargeMissingInvocations(&round1, probe)
+	reviewMissingCharge := probe.missingChargeUSD
 	issues := gt.Issues
 	grade := GradePR(ctx, run.graderRunner, issues, comments, &GraderOptions{
 		Runner: run.graderName, Model: run.graderModel, GraderCmd: run.opts.GraderCmd, JudgePrecision: run.judgeActive,
 		Timeout: run.opts.GraderTimeout, CRHome: run.crHome, WorkDir: snapDir,
 	})
 	out.grade = grade
-	out.graderCostKnown = grade.GraderCostKnown || (grade.GraderMissingCalls == 0 && grade.GraderCostUSD == 0 && run.opts.GraderCmd != "")
+	out.accuracy = mergeCostAccuracy(out.accuracy, grade.GraderCostAccuracy)
+	graderHasKnown := grade.GraderCostKnown || grade.GraderCostUSD > 0
+	out.graderCostKnown = grade.GraderCostKnown
 	if grade.GraderMissingCalls > 0 {
 		out.graderCostKnown = false
-		out.missingChargeUSD += float64(grade.GraderMissingCalls) * run.budgets.graderCallBudget
+	}
+	if reviewAllMissing && !graderHasKnown {
+		out.allUsageMissing = true
+		out.reviewCostKnown = false
+	} else {
+		out.allUsageMissing = false
+		out.reviewCostKnown = reviewKnown && reviewAllKnown && !reviewAllMissing
+		if reviewAllMissing {
+			out.reviewCostKnown = false
+		}
+		out.missingChargeUSD = reviewMissingCharge + float64(grade.GraderMissingCalls)*run.budgets.graderCallBudget
 	}
 	applyGradeToResult(&out.result, &grade)
 	out.result.Status = grade.Status
@@ -577,29 +596,39 @@ func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *Gro
 
 func classifyReviewUsage(gotResult bool, round1 *protocol.Round1Result) (allMissing, known bool) {
 	if !gotResult {
-		return true, false
+		return false, true
 	}
 	if len(round1.Invocations) == 0 {
-		known = round1.CostAccuracy != "" || round1.CostUSD > 0 || round1.TotalInputTokens > 0 || round1.TotalOutputTokens > 0
-		return !known, known
+		return false, true
 	}
-	known = true
+	knownCount := 0
 	for i := range round1.Invocations {
-		if !round1.Invocations[i].CostKnown {
-			known = false
+		if round1.Invocations[i].CostKnown {
+			knownCount++
 		}
 	}
-	return false, known
+	if knownCount == 0 {
+		return true, false
+	}
+	return false, knownCount == len(round1.Invocations)
 }
 
-func countMissingInvocations(round1 *protocol.Round1Result) int {
-	missing := 0
+func chargeMissingInvocations(round1 *protocol.Round1Result, out *prOutcome) bool {
+	allKnown := true
 	for i := range round1.Invocations {
-		if !round1.Invocations[i].CostKnown {
-			missing++
+		if round1.Invocations[i].CostKnown {
+			continue
 		}
+		allKnown = false
+		inv := &round1.Invocations[i]
+		out.missingChargeUSD += invocationCallBudget(inv)
 	}
-	return missing
+	return allKnown
+}
+
+func invocationCallBudget(inv *protocol.InvocationUsage) float64 {
+	quote := pricing.Resolve(inv.Runner, inv.Model, pricing.TierHeavy, nil)
+	return 120000*quote.Rates.InputPer1M/1e6 + 8000*quote.Rates.OutputPer1M/1e6
 }
 
 func reviewCostParts(round1 *protocol.Round1Result, gotResult bool) (cost float64, accuracy protocol.CostAccuracy) {
@@ -703,6 +732,7 @@ func FormatSuiteText(report *SuiteReport) string {
 	fmt.Fprintf(&b, "completed=%d failed=%d skipped_budget=%d budget_halted=%v\n", report.CompletedPRs, report.FailedPRs, report.SkippedBudgetPRs, report.BudgetHalted)
 	fmt.Fprintf(&b, "recall=%s p0p1_recall=%s raw_precision=%s judged_precision=%s f1=%s\n", formatMetric(report.OverallRecall), formatMetric(report.P0P1Recall), formatMetric(report.RawPrecision), formatMetric(report.JudgedPrecision), formatMetric(report.F1))
 	fmt.Fprintf(&b, "total_cost_usd=%.4f accuracy=%s reserve_per_pr_usd=%.4f overrun=%.4f\n", report.TotalCostUSD, report.CostAccuracy, report.ReservePerPRUSD, report.BudgetOverrunUSD)
+	fmt.Fprintf(&b, "unmatched_comments=%d judged_true_positives=%d unjudged_comments=%d\n", report.UnmatchedComments, report.JudgedTruePositives, report.UnjudgedComments)
 	fmt.Fprintf(&b, "submitted=%d succeeded=%d failed=%d skipped=%d\n", len(report.Results), report.CompletedPRs, report.FailedPRs, report.SkippedBudgetPRs)
 	return b.String()
 }
@@ -749,35 +779,35 @@ func Run(ctx context.Context, opts *Options) (Output, error) {
 	if err != nil {
 		return out, err
 	}
+	if errs := cfg.Validate(); len(errs) > 0 {
+		return out, fmt.Errorf("invalid configuration: %s", strings.Join(errs, "; "))
+	}
+	if !opts.Hermetic && opts.Stderr != nil {
+		_, _ = fmt.Fprintln(opts.Stderr, "bench: warning: --hermetic=false disables anti-leak sandbox and runner restrictions")
+	}
 	deps := opts.Deps
 	if deps.Orchestrator == nil {
 		deps.Orchestrator = opts.Orchestrator
 	}
 	var hermetic *hermeticRuntime
 	if opts.Hermetic {
-		hermetic, err = newHermeticRuntime(ctx, &cfg, false, false, "", deps, crHome, opts.HomeDir)
+		hermetic, err = newHermeticRuntime(ctx, &cfg, false, false, "", &deps, crHome, opts.HomeDir)
 		if err != nil {
 			return out, err
 		}
 		defer hermetic.close()
 	}
-	factory := newBenchRunnerFactory(&cfg, hermetic, deps)
-	orch := buildBenchOrchestrator(&cfg, crHome, opts.HomeDir, opts.ConfigPath, opts.NoTelemetry, opts.Stderr, opts.Now, factory, deps)
-	runRoot := repoRoot
-	sessionBase := baseRef
-	cleanupSnap := func() {}
-	if opts.Blind {
-		snapDir, cleanup, snapErr := MaterializeLocalSnapshot(ctx, repoRoot, baseRef, SnapshotOptions{
-			CRHome: crHome, GitRemoteURLTemplate: opts.GitRemoteURLTemplate, Blind: true, KeepSnapshots: opts.KeepSnapshots,
-		})
-		if snapErr != nil {
-			return out, snapErr
-		}
-		runRoot = snapDir
-		sessionBase = "greptile-base"
-		cleanupSnap = cleanup
+	factory := newBenchRunnerFactory(&cfg, hermetic, &deps)
+	orch := buildBenchOrchestrator(&cfg, crHome, opts.HomeDir, opts.ConfigPath, opts.NoTelemetry, opts.Stderr, opts.Now, factory, &deps)
+	snapDir, cleanup, snapErr := MaterializeLocalSnapshot(ctx, repoRoot, baseRef, SnapshotOptions{
+		CRHome: crHome, GitRemoteURLTemplate: opts.GitRemoteURLTemplate, Blind: opts.Blind, KeepSnapshots: opts.KeepSnapshots,
+	})
+	if snapErr != nil {
+		return out, snapErr
 	}
-	defer cleanupSnap()
+	runRoot := snapDir
+	sessionBase := baseTagName
+	defer cleanup()
 	env, err := session.Start(ctx, &session.StartOptions{
 		RepoRoot:                 runRoot,
 		HomeDir:                  opts.HomeDir,
@@ -795,6 +825,11 @@ func Run(ctx context.Context, opts *Options) (Output, error) {
 	})
 	if err != nil {
 		return out, err
+	}
+	if opts.Stderr != nil {
+		for i := range env.Warnings {
+			_, _ = fmt.Fprintf(opts.Stderr, "bench: warning %s: %s\n", env.Warnings[i].Code, env.Warnings[i].Message)
+		}
 	}
 	out.Comments = MapFindingsToComments(env.Findings)
 	return out, nil
@@ -815,4 +850,14 @@ func resolveBenchBaseRef(ctx context.Context, repoRoot, explicit string, meta *T
 		return "greptile-base"
 	}
 	return ""
+}
+
+func mergeCostAccuracy(current, next protocol.CostAccuracy) protocol.CostAccuracy {
+	if current == "" {
+		return next
+	}
+	if next == "" || next == current {
+		return current
+	}
+	return protocol.CostAccuracyEstimated
 }

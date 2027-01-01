@@ -3,8 +3,12 @@ package bench
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,15 +16,17 @@ import (
 	"time"
 
 	"github.com/hryang/code-review/internal/pricing"
+	"github.com/hryang/code-review/internal/procgroup"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/statefs"
 )
 
 const (
-	graderMatchThreshold = 0.6
-	defaultGraderRunner  = "claude"
-	defaultGraderModel   = "claude-sonnet-5-5"
-	defaultGraderTimeout = 300 * time.Second
+	precisionJudgeFailedErr = "precision judge failed"
+	graderMatchThreshold    = 0.6
+	defaultGraderRunner     = "claude"
+	defaultGraderModel      = "claude-sonnet-5-5"
+	defaultGraderTimeout    = 300 * time.Second
 )
 
 const graderPairsSchema = `{
@@ -68,15 +74,32 @@ type pairConfidence struct {
 	Confidence   float64 `json:"confidence"`
 }
 
+type pairWire struct {
+	IssueIndex   *int     `json:"issue_index"`
+	CommentIndex *int     `json:"comment_index"`
+	Confidence   *float64 `json:"confidence"`
+}
+
 type graderPairsResponse struct {
-	Pairs []pairConfidence `json:"pairs"`
+	Pairs []pairWire `json:"pairs"`
+}
+
+func (p *pairWire) toPair() (pairConfidence, bool) {
+	if p.IssueIndex == nil || p.CommentIndex == nil || p.Confidence == nil {
+		return pairConfidence{}, false
+	}
+	conf := *p.Confidence
+	if math.IsNaN(conf) || math.IsInf(conf, 0) {
+		return pairConfidence{}, false
+	}
+	return pairConfidence{IssueIndex: *p.IssueIndex, CommentIndex: *p.CommentIndex, Confidence: conf}, true
 }
 
 type judgeEntry struct {
-	CommentIndex int    `json:"comment_index"`
-	Real         bool   `json:"real"`
-	OnDiff       bool   `json:"onDiff"` //nolint:tagliatelle // official Validation Bench judge JSON uses camelCase
-	Severity     string `json:"severity"`
+	CommentIndex *int    `json:"comment_index"`
+	Real         *bool   `json:"real"`
+	OnDiff       *bool   `json:"onDiff"` //nolint:tagliatelle // official Validation Bench judge JSON uses camelCase
+	Severity     *string `json:"severity"`
 }
 
 type judgeResponse struct {
@@ -124,6 +147,7 @@ type GradeOutcome struct {
 	Error              string
 	GraderCostUSD      float64
 	GraderCostKnown    bool
+	GraderCostAccuracy protocol.CostAccuracy
 	GraderMissingCalls int
 }
 
@@ -150,16 +174,16 @@ func buildMatcherPrompt(issues []Issue, comments []Comment) string {
 	b.WriteString("GROUND_TRUTH_ISSUES_JSON:\n")
 	for idx := range issues {
 		iss := &issues[idx]
-		fmt.Fprintf(&b, "issue_index=%d severity=%s category=%s\nlocations=%s\ndescription:\n%s\n", idx, iss.Severity, iss.Category, formatIssueLocations(iss.Locations), truncateText(iss.Description, 1500))
+		fmt.Fprintf(&b, "issue_index=%d severity=%s category=%s\nlocations=%s\ndescription:\n%s\n", idx, iss.Severity, iss.Category, formatIssueLocations(iss.Locations), truncateText(iss.Description, 4000))
 		if len(iss.CommentBodies) > 0 {
-			fmt.Fprintf(&b, "evidence:\n%s\n", truncateText(strings.Join(iss.CommentBodies, "\n"), 900))
+			fmt.Fprintf(&b, "evidence:\n%s\n", truncateText(strings.Join(iss.CommentBodies, "\n"), 300))
 		}
 		b.WriteString("\n")
 	}
 	b.WriteString("REVIEW_COMMENTS_JSON:\n")
 	for idx := range comments {
 		c := &comments[idx]
-		fmt.Fprintf(&b, "comment_index=%d location=%s:%d\nbody:\n%s\n\n", idx, c.FilePath, effectiveCommentLine(*c), truncateText(c.Body, 1200))
+		fmt.Fprintf(&b, "comment_index=%d location=%s:%d\nbody:\n%s\n\n", idx, c.FilePath, effectiveCommentLine(*c), truncateText(c.Body, 800))
 	}
 	return b.String()
 }
@@ -180,10 +204,14 @@ func formatIssueLocations(locs []IssueLocation) string {
 }
 
 func truncateText(text string, limit int) string {
-	if limit <= 0 || len(text) <= limit {
+	if limit <= 0 {
 		return text
 	}
-	return text[:limit] + "\n...[truncated]"
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit]) + "\n...[truncated]"
 }
 
 func effectiveCommentLine(c Comment) int {
@@ -256,15 +284,17 @@ func tokensCost(tokens protocol.TokenUsage, runnerName, model string) (float64, 
 type gradingAccumulator struct {
 	costUSD   float64
 	costKnown bool
+	accuracy  protocol.CostAccuracy
 	missing   int
 }
 
 //nolint:gocritic // value receiver mirrors Runner result semantics
 func (g *gradingAccumulator) add(res protocol.RunResult, runnerName, model string) {
-	cost, _, known := tokensCost(res.Tokens, runnerName, model)
+	cost, accuracy, known := tokensCost(res.Tokens, runnerName, model)
 	if known {
 		g.costUSD += cost
 		g.costKnown = true
+		g.accuracy = mergeCostAccuracy(g.accuracy, accuracy)
 		return
 	}
 	g.missing++
@@ -273,10 +303,19 @@ func (g *gradingAccumulator) add(res protocol.RunResult, runnerName, model strin
 
 //nolint:gocognit,gocyclo // explicit validation + aggregation matches official grader semantics
 func matchPairs(issues []Issue, comments []Comment, pairs []pairConfidence) (GradeOutcome, error) {
-	expected := len(issues) * len(comments)
-	if expected == 0 {
-		return GradeOutcome{}, nil
+	if len(comments) == 0 {
+		p0, p1, p2 := issueCounts(issues)
+		return GradeOutcome{IssuesP0: p0, IssuesP1: p1, IssuesP2: p2, Unmatched: []UnmatchedComment{}, MatchedIssueIDs: []string{}}, nil
 	}
+	if len(issues) == 0 {
+		unmatched := make([]UnmatchedComment, 0, len(comments))
+		for i := range comments {
+			c := comments[i]
+			unmatched = append(unmatched, UnmatchedComment{FilePath: c.FilePath, Line: effectiveCommentLine(c), Severity: c.Severity, Body: c.Body})
+		}
+		return GradeOutcome{Unmatched: unmatched, MatchedIssueIDs: []string{}}, nil
+	}
+	expected := len(issues) * len(comments)
 	if len(pairs) != expected {
 		return GradeOutcome{}, fmt.Errorf("grader returned %d pairs, want exactly %d", len(pairs), expected)
 	}
@@ -353,15 +392,16 @@ func GradePR(
 	if strings.TrimSpace(opts.GraderCmd) != "" {
 		ext := gradeExternalGrader(ctx, issues, comments, opts)
 		if opts.JudgePrecision && len(ext.Unmatched) > 0 && r != nil && ext.Status == statusCompleted {
-			j := judgeUnmatched(ctx, r, model, opts, ext.Unmatched)
+			j := judgeUnmatched(ctx, r, runnerName, model, opts, ext.Unmatched)
 			ext.JudgedTruePos = j.judged
 			ext.Unjudged = j.unjudged
 			ext.GraderCostUSD += j.costUSD
 			ext.GraderCostKnown = ext.GraderCostKnown && j.costOK
+			ext.GraderCostAccuracy = mergeCostAccuracy(ext.GraderCostAccuracy, j.accuracy)
 			ext.GraderMissingCalls += j.missing
 			if j.failed {
 				ext.Status = statusJudgeFailed
-				ext.Error = "precision judge failed"
+				ext.Error = precisionJudgeFailedErr
 			}
 		}
 		return ext
@@ -369,53 +409,51 @@ func GradePR(
 	if r == nil {
 		return GradeOutcome{Status: statusGradingFailed, Error: "grader runner unavailable"}
 	}
-	prompt := buildMatcherPrompt(issues, comments)
-	var parsed graderPairsResponse
-	var lastErr error
+	if len(issues)*len(comments) == 0 {
+		out, _ := matchPairs(issues, comments, nil)
+		out.Status = statusCompleted
+		out.GraderCostKnown = true
+		out.GraderCostAccuracy = protocol.CostAccuracyExact
+		if opts.JudgePrecision && len(out.Unmatched) > 0 {
+			j := judgeUnmatched(ctx, r, runnerName, model, opts, out.Unmatched)
+			out.JudgedTruePos = j.judged
+			out.Unjudged = j.unjudged
+			out.GraderCostUSD = j.costUSD
+			out.GraderCostKnown = j.costOK
+			out.GraderCostAccuracy = j.accuracy
+			out.GraderMissingCalls = j.missing
+			if j.failed {
+				out.Status = statusJudgeFailed
+				out.Error = precisionJudgeFailedErr
+			}
+		}
+		return out
+	}
 	acc := &gradingAccumulator{}
-	for range 2 {
-		if len(issues)*len(comments) == 0 {
-			break
-		}
-		res, err := callZeroToolRunner(ctx, r, "bench_grader", model, prompt, graderPairsSchema, opts.WorkDir)
-		acc.add(res, runnerName, model)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		parsed = graderPairsResponse{}
-		if decodeErr := json.Unmarshal(extractJSONPayload(&res), &parsed); decodeErr != nil {
-			lastErr = decodeErr
-			continue
-		}
-		if _, checkErr := matchPairs(issues, comments, parsed.Pairs); checkErr != nil {
-			lastErr = checkErr
-			continue
-		}
-		lastErr = nil
-		break
+	allPairs, gradeErr := collectBatchPairs(ctx, r, runnerName, model, opts.WorkDir, issues, comments, acc)
+	if gradeErr != nil {
+		return GradeOutcome{Status: statusGradingFailed, Error: gradeErr.Error(), GraderCostUSD: acc.costUSD, GraderCostKnown: acc.costKnown, GraderMissingCalls: acc.missing}
 	}
-	if lastErr != nil {
-		return GradeOutcome{Status: statusGradingFailed, Error: lastErr.Error(), GraderCostUSD: acc.costUSD, GraderCostKnown: acc.costKnown, GraderMissingCalls: acc.missing}
-	}
-	out, err := matchPairs(issues, comments, parsed.Pairs)
+	out, err := matchPairs(issues, comments, allPairs)
 	if err != nil {
 		return GradeOutcome{Status: statusGradingFailed, Error: err.Error(), GraderCostUSD: acc.costUSD, GraderCostKnown: acc.costKnown, GraderMissingCalls: acc.missing}
 	}
 	out.Status = statusCompleted
 	out.GraderCostUSD = acc.costUSD
 	out.GraderCostKnown = acc.costKnown
+	out.GraderCostAccuracy = acc.accuracy
 	out.GraderMissingCalls = acc.missing
 	if opts.JudgePrecision && len(out.Unmatched) > 0 {
-		j := judgeUnmatched(ctx, r, model, opts, out.Unmatched)
+		j := judgeUnmatched(ctx, r, runnerName, model, opts, out.Unmatched)
 		out.JudgedTruePos = j.judged
 		out.Unjudged = j.unjudged
 		out.GraderCostUSD += j.costUSD
 		out.GraderCostKnown = out.GraderCostKnown && j.costOK
+		out.GraderCostAccuracy = mergeCostAccuracy(out.GraderCostAccuracy, j.accuracy)
 		out.GraderMissingCalls += j.missing
 		if j.failed {
 			out.Status = statusJudgeFailed
-			out.Error = "precision judge failed"
+			out.Error = precisionJudgeFailedErr
 		}
 	}
 	return out
@@ -427,13 +465,87 @@ type judgeOutcome struct {
 	failed   bool
 	costUSD  float64
 	costOK   bool
+	accuracy protocol.CostAccuracy
 	missing  int
 }
 
+const maxGraderPairsPerCall = 40
+
+//nolint:gocognit // sharded grader loop validates each shard before merging
+func collectBatchPairs(
+	ctx context.Context,
+	r protocol.Runner,
+	runnerName, model, workDir string,
+	issues []Issue,
+	comments []Comment,
+	acc *gradingAccumulator,
+) ([]pairConfidence, error) {
+	chunkIssues := max(1, min(len(issues), maxGraderPairsPerCall/max(1, len(comments))))
+	allPairs := make([]pairConfidence, 0, len(issues)*len(comments))
+	for start := 0; start < len(issues); start += chunkIssues {
+		end := min(len(issues), start+chunkIssues)
+		shard := issues[start:end]
+		prompt := buildMatcherPrompt(shard, comments)
+		var parsed graderPairsResponse
+		var lastErr error
+		for range 2 {
+			res, err := callZeroToolRunner(ctx, r, "bench_grader", model, prompt, graderPairsSchema, workDir)
+			acc.add(res, runnerName, model)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			parsed = graderPairsResponse{}
+			if decodeErr := json.Unmarshal(extractJSONPayload(&res), &parsed); decodeErr != nil {
+				lastErr = decodeErr
+				continue
+			}
+			if len(parsed.Pairs) != len(shard)*len(comments) {
+				lastErr = fmt.Errorf("grader returned %d pairs, want %d", len(parsed.Pairs), len(shard)*len(comments))
+				continue
+			}
+			normalized := make([]pairConfidence, len(parsed.Pairs))
+			badPair := false
+			for i := range parsed.Pairs {
+				p, ok := parsed.Pairs[i].toPair()
+				if !ok {
+					badPair = true
+					break
+				}
+				p.IssueIndex += start
+				normalized[i] = p
+			}
+			if badPair {
+				lastErr = errors.New("grader pair missing or non-finite confidence fields")
+				continue
+			}
+			if _, checkErr := matchPairs(issues[:end], comments, mergePairs(allPairs, normalized)); checkErr != nil {
+				lastErr = checkErr
+				continue
+			}
+			allPairs = append(allPairs, normalized...)
+			lastErr = nil
+			break
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+	}
+	return allPairs, nil
+}
+
+func mergePairs(prior, next []pairConfidence) []pairConfidence {
+	out := make([]pairConfidence, 0, len(prior)+len(next))
+	out = append(out, prior...)
+	out = append(out, next...)
+	return out
+}
+
+//nolint:gocyclo // judge retry and verdict validation branches
 func judgeUnmatched(
 	ctx context.Context,
 	r protocol.Runner,
-	model string,
+	runnerName, model string,
 	opts *GraderOptions,
 	unmatched []UnmatchedComment,
 ) judgeOutcome {
@@ -443,7 +555,7 @@ func judgeUnmatched(
 	var parsed judgeResponse
 	for range 2 {
 		res, err := callZeroToolRunner(ctx, r, "bench_precision_judge", model, prompt, judgeSchema, opts.WorkDir)
-		acc.add(res, defaultGraderRunner, model)
+		acc.add(res, runnerName, model)
 		if err != nil {
 			lastErr = err
 			continue
@@ -457,25 +569,30 @@ func judgeUnmatched(
 		break
 	}
 	if lastErr != nil {
-		return judgeOutcome{unjudged: len(unmatched), failed: true, costUSD: acc.costUSD, costOK: acc.costKnown, missing: acc.missing}
+		return judgeOutcome{unjudged: len(unmatched), failed: true, costUSD: acc.costUSD, costOK: acc.costKnown, accuracy: acc.accuracy, missing: acc.missing}
 	}
 	seen := map[int]bool{}
 	judged := 0
-	unjudged := 0
 	for i := range parsed.Judgments {
 		j := parsed.Judgments[i]
-		if j.CommentIndex < 0 || j.CommentIndex >= len(unmatched) || seen[j.CommentIndex] {
-			unjudged++
+		if j.CommentIndex == nil || j.Real == nil || j.OnDiff == nil || j.Severity == nil {
 			continue
 		}
-		seen[j.CommentIndex] = true
-		sev := strings.ToLower(strings.TrimSpace(j.Severity))
-		if j.Real && j.OnDiff && (sev == "p0" || sev == "p1" || sev == "p2") {
+		idx := *j.CommentIndex
+		if idx < 0 || idx >= len(unmatched) || seen[idx] {
+			continue
+		}
+		sev := strings.ToLower(strings.TrimSpace(*j.Severity))
+		if sev != "p0" && sev != "p1" && sev != "p2" && sev != "p3" && sev != "unknown" {
+			continue
+		}
+		seen[idx] = true
+		if *j.Real && *j.OnDiff && (sev == "p0" || sev == "p1" || sev == "p2") {
 			judged++
 		}
 	}
-	unjudged += len(unmatched) - len(seen)
-	return judgeOutcome{judged: judged, unjudged: unjudged, costUSD: acc.costUSD, costOK: acc.costKnown, missing: acc.missing}
+	unjudged := len(unmatched) - len(seen)
+	return judgeOutcome{judged: judged, unjudged: unjudged, costUSD: acc.costUSD, costOK: acc.costKnown, accuracy: acc.accuracy, missing: acc.missing}
 }
 
 func buildJudgePrompt(ctx context.Context, snapDir string, unmatched []UnmatchedComment) string {
@@ -493,7 +610,7 @@ func buildJudgePrompt(ctx context.Context, snapDir string, unmatched []Unmatched
 	}
 	for i := range unmatched {
 		c := &unmatched[i]
-		fmt.Fprintf(&b, "comment_index=%d file=%s line=%d severity=%s\nbody:\n%s\n\n", i, c.FilePath, c.Line, c.Severity, truncateText(c.Body, 1200))
+		fmt.Fprintf(&b, "comment_index=%d file=%s line=%d severity=%s\nbody:\n%s\n\n", i, c.FilePath, c.Line, c.Severity, truncateText(c.Body, 800))
 	}
 	return b.String()
 }
@@ -533,11 +650,13 @@ func gradeExternalGrader(ctx context.Context, issues []Issue, comments []Comment
 	if mkErr := statefs.MkdirAllPath(workDir, 0o750); mkErr != nil {
 		return GradeOutcome{Status: statusGradingFailed, Error: mkErr.Error()}
 	}
-	tmpDir, tmpErr := statefs.NewTempDir("cr-bench-grader-*")
-	if tmpErr != nil {
-		return GradeOutcome{Status: statusGradingFailed, Error: tmpErr.Error()}
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:])
+	tmpDir := filepath.Join(workDir, hex.EncodeToString(nonce[:]))
+	if mkErr := statefs.MkdirAllPath(tmpDir, 0o750); mkErr != nil {
+		return GradeOutcome{Status: statusGradingFailed, Error: mkErr.Error()}
 	}
-	defer func() { _ = statefs.RemoveTempDir(tmpDir) }()
+	defer func() { _ = statefs.RemoveAllPath(tmpDir) }()
 	reviewData, marshalErr := json.Marshal(map[string]any{"comments": comments})
 	if marshalErr != nil {
 		return GradeOutcome{Status: statusGradingFailed, Error: marshalErr.Error()}
@@ -570,6 +689,7 @@ func gradeExternalGrader(ctx context.Context, issues []Issue, comments []Comment
 	defer cancel()
 	args := append(append([]string{}, cmdParts[1:]...), reviewPath, gtPath, outDir, "--precision")
 	cmd := exec.CommandContext(runCtx, cmdParts[0], args...) //nolint:gosec // --grader-cmd is an explicit trusted user-supplied command
+	procgroup.Configure(cmd, 2*time.Second)
 	if out, cmdErr := cmd.CombinedOutput(); cmdErr != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
@@ -598,7 +718,7 @@ func gradeExternalGrader(ctx context.Context, issues []Issue, comments []Comment
 	out := GradeOutcome{
 		Found: reward.Found, IssuesP0: reward.IssuesP0, IssuesP1: reward.IssuesP1, IssuesP2: reward.IssuesP2,
 		FoundP0: reward.FoundP0, FoundP1: reward.FoundP1, FoundP2: reward.FoundP2,
-		MatchedComments: reward.MatchedComments, Status: statusCompleted, GraderCostKnown: true,
+		MatchedComments: reward.MatchedComments, Status: statusCompleted, GraderCostKnown: true, GraderCostAccuracy: protocol.CostAccuracyExact,
 		Unmatched: []UnmatchedComment{},
 	}
 	for i := range grading.UnmatchedComments {

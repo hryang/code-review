@@ -348,50 +348,43 @@ func ValidatePreset(name string) error {
 }
 
 // AggregateResultMetrics computes suite-level metrics from result entries.
-//
-//nolint:gocognit // metric aggregation has explicit null/status branches
 func AggregateResultMetrics(report *SuiteReport) {
 	var sumFound, sumIssues, sumFoundP0, sumFoundP1, sumIssuesP0, sumIssuesP1, sumComments, sumMatched int
 	var sumJudged, sumUnjudged int
 	var recallSum float64
-	var recallCount int
-	var unjudgedSeen bool
-	gradingValid := 0
+	var recallCount, gradingValid int
+	anyFailed := false
 	for i := range report.Results {
 		r := &report.Results[i]
-		if r.Status == statusCompleted {
+		switch r.Status {
+		case statusCompleted:
 			report.CompletedPRs++
-		} else if r.Status != statusSkippedBudget {
-			report.FailedPRs++
-		}
-		if r.Status == statusSkippedBudget {
+		case statusSkippedBudget:
 			continue
+		default:
+			report.FailedPRs++
+			anyFailed = true
 		}
 		report.TotalCostUSD += r.CostUSD
-		if r.Status == statusCompleted || r.Status == statusJudgeFailed {
-			gradingValid++
-			sumFound += r.Found
-			sumIssues += r.Issues
-			sumFoundP0 += r.FoundP0
-			sumFoundP1 += r.FoundP1
-			sumIssuesP0 += r.IssuesP0
-			sumIssuesP1 += r.IssuesP1
-			sumComments += r.Comments
-			sumMatched += r.MatchedComments
-			sumJudged += r.JudgedTruePositives
+		if r.Status != statusCompleted && r.Status != statusJudgeFailed {
 			sumUnjudged += r.UnjudgedComments
-			if r.UnjudgedComments > 0 || r.Status == statusJudgeFailed {
-				unjudgedSeen = true
-			}
-			if r.Issues > 0 {
-				recallSum += float64(r.Found) / float64(r.Issues)
-				recallCount++
-			}
-		} else {
-			sumUnjudged += r.UnjudgedComments
-			if r.JudgedTruePositives > 0 || r.Status == statusJudgeFailed {
-				unjudgedSeen = true
-			}
+			continue
+		}
+		gradingValid++
+		sumFound += r.Found
+		sumIssues += r.Issues
+		sumFoundP0 += r.FoundP0
+		sumFoundP1 += r.FoundP1
+		sumIssuesP0 += r.IssuesP0
+		sumIssuesP1 += r.IssuesP1
+		sumComments += r.Comments
+		sumMatched += r.MatchedComments
+		sumJudged += r.JudgedTruePositives
+		sumUnjudged += r.UnjudgedComments
+		report.UnmatchedComments += r.UnmatchedComments
+		if r.Issues > 0 {
+			recallSum += float64(r.Found) / float64(r.Issues)
+			recallCount++
 		}
 	}
 	if recallCount > 0 {
@@ -406,21 +399,9 @@ func AggregateResultMetrics(report *SuiteReport) {
 		v := float64(sumMatched) / float64(sumComments)
 		report.RawPrecision = &v
 	}
-	report.UnmatchedComments = 0
-	for i := range report.Results {
-		if report.Results[i].Status == statusCompleted || report.Results[i].Status == statusJudgeFailed {
-			report.UnmatchedComments += report.Results[i].UnmatchedComments
-		}
-	}
 	report.JudgedTruePositives = sumJudged
 	report.UnjudgedComments = sumUnjudged
-	if report.JudgedPrecision != nil {
-		_ = report.JudgedPrecision
-	}
-	computeJudgedPrecision(report, gradingValid, sumComments, sumMatched, sumJudged, unjudgedSeen)
-}
-
-func computeJudgedPrecision(report *SuiteReport, gradingValid, sumComments, sumMatched, sumJudged int, anyFailed bool) {
+	_ = sumIssues
 	if report.JudgeModel == "" || gradingValid == 0 || anyFailed || sumComments == 0 {
 		report.JudgedPrecision = nil
 		report.F1 = nil

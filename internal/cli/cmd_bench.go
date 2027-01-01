@@ -61,12 +61,13 @@ func runBench(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 			now = deps.Now
 		}
 		d = bench.RuntimeDeps{
-			Orchestrator:      deps.Orchestrator,
-			Runner:            deps.Runner,
-			RunnerFactory:     deps.RunnerFactory,
-			SandboxProbe:      deps.SandboxProbe,
-			SandboxLauncher:   deps.SandboxLauncher,
-			ProxyUpstreamDial: deps.ProxyUpstreamDial,
+			Orchestrator:       deps.Orchestrator,
+			VerificationRunner: deps.VerificationRunner,
+			Runner:             deps.Runner,
+			RunnerFactory:      deps.RunnerFactory,
+			SandboxProbe:       deps.SandboxProbe,
+			SandboxLauncher:    deps.SandboxLauncher,
+			ProxyUpstreamDial:  deps.ProxyUpstreamDial,
 		}
 		remoteTemplate = deps.GitRemoteURLTemplate
 	}
@@ -99,6 +100,7 @@ func runBench(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	return protocol.ExitApproved
 }
 
+//nolint:gocyclo // CLI flag parsing and validation sequence
 func runBenchSuite(ctx context.Context, args []string, stdout, stderr io.Writer, deps *Dependencies) int {
 	fs := flag.NewFlagSet("bench suite", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -131,12 +133,19 @@ func runBenchSuite(ctx context.Context, args []string, stdout, stderr io.Writer,
 		_, _ = fmt.Fprintf(stderr, "bench suite: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
 		return protocol.ExitRuntimeError
 	}
-	reserveSet := false
+	reserveSet, limitSet := false, false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "reserve-per-pr-usd" {
+		switch f.Name {
+		case "reserve-per-pr-usd":
 			reserveSet = true
+		case "limit":
+			limitSet = true
 		}
 	})
+	if limitSet && *limit < 1 {
+		_, _ = fmt.Fprintf(stderr, "bench suite: --limit must be >= 1\n")
+		return protocol.ExitRuntimeError
+	}
 	tier := protocol.ReviewTier(strings.TrimSpace(*tierFlag))
 	if tier != "" && !tier.Valid() {
 		_, _ = fmt.Fprintf(stderr, "bench suite: invalid --tier %q (must be base or plus)\n", *tierFlag)
@@ -167,7 +176,7 @@ func runBenchSuite(ctx context.Context, args []string, stdout, stderr io.Writer,
 		opts.GraderTimeout = deps.GraderTimeout
 		opts.GitRemoteURLTemplate = deps.GitRemoteURLTemplate
 		opts.Deps = bench.RuntimeDeps{
-			Orchestrator: deps.Orchestrator, Runner: deps.Runner, RunnerFactory: deps.RunnerFactory,
+			Orchestrator: deps.Orchestrator, VerificationRunner: deps.VerificationRunner, Runner: deps.Runner, RunnerFactory: deps.RunnerFactory,
 			SandboxProbe: deps.SandboxProbe, SandboxLauncher: deps.SandboxLauncher,
 			ProxyUpstreamDial: deps.ProxyUpstreamDial,
 		}

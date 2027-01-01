@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -22,6 +22,7 @@ import (
 
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/reviewer"
 	"github.com/hryang/code-review/internal/runner"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/verify"
@@ -32,12 +33,13 @@ type SandboxLauncher func(profile, binary string, args []string) (string, []stri
 
 // RuntimeDeps carries test-only CLI dependency overrides.
 type RuntimeDeps struct {
-	Orchestrator      protocol.ReviewOrchestrator
-	Runner            protocol.Runner
-	RunnerFactory     func(name string) (protocol.Runner, error)
-	SandboxProbe      any
-	SandboxLauncher   SandboxLauncher
-	ProxyUpstreamDial func(network, addr string) (net.Conn, error)
+	Orchestrator       protocol.ReviewOrchestrator
+	VerificationRunner reviewer.VerificationExecutor
+	Runner             protocol.Runner
+	RunnerFactory      func(name string) (protocol.Runner, error)
+	SandboxProbe       any
+	SandboxLauncher    SandboxLauncher
+	ProxyUpstreamDial  func(network, addr string) (net.Conn, error)
 }
 
 type egressProxy struct {
@@ -136,24 +138,7 @@ func (p *egressProxy) handle(conn net.Conn) {
 		p.handleConnect(conn, req)
 		return
 	}
-	target := req.URL.Host
-	if target == "" {
-		target = req.Host
-	}
-	normalized, normErr := normalizeHostPort(target, "80")
-	if normErr != nil || !p.allowed(normalized) {
-		p.deny(conn)
-		return
-	}
-	p.recordContact(normalized)
-	upstream, dialErr := p.dial("tcp", normalized)
-	if dialErr != nil {
-		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-		return
-	}
-	defer func() { _ = upstream.Close() }()
-	_ = req.Write(upstream)
-	_, _ = io.Copy(conn, upstream)
+	p.deny(conn)
 }
 
 func (p *egressProxy) handleConnect(conn net.Conn, req *http.Request) {
@@ -166,12 +151,12 @@ func (p *egressProxy) handleConnect(conn net.Conn, req *http.Request) {
 		p.deny(conn)
 		return
 	}
-	p.recordContact(normalized)
 	upstream, dialErr := p.dial("tcp", normalized)
 	if dialErr != nil {
 		_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 		return
 	}
+	p.recordContact(normalized)
 	defer func() { _ = upstream.Close() }()
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
@@ -263,8 +248,8 @@ func newHermeticRuntime(
 	cfg *config.Config,
 	graderActive, judgeActive bool,
 	graderRunner string,
-	deps RuntimeDeps,
-	_ string,
+	deps *RuntimeDeps,
+	crHome string,
 	homeDir string,
 ) (*hermeticRuntime, error) {
 	names, err := collectEffectiveRunnerNames(cfg, graderActive, judgeActive, graderRunner)
@@ -283,8 +268,8 @@ func newHermeticRuntime(
 			return nil, fmt.Errorf("runner %q cannot be proven free of server-side search/tools under --hermetic; use claude, codex, or --hermetic=false", rawName)
 		}
 	}
-	probe := verify.RunSandboxProbe(deps.SandboxProbe)
-	if !probe.Available {
+	probe := verify.RunSandboxProbe(probeRaw(deps))
+	if !probe.Available || strings.TrimSpace(probe.Reason) != "" {
 		reason := strings.TrimSpace(probe.Reason)
 		if reason == "" {
 			reason = "host kernel sandbox unavailable"
@@ -329,6 +314,11 @@ func newHermeticRuntime(
 	if h.needsClaude && apiKey != "" {
 		h.overrides["ANTHROPIC_API_KEY"] = apiKey
 	}
+	if h.needsClaude {
+		if baseURL := strings.TrimSpace(cfg.Runners.Claude.Env["ANTHROPIC_BASE_URL"]); baseURL != "" {
+			h.overrides["ANTHROPIC_BASE_URL"] = baseURL
+		}
+	}
 	if h.needsCodex {
 		h.overrides["CODEX_HOME"] = h.codexHome
 	}
@@ -336,7 +326,7 @@ func newHermeticRuntime(
 	if allowErr != nil {
 		return nil, allowErr
 	}
-	proxy, proxyErr := startEgressProxy(ctx, allow, deps.ProxyUpstreamDial)
+	proxy, proxyErr := startEgressProxy(ctx, allow, proxyDialer(deps))
 	if proxyErr != nil {
 		return nil, proxyErr
 	}
@@ -349,7 +339,7 @@ func newHermeticRuntime(
 	h.overrides["no_proxy"] = ""
 	h.envBase = buildHermeticBaseEnv(isoHome)
 	if h.mode == "seatbelt" {
-		h.wrapper = h.buildSeatbeltWrapper(hostHome, deps.SandboxLauncher)
+		h.wrapper = h.buildSeatbeltWrapper(hostHome, crHome, launcherFromDeps(deps))
 	}
 	cleanupOnErr = false
 	return h, nil
@@ -375,13 +365,14 @@ func buildHermeticBaseEnv(isoHome string) []string {
 }
 
 func resolveClaudeHermeticKey(cfg *config.Config, hostHome, isoHome string, h *hermeticRuntime) (string, error) {
-	if value := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")); value != "" {
-		return value, nil
-	}
 	if envName := strings.TrimSpace(cfg.Runners.Claude.APIKeyEnv); envName != "" {
 		if value := strings.TrimSpace(os.Getenv(envName)); value != "" {
 			return value, nil
 		}
+		return "", fmt.Errorf("runners.claude.api_key_env %q is unset or empty under --hermetic", envName)
+	}
+	if value := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")); value != "" {
+		return value, nil
 	}
 	settingsPath := strings.TrimSpace(cfg.Runners.Claude.Settings)
 	if settingsPath == "" {
@@ -399,11 +390,22 @@ func resolveClaudeHermeticKey(cfg *config.Config, hostHome, isoHome string, h *h
 	if jsonErr := json.Unmarshal(data, &parsed); jsonErr != nil || strings.TrimSpace(parsed.APIKeyHelper) == "" {
 		return "", errors.New("--hermetic claude requires ANTHROPIC_API_KEY, runners.claude.api_key_env, or apiKeyHelper settings; set --hermetic=false to use OAuth subscription auth")
 	}
-	staged := filepath.Join(isoHome, "claude-settings.json")
 	if mkErr := statefs.MkdirAllPath(isoHome, 0o700); mkErr != nil {
 		return "", mkErr
 	}
-	if writeErr := statefs.WriteFileAtomicPath(staged, data, 0o600); writeErr != nil {
+	settingsMap := map[string]any{}
+	if unmarshalErr := json.Unmarshal(data, &settingsMap); unmarshalErr != nil {
+		return "", unmarshalErr
+	}
+	if err := stageAPIKeyHelper(parsed.APIKeyHelper, hostHome, isoHome, settingsMap); err != nil {
+		return "", err
+	}
+	stagedData, marshalErr := json.Marshal(settingsMap)
+	if marshalErr != nil {
+		return "", marshalErr
+	}
+	staged := filepath.Join(isoHome, "claude-settings.json")
+	if writeErr := statefs.WriteFileAtomicPath(staged, stagedData, 0o600); writeErr != nil {
 		return "", writeErr
 	}
 	h.settingsPath = staged
@@ -451,8 +453,8 @@ func deriveEgressAllowlist(cfg *config.Config, needsClaude, needsCodex bool) (ma
 	return allow, nil
 }
 
-func (h *hermeticRuntime) buildSeatbeltWrapper(hostHome string, launcher SandboxLauncher) runner.ExecWrapper {
-	profile := h.seatbeltProfile(hostHome)
+func (h *hermeticRuntime) buildSeatbeltWrapper(hostHome, crHome string, launcher SandboxLauncher) runner.ExecWrapper {
+	baseProfile := h.seatbeltProfile(hostHome, crHome)
 	if launcher == nil {
 		launcher = func(profileText, binary string, args []string) (string, []string, error) {
 			wrapped := append([]string{"-p", profileText, "--", binary}, args...)
@@ -460,6 +462,14 @@ func (h *hermeticRuntime) buildSeatbeltWrapper(hostHome string, launcher Sandbox
 		}
 	}
 	return func(binary string, args []string) (string, []string) {
+		profile := baseProfile
+		if resolved, pathErr := exec.LookPath(binary); pathErr == nil {
+			if realPath, evalErr := filepath.EvalSymlinks(resolved); evalErr == nil {
+				dir := filepath.Dir(realPath)
+				profile += fmt.Sprintf("(allow file-read* (subpath %q))\n", dir)
+				profile += fmt.Sprintf("(allow file-read* (subpath %q))\n", filepath.Dir(dir))
+			}
+		}
 		wrappedBin, wrappedArgs, err := launcher(profile, binary, args)
 		if err != nil {
 			return "/usr/bin/false", nil
@@ -468,7 +478,7 @@ func (h *hermeticRuntime) buildSeatbeltWrapper(hostHome string, launcher Sandbox
 	}
 }
 
-func (h *hermeticRuntime) seatbeltProfile(hostHome string) string {
+func (h *hermeticRuntime) seatbeltProfile(hostHome, crHome string) string {
 	port := "0"
 	if _, portPart, err := net.SplitHostPort(h.proxy.addr()); err == nil {
 		port = portPart
@@ -476,25 +486,25 @@ func (h *hermeticRuntime) seatbeltProfile(hostHome string) string {
 	var b strings.Builder
 	b.WriteString("(version 1)\n(deny default)\n")
 	b.WriteString("(allow process*)\n(allow signal)\n(allow sysctl-read)\n(allow mach-lookup)\n")
-	b.WriteString("(allow file-read* (subpath \"/\"))\n")
 	b.WriteString("(deny network*)\n")
-	b.WriteString("(deny unix-socket)\n")
-	fmt.Fprintf(&b, "(allow network-outbound (remote ip %q))\n", "localhost:"+port)
+	fmt.Fprintf(&b, "(allow network-outbound (remote ip %q))\n", "127.0.0.1:"+port)
 	fmt.Fprintf(&b, "; proxy 127.0.0.1:%s\n", port)
 	for _, rooted := range []string{
 		"/usr", "/bin", "/sbin", "/System", "/Library", "/private/var", "/private/tmp", "/tmp", "/dev",
-		h.homeDir, h.codexHome,
+		"/opt/homebrew", "/usr/local", os.TempDir(),
+		h.homeDir, h.codexHome, filepath.Join(crHome, "bench", "snapshots"),
 	} {
 		if rooted == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", rooted)
+		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", canonicalSeatbeltPath(rooted))
 	}
 	b.WriteString("(deny file-write*)\n")
 	for _, writable := range []string{h.homeDir, h.codexHome, os.TempDir(), "/private/tmp", "/tmp", "/dev/null"} {
 		if writable != "" {
-			fmt.Fprintf(&b, "(allow file-write* (literal %q))\n", writable)
-			fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", writable)
+			canonical := canonicalSeatbeltPath(writable)
+			fmt.Fprintf(&b, "(allow file-write* (literal %q))\n", canonical)
+			fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", canonical)
 		}
 	}
 	if hostHome != "" {
@@ -505,15 +515,22 @@ func (h *hermeticRuntime) seatbeltProfile(hostHome string) string {
 	return b.String()
 }
 
-func (h *hermeticRuntime) runnerHermetic() *runner.HermeticOptions {
+func (h *hermeticRuntime) runnerHermetic(runnerName string) *runner.HermeticOptions {
 	overrides := make(map[string]string, len(h.overrides))
-	maps.Copy(overrides, h.overrides)
-	if h.needsClaude {
-		overrides["HOME"] = h.homeDir
+	for key, value := range h.overrides {
+		switch key {
+		case "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL":
+			if runnerName != runner.RunnerNameClaude {
+				continue
+			}
+		case "CODEX_HOME":
+			if runnerName != runner.DefaultCodexBinary {
+				continue
+			}
+		}
+		overrides[key] = value
 	}
-	if h.needsCodex {
-		overrides["HOME"] = h.homeDir
-	}
+	overrides["HOME"] = h.homeDir
 	return &runner.HermeticOptions{Env: slices.Clone(h.envBase), EnvOverrides: overrides, Wrapper: h.wrapper}
 }
 
@@ -535,14 +552,10 @@ func (h *hermeticRuntime) close() {
 	}
 }
 
-func newBenchRunnerFactory(cfg *config.Config, h *hermeticRuntime, deps RuntimeDeps) func(name string) (protocol.Runner, error) {
+func newBenchRunnerFactory(cfg *config.Config, h *hermeticRuntime, deps *RuntimeDeps) func(name string) (protocol.Runner, error) {
+	var mu sync.Mutex
+	cache := map[string]protocol.Runner{}
 	return func(name string) (protocol.Runner, error) {
-		if deps.Runner != nil {
-			return deps.Runner, nil
-		}
-		if deps.RunnerFactory != nil {
-			return deps.RunnerFactory(name)
-		}
 		canonical := config.CanonicalRunnerName(name)
 		if h != nil {
 			switch canonical {
@@ -551,24 +564,105 @@ func newBenchRunnerFactory(cfg *config.Config, h *hermeticRuntime, deps RuntimeD
 				return nil, fmt.Errorf("hermetic runner factory rejected runner %q", name)
 			}
 		}
+		if deps != nil && deps.Runner != nil {
+			return deps.Runner, nil
+		}
+		if deps != nil && deps.RunnerFactory != nil {
+			return deps.RunnerFactory(name)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if existing, ok := cache[canonical]; ok {
+			return existing, nil
+		}
+		var created protocol.Runner
 		switch canonical {
 		case runner.RunnerNameClaude:
 			opts := cfg.Runners.Claude.ClaudeOptions()
 			if h != nil {
 				opts.Bare = true
-				opts.Hermetic = h.runnerHermetic()
-				if h.settingsPath != "" {
-					opts.Settings = h.settingsPath
-				}
+				opts.Settings = h.settingsPath
+				opts.Hermetic = h.runnerHermetic(canonical)
 			}
-			return runner.NewClaudeRunnerWithOptions("", opts), nil
+			created = runner.NewClaudeRunnerWithOptions("", opts)
 		case runner.DefaultCodexBinary:
 			if h != nil {
-				return runner.NewCodexRunnerWithOptions("", h.runnerHermetic()), nil
+				created = runner.NewCodexRunnerWithOptions("", h.runnerHermetic(canonical))
+			} else {
+				created = runner.NewCodexRunner("")
 			}
-			return runner.NewCodexRunner(""), nil
 		default:
-			return runner.NewByName(name)
+			existing, err := runner.NewByName(name)
+			if err != nil {
+				return nil, err
+			}
+			created = existing
+		}
+		cache[canonical] = created
+		return created, nil
+	}
+}
+
+func probeRaw(deps *RuntimeDeps) any {
+	if deps == nil {
+		return nil
+	}
+	return deps.SandboxProbe
+}
+
+func proxyDialer(deps *RuntimeDeps) func(network, addr string) (net.Conn, error) {
+	if deps == nil {
+		return nil
+	}
+	return deps.ProxyUpstreamDial
+}
+
+func launcherFromDeps(deps *RuntimeDeps) SandboxLauncher {
+	if deps == nil {
+		return nil
+	}
+	return deps.SandboxLauncher
+}
+
+func stageAPIKeyHelper(helperCmd, hostHome, isoHome string, settingsMap map[string]any) error {
+	helperFields := strings.Fields(strings.TrimSpace(helperCmd))
+	if len(helperFields) == 0 {
+		return nil
+	}
+	helperPath := strings.Trim(helperFields[0], `"'`)
+	if trimmed, ok := strings.CutPrefix(helperPath, "~/"); ok {
+		helperPath = filepath.Join(hostHome, trimmed)
+	}
+	helperBytes, readErr := os.ReadFile(filepath.Clean(helperPath))
+	if readErr != nil {
+		return nil //nolint:nilerr // helper command may reference a non-file executable already on PATH
+	}
+	stagedHelper := filepath.Join(isoHome, "api-key-helper.sh")
+	if writeErr := statefs.WriteFileAtomicPath(stagedHelper, helperBytes, 0o700); writeErr != nil {
+		return writeErr
+	}
+	rewritten := make([]string, 0, len(helperFields))
+	rewritten = append(rewritten, stagedHelper)
+	rewritten = append(rewritten, helperFields[1:]...)
+	settingsMap["apiKeyHelper"] = strings.Join(rewritten, " ")
+	return nil
+}
+
+func canonicalSeatbeltPath(path string) string {
+	clean := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	// Resolve the longest existing ancestor when the leaf does not exist yet.
+	parent := clean
+	for parent != "" && parent != filepath.Dir(parent) {
+		parent = filepath.Dir(parent)
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			rel, relErr := filepath.Rel(parent, clean)
+			if relErr == nil {
+				return filepath.Join(resolved, rel)
+			}
 		}
 	}
+	return clean
 }

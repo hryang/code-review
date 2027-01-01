@@ -64,7 +64,7 @@ func (r *CodexRunner) Run(ctx context.Context, req protocol.RunRequest) (protoco
 		defer cleanupSchema()
 	}
 
-	args := buildCodexArgs(&req, sandboxMode, lastMsgPath, schemaPath)
+	args := buildCodexArgs(&req, sandboxMode, lastMsgPath, schemaPath, r.Hermetic != nil)
 	binary := r.Binary
 	if r.Hermetic != nil && r.Hermetic.Wrapper != nil {
 		binary, args = r.Hermetic.Wrapper(binary, args)
@@ -103,7 +103,7 @@ func (r *CodexRunner) Run(ctx context.Context, req protocol.RunRequest) (protoco
 	return result, nil
 }
 
-func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, lastMsgPath, schemaPath string) []string {
+func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, lastMsgPath, schemaPath string, hermetic bool) []string {
 	codexSandbox := "read-only"
 	if sandboxMode == protocol.SandboxEphemeralWorktreeExec {
 		codexSandbox = "workspace-write"
@@ -122,13 +122,11 @@ func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, 
 		"-c", `web_search="disabled"`,
 		flagDisable, "collab",
 		flagDisable, "multi_agent_v2",
-		flagDisable, "browser_use",
-		flagDisable, "computer_use",
-		flagDisable, "apps",
-		flagDisable, "plugins",
-		flagDisable, "hooks",
-		flagDisable, "multi_agent",
-		flagDisable, "image_generation",
+	}
+	if hermetic {
+		for _, feature := range []string{"browser_use", "computer_use", "apps", "plugins", "hooks", "multi_agent", "image_generation"} {
+			args = append(args, flagDisable, feature)
+		}
 	}
 	if workDir := strings.TrimSpace(req.WorkDir); workDir != "" {
 		args = append(args, "-C", workDir)
