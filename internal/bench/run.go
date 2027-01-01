@@ -313,6 +313,11 @@ func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
 		report.Grader = "external"
 		report.GraderRunner = ""
 		report.GraderModel = ""
+		if opts.Stderr != nil {
+			_, _ = fmt.Fprintln(opts.Stderr, "bench suite: notice: external --grader-cmd costs are not included in total_cost_usd or budget admission")
+		}
+	} else if opts.Stderr != nil && (graderRunner != defaultGraderRunner || graderModel != defaultGraderModel) {
+		_, _ = fmt.Fprintf(opts.Stderr, "bench suite: warning: non-default grader %s/%s; scores are not directly comparable to official Validation Bench runs\n", graderRunner, graderModel)
 	}
 	if judgeActive {
 		report.JudgeRunner = graderRunner

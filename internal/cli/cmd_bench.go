@@ -26,6 +26,7 @@ func runBench(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 	execVerify := fs.Bool("exec-verify", false, "enable Round 1 empirical verification probes (disabled by default in bench mode)")
 	blind := fs.Bool("blind", true, "enable blind review snapshot sanitization")
 	hermetic := fs.Bool("hermetic", true, "enable hermetic anti-leak sandbox")
+	keepSnapshots := fs.Bool("keep-snapshots", false, "keep sanitized snapshots under CR_HOME for debugging")
 	if err := fs.Parse(args); err != nil {
 		return protocol.ExitRuntimeError
 	}
@@ -86,6 +87,7 @@ func runBench(ctx context.Context, args []string, _ io.Reader, stdout, stderr io
 		Now:                  now,
 		Blind:                *blind,
 		Hermetic:             *hermetic,
+		KeepSnapshots:        *keepSnapshots,
 		Deps:                 d,
 		GitRemoteURLTemplate: remoteTemplate,
 	})

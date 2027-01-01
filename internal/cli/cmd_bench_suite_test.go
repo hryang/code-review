@@ -30,8 +30,12 @@ func (s *suiteOrchStub) StartRound1(_ context.Context, req protocol.Round1Reques
 	s.mu.Lock()
 	s.reqs = append(s.reqs, req)
 	s.mu.Unlock()
+	findings := []protocol.LeadNewFinding{}
+	if s.finding.File != "" {
+		findings = append(findings, s.finding)
+	}
 	res := protocol.Round1Result{
-		Output:  protocol.LeadRound1Output{NewFindings: []protocol.LeadNewFinding{s.finding}},
+		Output:  protocol.LeadRound1Output{NewFindings: findings},
 		CostUSD: s.cost, CostAccuracy: protocol.CostAccuracyExact,
 		TotalInputTokens: 100, TotalOutputTokens: 20,
 	}
@@ -774,5 +778,123 @@ printf '%s' '{"unmatchedComments":[],"issueResults":[{"issueId":"v1","found":tru
 	_ = json.Unmarshal(stdout.Bytes(), &report)
 	if report.Grader != "external" || report.GraderRunner != "" || report.GraderModel != "" || len(report.Results) != 1 || report.Results[0].Found != 1 || report.TotalCostUSD != 0.02 {
 		t.Fatalf("external grader report wrong: %+v", report)
+	}
+}
+
+func TestBenchSuiteUnlimitedBudgetAndCleanPRMetrics(t *testing.T) {
+	root := t.TempDir()
+	_, base, head := makeTaskRepo(t, root, "org/repo")
+	dataDir := filepath.Join(root, "data")
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	issues := `[{"issueId":"v1","description":"first","category":"bug","severity":"P1","locations":[{"filePath":"a.go","startLine":2,"endLine":2}],"commentBodies":[]}]`
+	var lines, gts strings.Builder
+	for _, id := range []string{"t1", "t2"} {
+		lines.WriteString(`{"task":"` + id + `","repo":"org/repo","pr":7,"url":"u","base_sha":"` + base + `","head_sha":"` + head + `","merge_base_sha":"` + base + `","title":"t","description":"d","changed_files":2,"snapshot":"pr-commits","bugs":[]}` + "\n")
+		gts.WriteString(`{"task":"` + id + `","issues":` + issues + `}` + "\n")
+	}
+	_ = os.WriteFile(filepath.Join(dataDir, "validation-bench-v0.1.jsonl"), []byte(lines.String()), 0o600)
+	_ = os.WriteFile(filepath.Join(dataDir, "ground-truth-v0.1.jsonl"), []byte(gts.String()), 0o600)
+	homeDir := filepath.Join(root, "home")
+	crHome := filepath.Join(root, "cr")
+	_, _ = os.MkdirAll(homeDir, 0o750), os.MkdirAll(crHome, 0o750)
+	orch := &suiteOrchStub{cost: 0.4}
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{
+		"bench", "suite", "--data-dir", dataDir, "--preset", "all", "--hermetic=false", "--json",
+		"--max-cost-usd", "0", "--reserve-per-pr-usd", "0.05", "--concurrency", "2",
+	}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: root, HomeDir: homeDir, CRHome: crHome, Orchestrator: orch, NoTelemetry: true,
+		GitRemoteURLTemplate: "file://" + root + "/{repo}",
+	})
+	if code != protocol.ExitApproved {
+		t.Fatalf("exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	var report bench.SuiteReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.MaxCostUSD != nil || report.BudgetHalted || report.CompletedPRs != 2 || report.SkippedBudgetPRs != 0 || report.BudgetOverrunUSD <= 0 {
+		t.Fatalf("unlimited budget report wrong: %+v", report)
+	}
+	r := report.Results[0]
+	if r.Comments != 0 || r.Issues != 1 || r.Found != 0 || report.OverallRecall == nil || *report.OverallRecall != 0 {
+		t.Fatalf("clean PR metrics wrong: report=%+v result=%+v", report, r)
+	}
+	if report.P0P1Recall == nil || *report.P0P1Recall != 0 || report.RawPrecision != nil {
+		t.Fatalf("zero-comment metrics wrong: %+v", report)
+	}
+	if !strings.Contains(stderr.String(), "--hermetic=false") {
+		t.Fatalf("expected hermetic=false warning: %s", stderr.String())
+	}
+}
+
+func TestBenchSuiteMalformedGraderAndJudge(t *testing.T) {
+	root := t.TempDir()
+	_, base, head := makeTaskRepo(t, root, "org/repo")
+	dataDir := filepath.Join(root, "data")
+	issues := `[{"issueId":"v1","description":"first","category":"bug","severity":"P1","locations":[{"filePath":"a.go","startLine":2,"endLine":2}],"commentBodies":[]}]`
+	writeSyntheticDataset(t, dataDir, "task-1", "org/repo", base, head, 2, issues)
+	homeDir := filepath.Join(root, "home")
+	crHome := filepath.Join(root, "cr")
+	_, _ = os.MkdirAll(homeDir, 0o750), os.MkdirAll(crHome, 0o750)
+	orch := &suiteOrchStub{finding: protocol.LeadNewFinding{Lenses: []string{"correctness"}, Severity: protocol.SeverityBlocking, File: "a.go", StartLine: 2, EndLine: 2, Title: "first", Summary: "first", Evidence: "a.go:2", VerificationLevel: protocol.VerificationLevelNone}, cost: 0.01}
+	sr := testutil.NewScriptedRunner()
+	sr.OnRole("bench_grader", testutil.ScriptedResponse{Result: protocol.RunResult{JSON: []byte(`{"pairs":[{}]}`)}})
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{
+		"bench", "suite", "--data-dir", dataDir, "--preset", "all", "--hermetic=false", "--json",
+		"--grader-runner", "claude", "--grader-model", "claude-sonnet-5-5",
+	}, nil, &stdout, &stderr, Dependencies{
+		WorkDir: root, HomeDir: homeDir, CRHome: crHome, Orchestrator: orch, Runner: sr, NoTelemetry: true,
+		GitRemoteURLTemplate: "file://" + root + "/{repo}",
+	})
+	if code != protocol.ExitRuntimeError {
+		t.Fatalf("exit=%d want 1 stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	var report bench.SuiteReport
+	_ = json.Unmarshal(stdout.Bytes(), &report)
+	if report.FailedPRs != 1 || len(report.Results) != 1 || report.Results[0].Status != "grading_failed" || report.Results[0].Error == "" {
+		t.Fatalf("malformed grader report wrong: %+v", report)
+	}
+}
+
+func TestBenchSingleBlindFalseKeepsHistoryInIsolatedSnapshot(t *testing.T) {
+	root := t.TempDir()
+	repoDir, base, head := makeTaskRepo(t, root, "org/repo")
+	_ = head
+	f := testutil.NewRepoFixture(t)
+	_ = f
+	metaRaw := `{"merge_base_sha":"` + base + `","repo":"org/repo","pr":7}`
+	inst := filepath.Join(root, "instruction.md")
+	_ = os.WriteFile(inst, []byte("<!-- validation-bench-task "+encodeBase64Std(metaRaw)+" -->\n"), 0o600)
+	crHome := filepath.Join(root, "cr")
+	homeDir := filepath.Join(root, "home")
+	_, _ = os.MkdirAll(crHome, 0o750), os.MkdirAll(homeDir, 0o750)
+	orch := &suiteOrchStub{finding: protocol.LeadNewFinding{Lenses: []string{"correctness"}, Severity: protocol.SeverityBlocking, File: "a.go", StartLine: 2, EndLine: 2, Title: "panic", Summary: "panic", Evidence: "a.go:2", VerificationLevel: protocol.VerificationLevelNone}}
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{
+		"bench", "--repo", repoDir, "--instruction", inst, "--hermetic=false", "--blind=false", "--keep-snapshots",
+	}, nil, &stdout, &stderr, Dependencies{WorkDir: root, HomeDir: homeDir, CRHome: crHome, Orchestrator: orch, NoTelemetry: true})
+	if code != protocol.ExitApproved {
+		t.Fatalf("exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	if len(orch.reqs) != 1 || orch.reqs[0].BaseRef != "greptile-base" || orch.reqs[0].RepoRoot == repoDir {
+		t.Fatalf("blind=false snapshot req wrong: %+v", orch.reqs)
+	}
+	snaps, _ := filepath.Glob(filepath.Join(crHome, "bench", "snapshots", "*"))
+	if len(snaps) != 1 {
+		t.Fatalf("expected kept snapshot, got %v", snaps)
+	}
+	logOut := gitRun(t, snaps[0], "log", "--format=%s")
+	if !strings.Contains(logOut, "Merge pull request #7") {
+		t.Fatalf("blind=false should preserve original history, got: %s", logOut)
+	}
+	if out := gitRun(t, repoDir, "status", "--porcelain"); out != "" {
+		t.Fatalf("source repo working tree modified: %s", out)
+	}
+	if gitRun(t, repoDir, "rev-parse", "HEAD") != head {
+		t.Fatal("source repo HEAD changed")
 	}
 }

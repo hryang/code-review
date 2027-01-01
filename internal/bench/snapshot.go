@@ -311,6 +311,7 @@ func materializeLocalOriginalSnapshot(ctx context.Context, repoRoot, baseRef, cr
 	return snapDir, cleanup, nil
 }
 
+//nolint:gocyclo // synthetic snapshot build sequence is linear
 func materializeSyntheticSnapshot(
 	ctx context.Context,
 	objectRepo, baseTree, headTree, crHome, gitHome string,
@@ -378,6 +379,25 @@ func materializeSyntheticSnapshot(
 	if branch, brErr := runGit(ctx, snapDir, env, "symbolic-ref", "--short", "HEAD"); brErr == nil && headSHA != "" {
 		_, _ = runGit(ctx, snapDir, env, "update-ref", "--no-deref", "HEAD", headSHA)
 		_, _ = runGit(ctx, snapDir, env, "update-ref", "-d", "refs/heads/"+branch)
+	}
+	for _, rel := range []string{".git/logs", ".git/FETCH_HEAD", ".git/ORIG_HEAD", ".git/shallow", ".git/refs/replace"} {
+		_ = statefs.RemoveAllPath(filepath.Join(snapDir, filepath.FromSlash(rel)))
+	}
+	if _, gcErr := runGit(ctx, snapDir, env, "gc", "-q", "--prune=now"); gcErr != nil {
+		cleanup()
+		return "", nil, gcErr
+	}
+	objects, _ := runGit(ctx, snapDir, env, "cat-file", "--batch-check", "--batch-all-objects")
+	commitCount := 0
+	for line := range strings.SplitSeq(objects, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == "commit" {
+			commitCount++
+		}
+	}
+	if commitCount != 2 {
+		cleanup()
+		return "", nil, fmt.Errorf("synthetic snapshot has %d commits, want 2", commitCount)
 	}
 	_ = fromCache
 	return snapDir, cleanup, nil
