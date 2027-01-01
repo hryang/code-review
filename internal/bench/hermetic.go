@@ -468,6 +468,9 @@ func (h *hermeticRuntime) buildSeatbeltWrapper(hostHome, crHome string, launcher
 				dir := filepath.Dir(realPath)
 				profile += fmt.Sprintf("(allow file-read* (subpath %q))\n", dir)
 				profile += fmt.Sprintf("(allow file-read* (subpath %q))\n", filepath.Dir(dir))
+				binary = realPath
+			} else {
+				binary = resolved
 			}
 		}
 		wrappedBin, wrappedArgs, err := launcher(profile, binary, args)
@@ -487,13 +490,24 @@ func (h *hermeticRuntime) seatbeltProfile(hostHome, crHome string) string {
 	b.WriteString("(version 1)\n(deny default)\n")
 	b.WriteString("(allow process*)\n(allow signal)\n(allow sysctl-read)\n(allow mach-lookup)\n")
 	b.WriteString("(deny network*)\n")
-	fmt.Fprintf(&b, "(allow network-outbound (remote ip %q))\n", "127.0.0.1:"+port)
+	fmt.Fprintf(&b, "(allow network-outbound (remote ip %q))\n", "localhost:"+port)
 	fmt.Fprintf(&b, "; proxy 127.0.0.1:%s\n", port)
-	for _, rooted := range []string{
+	roots := []string{
 		"/usr", "/bin", "/sbin", "/System", "/Library", "/private/var", "/private/tmp", "/tmp", "/dev",
-		"/opt/homebrew", "/usr/local", os.TempDir(),
+		"/private/etc", "/opt", "/opt/homebrew", "/usr/local", os.TempDir(),
 		h.homeDir, h.codexHome, filepath.Join(crHome, "bench", "snapshots"),
-	} {
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		canonical := canonicalSeatbeltPath(dir)
+		roots = append(roots, canonical)
+		if parent := filepath.Dir(canonical); parent != "/" && parent != "." && parent != canonical {
+			roots = append(roots, parent)
+		}
+	}
+	for _, rooted := range roots {
 		if rooted == "" {
 			continue
 		}
