@@ -45,6 +45,7 @@ type ClaudeOptions struct {
 	Env            map[string]string
 	Bare           bool
 	MaxConcurrency int
+	Hermetic       *HermeticOptions
 }
 
 // ClaudeRunner executes headless Review Lens and Lead Reviewer invocations via
@@ -115,6 +116,9 @@ func (r *ClaudeRunner) Run(ctx context.Context, req protocol.RunRequest) (protoc
 	args := buildClaudeArgs(&req, resumeToken, sandboxMode, settingsPath, r.Options.Bare)
 	schema := strings.TrimSpace(req.JSONSchema)
 	promptText := buildAgyPrompt(req.Prompt, schema)
+	if hermetic := r.Options.Hermetic; hermetic != nil && hermetic.Wrapper != nil {
+		binary, args = hermetic.Wrapper(binary, args)
+	}
 	out, err := execCommand(ctx, &execSpec{
 		Binary:  binary,
 		Args:    args,
@@ -235,6 +239,17 @@ func wrapClaudeError(err error, secret string) error {
 
 func (r *ClaudeRunner) buildChildEnv(secret string, overrides map[string]string) []string {
 	apiKeyEnv := strings.TrimSpace(r.Options.APIKeyEnv)
+	if hermetic := r.Options.Hermetic; hermetic != nil {
+		extra := maps.Clone(hermetic.EnvOverrides)
+		if extra == nil {
+			extra = map[string]string{}
+		}
+		if apiKeyEnv != "" && secret != "" {
+			extra["ANTHROPIC_API_KEY"] = secret
+		}
+		maps.Copy(extra, overrides)
+		return mergeEnv(hermetic.Env, extra)
+	}
 	if len(r.Options.Env) == 0 && apiKeyEnv == "" && len(overrides) == 0 {
 		return nil
 	}
@@ -506,6 +521,8 @@ func buildClaudeArgs(req *protocol.RunRequest, resumeToken string, sandboxMode p
 
 func claudeEffortArgs(effort protocol.ReasoningEffort, model string) []string {
 	switch effort {
+	case protocol.ReasoningEffortLow:
+		return []string{flagEffort, "low"}
 	case protocol.ReasoningEffortNone:
 		if strings.Contains(strings.ToLower(model), "reasoner") {
 			return nil

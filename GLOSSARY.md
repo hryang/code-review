@@ -43,3 +43,15 @@ _Avoid_: Fallback, Handoff, 报错中断
 **Precedent**:
 从人类对 **Escalation** 的裁决或历史评审反馈中提炼出的、绑定特定模块或路径作用域的评审判例（含必查规则与豁免例外），用于指导后续评审并在成熟后晋升为正式规范。
 _Avoid_: Memory, Feedback Log, 历史评论
+
+**Validation Bench**:
+以公开 PR 与标注缺陷为任务的离线基准套件；在 `cr` 中由 `cr bench`（单 PR）与 `cr bench suite`（预设子集批量评测）适配。
+_Avoid_: Harbor, Benchmark Harness
+
+**Hermetic Sandbox**:
+评测时阻断服务端搜索工具与本地非白名单出网、限制子进程文件访问与环境的隔离执行模式；v0.1 在 macOS 使用 Seatbelt，Linux 默认 Fail-Closed。
+_Avoid_: Offline Mode, No-Network Flag
+
+**Budget Reservation Ledger**:
+并发评测调度中在派发前预留每 PR 保守额度、结算时以实测成本记账并在超预留时停机的预算账本。
+_Avoid_: Cost Cap, Token Quota

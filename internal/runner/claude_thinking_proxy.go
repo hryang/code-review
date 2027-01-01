@@ -32,6 +32,9 @@ type thinkingProxyConfig struct {
 
 func (r *ClaudeRunner) startThinkingProxy(ctx context.Context, req *protocol.RunRequest) (proxyURL string, settingsHasBaseURL bool, settingsSource string, cleanup func()) {
 	noop := func() {}
+	if r.Options.Hermetic != nil {
+		return "", false, "", noop
+	}
 	if !shouldStartThinkingProxy(req) {
 		return "", false, "", noop
 	}

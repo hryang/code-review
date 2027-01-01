@@ -29,20 +29,22 @@ const (
 
 // StartOptions configures a new Review Session started via Start.
 type StartOptions struct {
-	RepoRoot     string
-	HomeDir      string
-	CRHome       string
-	ConfigPath   string
-	BaseRef      string
-	SpecPath     string
-	NoExecVerify bool
-	NoCache      bool
-	Style        bool
-	Tier         protocol.ReviewTier
-	Orchestrator protocol.ReviewOrchestrator
-	NoTelemetry  bool
-	Stderr       io.Writer
-	Now          func() time.Time
+	RepoRoot                 string
+	HomeDir                  string
+	CRHome                   string
+	ConfigPath               string
+	BaseRef                  string
+	SpecPath                 string
+	NoExecVerify             bool
+	NoCache                  bool
+	Style                    bool
+	Tier                     protocol.ReviewTier
+	Orchestrator             protocol.ReviewOrchestrator
+	OnRound1Result           func(protocol.Round1Result)
+	DisablePlusAutoDiscovery bool
+	NoTelemetry              bool
+	Stderr                   io.Writer
+	Now                      func() time.Time
 }
 
 type lockedSessionEnv struct {
@@ -220,20 +222,24 @@ func runStandardStartFlow(
 	}
 
 	res, err := opts.Orchestrator.StartRound1(ctx, protocol.Round1Request{
-		RepoRoot:       root,
-		SessionID:      sessionID,
-		BaseRef:        baseRef,
-		TreeSHA:        snap.TreeSHA,
-		BaseTreeSHA:    baseTreeSHA,
-		NetDiff:        diff.Patch,
-		SpecPath:       opts.SpecPath,
-		ChangedFiles:   diff.ChangedPaths(),
-		NoExecVerify:   opts.NoExecVerify,
-		NoCache:        opts.NoCache,
-		Style:          opts.Style,
-		Tier:           tier,
-		MaxInputTokens: cfg.MaxInputTokens,
+		RepoRoot:                 root,
+		SessionID:                sessionID,
+		BaseRef:                  baseRef,
+		TreeSHA:                  snap.TreeSHA,
+		BaseTreeSHA:              baseTreeSHA,
+		NetDiff:                  diff.Patch,
+		SpecPath:                 opts.SpecPath,
+		ChangedFiles:             diff.ChangedPaths(),
+		NoExecVerify:             opts.NoExecVerify,
+		NoCache:                  opts.NoCache,
+		Style:                    opts.Style,
+		Tier:                     tier,
+		MaxInputTokens:           cfg.MaxInputTokens,
+		DisablePlusAutoDiscovery: opts.DisablePlusAutoDiscovery,
 	})
+	if opts.OnRound1Result != nil {
+		opts.OnRound1Result(res)
+	}
 	if err != nil {
 		return protocol.SessionEnvelope{}, "round1_failed", fmt.Errorf("round 1 review: %w", err)
 	}

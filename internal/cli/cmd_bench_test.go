@@ -79,6 +79,7 @@ func TestCmdBenchEmitsStrictCommentsJSONAndExitsZero(t *testing.T) {
 		"--repo", f.RepoDir,
 		"--tier", "plus",
 		"--instruction", instPath,
+		"--hermetic=false",
 	}, nil, &stdout, &stderr, Dependencies{
 		WorkDir:      f.RepoDir,
 		HomeDir:      f.HomeDir,
@@ -89,8 +90,8 @@ func TestCmdBenchEmitsStrictCommentsJSONAndExitsZero(t *testing.T) {
 	if code != protocol.ExitApproved {
 		t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, stderr.String())
 	}
-	if stub.gotReq.BaseRef != "HEAD" {
-		t.Fatalf("BaseRef = %q, want HEAD from instruction.md", stub.gotReq.BaseRef)
+	if stub.gotReq.BaseRef != "greptile-base" {
+		t.Fatalf("BaseRef = %q, want greptile-base from blind snapshot", stub.gotReq.BaseRef)
 	}
 	if stub.gotReq.Tier != protocol.ReviewTierPlus {
 		t.Fatalf("Tier = %q, want plus", stub.gotReq.Tier)

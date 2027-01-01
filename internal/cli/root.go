@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/hryang/code-review/internal/bench"
 	"github.com/hryang/code-review/internal/eval"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/reviewer"
@@ -42,12 +44,16 @@ type Dependencies struct {
 	VerificationRunner reviewer.VerificationExecutor
 	// SandboxProbe overrides nested kernel sandbox detection in tests.
 	// Supported: func() bool, func() (bool, string), func() verify.SandboxProbeResult.
-	SandboxProbe     any
-	Orchestrator     protocol.ReviewOrchestrator
-	Version          string
-	ConfigureUpgrade func(opts *upgrade.Options)
-	NoTelemetry      bool
-	Now              func() time.Time
+	SandboxProbe         any
+	SandboxLauncher      bench.SandboxLauncher
+	ProxyUpstreamDial    func(network, addr string) (net.Conn, error)
+	GitRemoteURLTemplate string
+	GraderTimeout        time.Duration
+	Orchestrator         protocol.ReviewOrchestrator
+	Version              string
+	ConfigureUpgrade     func(opts *upgrade.Options)
+	NoTelemetry          bool
+	Now                  func() time.Time
 }
 
 // DefaultDependencies returns runtime Dependencies populated from the host process environment.
@@ -200,7 +206,7 @@ Commands:
   stats       Show local Review Session telemetry and attribution stats
   doctor      Run pure read-only environment and runner diagnostics
   eval        Run golden evaluation suite and print report strictly to stdout
-  bench       Run single-pass Validation Bench review and emit comments JSON to stdout
+  bench       Run single-pass Validation Bench review or bench suite preset evaluation
   upgrade     Check for or install a verified static binary release
   version     Print CLI version, commit, build date, and schema version
 

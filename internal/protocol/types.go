@@ -753,6 +753,8 @@ type TokenUsage struct {
 type ReasoningEffort string
 
 const (
+	// ReasoningEffortLow maps to low reasoning effort for lightweight grader calls.
+	ReasoningEffortLow ReasoningEffort = "low"
 	// ReasoningEffortNone disables reasoning/thinking when explicitly scheduled (reserved for future tuning).
 	ReasoningEffortNone ReasoningEffort = "none"
 	// ReasoningEffortMedium enables moderate reasoning for routine arbitration and custom lenses.
@@ -849,22 +851,23 @@ type RunResult struct {
 
 // Round1Request carries inputs for initial Review Lens Wave Sweep fan-out and Lead Reviewer arbitration.
 type Round1Request struct {
-	RepoRoot         string
-	SessionID        string
-	Round            int
-	BaseRef          string
-	TreeSHA          string
-	BaseTreeSHA      string
-	NetDiff          string
-	PatchPath        string
-	SpecPath         string
-	ChangedFiles     []string
-	NoExecVerify     bool
-	NoCache          bool
-	Style            bool
-	Tier             ReviewTier
-	PriorInputTokens int64
-	MaxInputTokens   int64
+	RepoRoot                 string
+	SessionID                string
+	Round                    int
+	BaseRef                  string
+	TreeSHA                  string
+	BaseTreeSHA              string
+	NetDiff                  string
+	PatchPath                string
+	SpecPath                 string
+	ChangedFiles             []string
+	NoExecVerify             bool
+	NoCache                  bool
+	Style                    bool
+	Tier                     ReviewTier
+	PriorInputTokens         int64
+	MaxInputTokens           int64
+	DisablePlusAutoDiscovery bool
 }
 
 // Round1Result carries normalized Round 1 arbitration results.
@@ -877,9 +880,25 @@ type Round1Result struct {
 	ResumeToken         string
 	TotalInputTokens    int64
 	TotalOutputTokens   int64
+	CostUSD             float64
+	CostAccuracy        CostAccuracy
+	Invocations         []InvocationUsage
 	ContextCompileMs    int64
 	BudgetExceeded      bool
 	BudgetExceededCause string
+}
+
+// InvocationUsage records per-call token and cost accounting for a Runner invocation.
+type InvocationUsage struct {
+	Role         string       `json:"role"`
+	Runner       string       `json:"runner"`
+	Model        string       `json:"model"`
+	InputTokens  int64        `json:"input_tokens"`
+	OutputTokens int64        `json:"output_tokens"`
+	CostUSD      float64      `json:"cost_usd"`
+	CostAccuracy CostAccuracy `json:"cost_accuracy,omitempty"`
+	CostKnown    bool         `json:"cost_known"`
+	Status       string       `json:"status,omitempty"`
 }
 
 // ReplyRoundRequest carries inputs for stateless Round 2..N Lead Reviewer evaluation.

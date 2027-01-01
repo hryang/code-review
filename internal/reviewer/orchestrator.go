@@ -60,7 +60,7 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 		wg        sync.WaitGroup
 	)
 	wg.Go(func() {
-		hunterRes, hunterErr = o.runHunters(ctx, &cfg, plan, tier, rec)
+		hunterRes, hunterErr = o.runHunters(ctx, &cfg, plan, tier, rec, req.DisablePlusAutoDiscovery)
 	})
 
 	if !req.NoExecVerify && o.verificationRunner != nil {
@@ -74,9 +74,14 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	result.Warnings = append(result.Warnings, hunterRes.Warnings...)
 	result.TotalInputTokens += hunterRes.InputTokens
 	result.TotalOutputTokens += hunterRes.OutputTokens
+	result.CostUSD += hunterRes.CostUSD
+	result.CostAccuracy = mergeReviewCostAccuracy(result.CostAccuracy, hunterRes.CostAccuracy)
+	result.Invocations = append(result.Invocations, hunterRes.Invocations...)
 	if verifyOut != nil {
 		result.TotalInputTokens += verifyOut.Tokens.InputTokens
 		result.TotalOutputTokens += verifyOut.Tokens.OutputTokens
+		result.CostUSD += verifyOut.Tokens.CostUSD
+		result.CostAccuracy = mergeReviewCostAccuracy(result.CostAccuracy, verifyOut.Tokens.CostAccuracy)
 		if verifyOut.EnvUnavailable {
 			msg := strings.TrimSpace(verifyOut.Reason)
 			if msg == "" {
@@ -111,11 +116,14 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 
 	gate := runDeterministicGate(plan, hunterRes.Candidates)
 	falsifyRes, err := o.runFalsifier(ctx, &cfg, plan, &gate, verifyOut, rec)
+	result.TotalInputTokens += falsifyRes.InputTokens
+	result.TotalOutputTokens += falsifyRes.OutputTokens
+	result.CostUSD += falsifyRes.CostUSD
+	result.CostAccuracy = mergeReviewCostAccuracy(result.CostAccuracy, falsifyRes.CostAccuracy)
+	result.Invocations = append(result.Invocations, falsifyRes.Invocations...)
 	if err != nil {
 		return result, err
 	}
-	result.TotalInputTokens += falsifyRes.InputTokens
-	result.TotalOutputTokens += falsifyRes.OutputTokens
 	result.ResumeToken = falsifyRes.ResumeToken
 	result.Output = falsifyRes.Output
 	result.Output.NewFindings, _ = TrimLeadNewFindingsAdvisories(result.Output.NewFindings, AdvisorySessionCap)
@@ -251,4 +259,14 @@ func resolveEffectiveTier(reqTier protocol.ReviewTier, cfgDefault string) protoc
 		return dt
 	}
 	return protocol.ReviewTierBase
+}
+
+func mergeReviewCostAccuracy(current, next protocol.CostAccuracy) protocol.CostAccuracy {
+	if current == "" {
+		return next
+	}
+	if next == "" || next == current {
+		return current
+	}
+	return protocol.CostAccuracyEstimated
 }

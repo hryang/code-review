@@ -285,3 +285,9 @@ type RunRequest struct {
 - **Stage 1（`Hunt`）**：单一正交强类型猎手融合 Codex 增量因果律、四平面 `[P1..P4]` 架构证伪与单遍负向停机契约，直出 `HunterOutputSchema` JSON；支持 `--tier base` 与跨家族并发 `--tier plus`，多 LCU 且存在规格文档时单跑 `1` 次全局 `spec_contract` 对齐。
 - **Stage 2（`Falsify`）**：`0` 候选 `0` Token 短路 `APPROVED`；`>= 1` 候选经 Go 零 Token 行号、`on_diff` 因果与原子 `exemption` 抑制后，交由举证倒置的敌对证伪器（`MaxTurns = 4` 只读工具）过滤误报并合并跨家族候选。
 - **Stage 3（`Prove`）与 `cr bench`**：保留 `/tmp/cr-verify-*` 包级实跑验证与紧凑 Round 2..N 裁决，并新增 `cr bench` 直接对接 Validation Bench 导出标准 `review.json`。
+
+## 九、Validation Bench 防泄漏套件与预算熔断（ADR-0016 / Spec 25）
+
+- **盲审快照**：`cr bench` 与 `cr bench suite` 默认将 PR 导出为不透明目录下的两枚固定身份合成提交；base/head 两棵树同时剥离官方第三方评审/Agent 配置清单与 `.codex`，不保留真实提交、reflog、远端 URL、replace refs 或 alternates。
+- **Hermetic 沙箱**：`--hermetic` 默认开启，硬拒 `agy`/`qoder`/未知 Runner；`claude` 强制 `--bare` + `Read,Grep,Glob` + API Key/`apiKeyHelper`，`codex` 使用仅含 `auth.json` 的隔离 `CODEX_HOME` 并禁用内置功能；进程内 CONNECT/absolute-form 白名单代理 + macOS Seatbelt 限制网络与文件访问，Linux v0.1 Fail-Closed。
+- **打分与预算**：内置零工具低推理批量配对打分器默认使用官方 `claude-sonnet-5-5`（`>= 0.6` 阈值、最高置信/最小下标并列规则），可选 `--grader-cmd` 与 `--judge-precision`；并发调度采用启发式每 PR 预留账本，缺 usage 保守计费，超预留记录 `budget_overrun_usd` 并停机。详见 [ADR-0016](./adr/0016-bench-hermetic-sandbox-blind-snapshot-and-budget-ledger.md)。

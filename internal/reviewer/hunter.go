@@ -50,6 +50,9 @@ type hunterStageResult struct {
 	Warnings     []protocol.Warning
 	InputTokens  int64
 	OutputTokens int64
+	CostUSD      float64
+	CostAccuracy protocol.CostAccuracy
+	Invocations  []protocol.InvocationUsage
 }
 
 func (o *Orchestrator) runHunters(
@@ -58,13 +61,14 @@ func (o *Orchestrator) runHunters(
 	plan *ChangePlan,
 	tier protocol.ReviewTier,
 	rec *telemetry.Recorder,
+	disableAutoDiscovery bool,
 ) (hunterStageResult, error) {
 	var out hunterStageResult
 	if len(plan.HeavyLCUs) == 0 && len(plan.LightLCUs) == 0 {
 		return out, nil
 	}
 
-	jobs, planWarns := buildHunterJobs(cfg, plan, tier)
+	jobs, planWarns := buildHunterJobs(cfg, plan, tier, disableAutoDiscovery)
 	out.Warnings = append(out.Warnings, planWarns...)
 
 	concurrency := max(1, cfg.Concurrency)
@@ -122,6 +126,19 @@ func collectHunterOutcome(
 ) error {
 	out.InputTokens += tokens.InputTokens
 	out.OutputTokens += tokens.OutputTokens
+	out.CostUSD += tokens.CostUSD
+	out.CostAccuracy = mergeReviewCostAccuracy(out.CostAccuracy, tokens.CostAccuracy)
+	out.Invocations = append(out.Invocations, protocol.InvocationUsage{
+		Role:         j.spec.role,
+		Runner:       j.spec.runnerName,
+		Model:        j.spec.model,
+		InputTokens:  tokens.InputTokens,
+		OutputTokens: tokens.OutputTokens,
+		CostUSD:      tokens.CostUSD,
+		CostAccuracy: tokens.CostAccuracy,
+		CostKnown:    tokens.CostAccuracy != "" || tokens.InputTokens > 0 || tokens.OutputTokens > 0,
+		Status:       summary.Status,
+	})
 	if summary.Lens != "" {
 		out.LensRuns = append(out.LensRuns, *summary)
 	}
@@ -140,7 +157,7 @@ func collectHunterOutcome(
 	return nil
 }
 
-func buildHunterJobs(cfg *config.Config, plan *ChangePlan, tier protocol.ReviewTier) ([]hunterJob, []protocol.Warning) {
+func buildHunterJobs(cfg *config.Config, plan *ChangePlan, tier protocol.ReviewTier, disableAutoDiscovery bool) ([]hunterJob, []protocol.Warning) {
 	primaryHeavy := hunterSpec{
 		id:           "primary-heavy",
 		runnerName:   cfg.Models.Heavy.Runner,
@@ -175,7 +192,7 @@ func buildHunterJobs(cfg *config.Config, plan *ChangePlan, tier protocol.ReviewT
 		jobs = append(jobs, hunterJob{spec: lightSpec, lcu: lcu, prompt: buildHunterPrompt(plan, lcu, false)})
 	}
 	if tier == protocol.ReviewTierPlus && len(plan.HeavyLCUs) > 0 {
-		secSpecs, warn := resolvePlusSecondarySpecs(cfg, primaryHeavy.runnerName)
+		secSpecs, warn := resolvePlusSecondarySpecs(cfg, primaryHeavy.runnerName, disableAutoDiscovery)
 		if warn != nil {
 			warns = append(warns, *warn)
 		}
@@ -311,7 +328,7 @@ func (o *Orchestrator) executeHunterJob(
 	return cands, summary, tokens, nil
 }
 
-func resolvePlusSecondarySpecs(cfg *config.Config, primaryRunner string) ([]hunterSpec, *protocol.Warning) {
+func resolvePlusSecondarySpecs(cfg *config.Config, primaryRunner string, disableAutoDiscovery bool) ([]hunterSpec, *protocol.Warning) {
 	if len(cfg.Models.Plus) > 0 {
 		specs := make([]hunterSpec, 0, len(cfg.Models.Plus))
 		for i, tierCfg := range cfg.Models.Plus {
@@ -331,6 +348,12 @@ func resolvePlusSecondarySpecs(cfg *config.Config, primaryRunner string) ([]hunt
 		return specs, nil
 	}
 
+	if disableAutoDiscovery {
+		return nil, &protocol.Warning{
+			Code:    "plus_fallback_base",
+			Message: "tier plus requested but models.plus is empty in bench mode; running base tier",
+		}
+	}
 	candidates := []struct {
 		runner string
 		model  string

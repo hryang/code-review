@@ -17,18 +17,26 @@ import (
 // DefaultCodexBinary is the default executable name for the codex CLI runner.
 const DefaultCodexBinary = "codex"
 
+const flagDisable = "--disable"
+
 // CodexRunner executes headless Review Lens and Lead Reviewer invocations via codex.
 type CodexRunner struct {
-	Binary string
+	Binary   string
+	Hermetic *HermeticOptions
 }
 
 // NewCodexRunner constructs a CodexRunner, defaulting to "codex" when binary is empty.
 func NewCodexRunner(binary string) *CodexRunner {
+	return NewCodexRunnerWithOptions(binary, nil)
+}
+
+// NewCodexRunnerWithOptions constructs a CodexRunner with optional hermetic isolation.
+func NewCodexRunnerWithOptions(binary string, hermetic *HermeticOptions) *CodexRunner {
 	trimmed := strings.TrimSpace(binary)
 	if trimmed == "" {
 		trimmed = DefaultCodexBinary
 	}
-	return &CodexRunner{Binary: trimmed}
+	return &CodexRunner{Binary: trimmed, Hermetic: hermetic}
 }
 
 // Run executes req via codex exec with the prompt piped strictly over stdin ("-").
@@ -57,11 +65,19 @@ func (r *CodexRunner) Run(ctx context.Context, req protocol.RunRequest) (protoco
 	}
 
 	args := buildCodexArgs(&req, sandboxMode, lastMsgPath, schemaPath)
-
+	binary := r.Binary
+	if r.Hermetic != nil && r.Hermetic.Wrapper != nil {
+		binary, args = r.Hermetic.Wrapper(binary, args)
+	}
+	var env []string
+	if r.Hermetic != nil {
+		env = mergeEnv(r.Hermetic.Env, r.Hermetic.EnvOverrides)
+	}
 	out, err := execCommand(ctx, &execSpec{
-		Binary:  r.Binary,
+		Binary:  binary,
 		Args:    args,
 		Dir:     req.WorkDir,
+		Env:     env,
 		Stdin:   req.Prompt,
 		Timeout: req.Timeout,
 	})
@@ -104,8 +120,15 @@ func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, 
 		"-s", codexSandbox,
 		"-c", `approval_policy="never"`,
 		"-c", `web_search="disabled"`,
-		"--disable", "collab",
-		"--disable", "multi_agent_v2",
+		flagDisable, "collab",
+		flagDisable, "multi_agent_v2",
+		flagDisable, "browser_use",
+		flagDisable, "computer_use",
+		flagDisable, "apps",
+		flagDisable, "plugins",
+		flagDisable, "hooks",
+		flagDisable, "multi_agent",
+		flagDisable, "image_generation",
 	}
 	if workDir := strings.TrimSpace(req.WorkDir); workDir != "" {
 		args = append(args, "-C", workDir)
@@ -134,7 +157,7 @@ func buildCodexArgs(req *protocol.RunRequest, sandboxMode protocol.SandboxMode, 
 
 func codexEffortArgs(effort protocol.ReasoningEffort) []string {
 	switch effort {
-	case protocol.ReasoningEffortNone:
+	case protocol.ReasoningEffortLow, protocol.ReasoningEffortNone:
 		return []string{"-c", `model_reasoning_effort="low"`}
 	case protocol.ReasoningEffortMedium:
 		return []string{"-c", `model_reasoning_effort="medium"`}

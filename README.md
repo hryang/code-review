@@ -114,6 +114,7 @@ When resolving a configured `skill: <name>` **Review Lens**, `cr` searches in or
 | `cr stats` | Show local **Review Session** telemetry and attribution metrics |
 | `cr doctor` | Diagnose local runner CLIs (canonicalizing `qodercli` → `qoder`, preferring `qodercli` on `PATH`; `--probe-runners` checks deduplicated `(runner, model)` pairs), config, and environment health |
 | `cr eval` | Run the offline golden evaluation suite against regression thresholds (`--runner <agy\|codex\|qoder\|claude>`) |
+| `cr bench` / `cr bench suite` | Single-PR and preset-suite Validation Bench reviews with blind snapshots, hermetic sandbox (macOS Seatbelt; `--hermetic=false` to opt out), scoring and budget halt |
 | `cr upgrade` | Check or self-upgrade `cr` with mandatory SHA-256 verification |
 | `cr version` | Print CLI version, commit, build date, and JSON schema version (`--json`) |
 
@@ -238,3 +239,19 @@ make hooks   # enable the versioned pre-push hook in .githooks/
 ```
 
 See [CODING_STANDARDS.md](./CODING_STANDARDS.md) and [GLOSSARY.md](./GLOSSARY.md) for engineering rules and domain terminology.
+
+## Validation Bench (`cr bench suite`)
+
+`cr bench suite --data-dir <validation-bench-clone> --preset distributed-12 --json` evaluates the built-in Validation Bench v0.1 presets offline. By default `--hermetic=true` rejects `agy`/`qoder` runners, requires `claude` with `ANTHROPIC_API_KEY` (or `api_key_helper` settings) / `codex` with `~/.codex/auth.json`, and enforces a local egress allowlist via an in-process proxy plus macOS Seatbelt. To migrate a default `agy` config set all review roles at once:
+
+```yaml
+lead_reviewer:
+  runner: codex
+models:
+  heavy:
+    runner: codex
+  light:
+    runner: codex
+```
+
+Use `--hermetic=false` explicitly to run with local subscription auth or unsupported platforms (Linux hermetic is fail-closed in v0.1). `--max-cost-usd` defaults to `5.0` (`0` means unlimited, explicit); missing usage is charged conservatively and per-PR overruns set `budget_halted_reason: reserve_overrun` with `budget_overrun_usd`.

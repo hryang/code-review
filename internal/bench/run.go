@@ -1,0 +1,818 @@
+package bench
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/hryang/code-review/internal/config"
+	"github.com/hryang/code-review/internal/pricing"
+	"github.com/hryang/code-review/internal/protocol"
+	"github.com/hryang/code-review/internal/reviewer"
+	"github.com/hryang/code-review/internal/session"
+	"github.com/hryang/code-review/internal/statefs"
+)
+
+// SuiteOptions configures cr bench suite.
+type SuiteOptions struct {
+	DataDir              string
+	Preset               string
+	TasksCSV             string
+	ReposCSV             string
+	MaxFiles             int
+	Limit                int
+	Concurrency          int
+	Tier                 protocol.ReviewTier
+	Runner               string
+	Model                string
+	Blind                bool
+	Hermetic             bool
+	ExecVerify           bool
+	GraderCmd            string
+	GraderRunner         string
+	GraderModel          string
+	JudgePrecision       bool
+	MaxCostUSD           float64
+	ReservePerPRUSD      float64
+	ReservePerPRSet      bool
+	CRHome               string
+	HomeDir              string
+	ConfigPath           string
+	NoTelemetry          bool
+	KeepSnapshots        bool
+	OutDir               string
+	Stderr               io.Writer
+	Now                  func() time.Time
+	Deps                 RuntimeDeps
+	GitRemoteURLTemplate string
+	GraderTimeout        time.Duration
+}
+
+type reserveBudgets struct {
+	initial          float64
+	heavyCallBudget  float64
+	graderCallBudget float64
+}
+
+type prOutcome struct {
+	idx              int
+	result           Result
+	grade            GradeOutcome
+	comments         []Comment
+	allUsageMissing  bool
+	missingChargeUSD float64
+	reviewCostKnown  bool
+	graderCostKnown  bool
+	accuracy         protocol.CostAccuracy
+}
+
+func finitePositive(v float64) bool    { return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 }
+func finiteNonNegative(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 }
+
+func graderCallBudgetFor(graderRunner, graderModel string) float64 {
+	quote := pricing.Resolve(graderRunner, graderModel, pricing.TierLight, nil)
+	return 20000*quote.Rates.InputPer1M/1e6 + 2000*quote.Rates.OutputPer1M/1e6
+}
+
+func computeReserveBudgets(cfg *config.Config, tier protocol.ReviewTier, execVerify, builtinGrader, judge bool, graderRunner, graderModel string) reserveBudgets {
+	lightQuote := pricing.Resolve(cfg.Models.Light.Runner, cfg.Models.Light.Model, pricing.TierLight, cfg.Models.Light.Pricing)
+	lightBudget := 30000*lightQuote.Rates.InputPer1M/1e6 + 2000*lightQuote.Rates.OutputPer1M/1e6
+	heavyBudget := roleCallBudgetFor(cfg.Models.Heavy.Runner, cfg.Models.Heavy.Model)
+	leadBudget := roleCallBudgetFor(cfg.LeadReviewer.Runner, cfg.LeadReviewer.Model)
+	falsifierBudget := 40000*pricing.Resolve(cfg.LeadReviewer.Runner, cfg.LeadReviewer.Model, pricing.TierHeavy, nil).Rates.InputPer1M/1e6 +
+		4000*pricing.Resolve(cfg.LeadReviewer.Runner, cfg.LeadReviewer.Model, pricing.TierHeavy, nil).Rates.OutputPer1M/1e6
+	review := lightBudget + heavyBudget + falsifierBudget
+	for i := range cfg.Models.Plus {
+		review += roleCallBudgetFor(cfg.Models.Plus[i].Runner, cfg.Models.Plus[i].Model)
+	}
+	if tier == protocol.ReviewTierPlus && len(cfg.Models.Plus) == 0 {
+		review -= heavyBudget
+		review += heavyBudget
+	}
+	if execVerify {
+		review += leadBudget
+	}
+	graderBudget := graderCallBudgetFor(graderRunner, graderModel)
+	initial := review
+	if builtinGrader {
+		initial += graderBudget
+	}
+	if judge {
+		initial += graderBudget
+	}
+	return reserveBudgets{initial: initial, heavyCallBudget: heavyBudget, graderCallBudget: graderBudget}
+}
+
+func roleCallBudgetFor(runnerName, model string) float64 {
+	quote := pricing.Resolve(runnerName, model, pricing.TierHeavy, nil)
+	return 120000*quote.Rates.InputPer1M/1e6 + 8000*quote.Rates.OutputPer1M/1e6
+}
+
+func loadBenchConfig(crHome, homeDir, configPath string) (config.Config, error) {
+	_ = homeDir
+	return config.Load(config.LoadOptions{CRHome: crHome, ConfigPath: configPath})
+}
+
+func applyRunnerOverrides(cfg *config.Config, runnerName, model string) {
+	runnerName = strings.TrimSpace(runnerName)
+	if runnerName == "" {
+		return
+	}
+	modelName := strings.TrimSpace(model)
+	cfg.LeadReviewer.Runner = runnerName
+	cfg.LeadReviewer.Model = modelName
+	cfg.Models.Heavy.Runner = runnerName
+	cfg.Models.Heavy.Model = modelName
+	cfg.Models.Light.Runner = runnerName
+	cfg.Models.Light.Model = modelName
+}
+
+func buildBenchOrchestrator(
+	cfg *config.Config,
+	crHome, homeDir, configPath string,
+	noTelemetry bool,
+	stderr io.Writer,
+	now func() time.Time,
+	factory func(name string) (protocol.Runner, error),
+	deps RuntimeDeps,
+) protocol.ReviewOrchestrator {
+	if deps.Orchestrator != nil {
+		return deps.Orchestrator
+	}
+	return reviewer.NewOrchestrator(&reviewer.OrchestratorOptions{
+		HomeDir:       homeDir,
+		CRHome:        crHome,
+		ConfigPath:    configPath,
+		Config:        cfg,
+		RunnerFactory: factory,
+		NoTelemetry:   noTelemetry,
+		Stderr:        stderr,
+		Now:           now,
+	})
+}
+
+func effectiveReviewRunnerNames(cfg *config.Config) []string {
+	names := make([]string, 0, 3+len(cfg.Models.Plus))
+	names = append(names, cfg.LeadReviewer.Runner, cfg.Models.Heavy.Runner, cfg.Models.Light.Runner)
+	for i := range cfg.Models.Plus {
+		names = append(names, cfg.Models.Plus[i].Runner)
+	}
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if trimmed := config.CanonicalRunnerName(name); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func sanitizeUnknownErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(err.Error())
+	return strings.ReplaceAll(msg, "\n", " ")
+}
+
+// RunSuite executes the Validation Bench suite.
+//
+//nolint:gocognit,gocyclo // top-level suite orchestration composes validation, preflight, scheduling, and report assembly
+func RunSuite(ctx context.Context, opts *SuiteOptions) (SuiteReport, error) {
+	var report SuiteReport
+	if opts == nil {
+		return report, errors.New("suite options are required")
+	}
+	if err := ValidatePreset(opts.Preset); err != nil {
+		return report, err
+	}
+	if opts.Concurrency < 1 {
+		return report, fmt.Errorf("--concurrency must be >= 1, got %d", opts.Concurrency)
+	}
+	if !finiteNonNegative(opts.MaxCostUSD) {
+		return report, errors.New("--max-cost-usd must be a finite non-negative number")
+	}
+	if opts.ReservePerPRSet && !finitePositive(opts.ReservePerPRUSD) {
+		return report, errors.New("--reserve-per-pr-usd must be a finite positive number")
+	}
+	if opts.Limit < 0 {
+		return report, errors.New("--limit must be >= 1")
+	}
+	if opts.Model != "" && strings.TrimSpace(opts.Runner) == "" {
+		return report, errors.New("--model requires --runner")
+	}
+	tier := opts.Tier
+	if !tier.Valid() {
+		if tier != "" {
+			return report, fmt.Errorf("invalid --tier %q", opts.Tier)
+		}
+		tier = protocol.ReviewTierBase
+	}
+	crHome, err := resolveBenchCRHome(opts.CRHome, opts.HomeDir)
+	if err != nil {
+		return report, err
+	}
+	tasks, truths, err := LoadDataset(opts.DataDir)
+	if err != nil {
+		return report, err
+	}
+	selected, warnings := FilterTasks(tasks, opts.Preset, opts.TasksCSV, opts.ReposCSV, opts.MaxFiles, opts.Limit)
+	for _, warn := range warnings {
+		if opts.Stderr != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "bench suite: warning: %s\n", warn)
+		}
+	}
+	if len(selected) == 0 {
+		return report, errors.New("no tasks matched filters")
+	}
+	cfg, err := loadBenchConfig(crHome, opts.HomeDir, opts.ConfigPath)
+	if err != nil {
+		return report, err
+	}
+	applyRunnerOverrides(&cfg, opts.Runner, opts.Model)
+	tierRequested := tier
+	builtinGrader := strings.TrimSpace(opts.GraderCmd) == ""
+	judgeActive := opts.JudgePrecision
+	graderRunner, graderModel := opts.GraderRunner, opts.GraderModel
+	if strings.TrimSpace(graderRunner) == "" {
+		graderRunner = defaultGraderRunner
+	}
+	if strings.TrimSpace(graderModel) == "" {
+		graderModel = defaultGraderModel
+	}
+	if (builtinGrader || judgeActive) && config.CanonicalRunnerName(graderRunner) != "claude" {
+		return report, fmt.Errorf("built-in grader/judge requires a zero-tool capable runner (claude), got %q; use --grader-cmd or --grader-runner claude", graderRunner)
+	}
+	var hermetic *hermeticRuntime
+	if opts.Hermetic {
+		hermetic, err = newHermeticRuntime(ctx, &cfg, builtinGrader, judgeActive, graderRunner, opts.Deps, crHome, opts.HomeDir)
+		if err != nil {
+			return report, err
+		}
+		defer hermetic.close()
+	}
+	factory := newBenchRunnerFactory(&cfg, hermetic, opts.Deps)
+	orch := buildBenchOrchestrator(&cfg, crHome, opts.HomeDir, opts.ConfigPath, opts.NoTelemetry, opts.Stderr, opts.Now, factory, opts.Deps)
+	var graderRunnerObj protocol.Runner
+	if builtinGrader || judgeActive {
+		graderRunnerObj, err = factory(graderRunner)
+		if err != nil {
+			return report, fmt.Errorf("init grader runner: %w", err)
+		}
+	}
+	// Disable PATH auto-discovery: bench mode falls back to base tier when models.plus is empty.
+	effectiveTier := tier
+	if effectiveTier == protocol.ReviewTierPlus && len(cfg.Models.Plus) == 0 {
+		effectiveTier = protocol.ReviewTierBase
+		if opts.Stderr != nil {
+			_, _ = fmt.Fprintln(opts.Stderr, "bench suite: warning: plus_fallback_base: tier plus requested but models.plus is empty; running base tier")
+		}
+	}
+	budgets := computeReserveBudgets(&cfg, effectiveTier, opts.ExecVerify, builtinGrader, judgeActive, graderRunner, graderModel)
+	initialReserve := budgets.initial
+	if opts.ReservePerPRSet {
+		initialReserve = opts.ReservePerPRUSD
+	}
+	unlimited := opts.MaxCostUSD == 0
+	if !unlimited && initialReserve > opts.MaxCostUSD {
+		return report, fmt.Errorf("first PR cannot be admitted: reserve %.4f USD exceeds --max-cost-usd %.4f USD", initialReserve, opts.MaxCostUSD)
+	}
+	report = SuiteReport{
+		SchemaVersion: 1, Preset: opts.Preset, Tier: SuiteTier(effectiveTier), TierRequested: SuiteTier(tierRequested), CostAccuracy: "estimated",
+		Runner: primaryReviewRunner(&cfg), Runners: effectiveReviewRunnerNames(&cfg),
+		Grader: "builtin", GraderRunner: graderRunner, GraderModel: graderModel,
+		Hermetic: opts.Hermetic, HermeticMode: hermeticMode(hermetic, opts.Hermetic), Blind: opts.Blind,
+		MaxCostUSD: maxCostPtr(opts.MaxCostUSD, unlimited), ReservePerPRUSD: initialReserve,
+		Audit: Audit{ContactedHosts: []string{}, BlockedEgressScope: scopeProxyObserved},
+	}
+	if !builtinGrader {
+		report.Grader = "external"
+		report.GraderRunner = ""
+		report.GraderModel = ""
+	}
+	if judgeActive {
+		report.JudgeRunner = graderRunner
+		report.JudgeModel = graderModel
+	}
+	results, halted, reason, overrun, audit := scheduleSuite(ctx, &suiteRun{
+		opts: opts, cfg: &cfg, tasks: selected, truths: truths, orch: orch, factory: factory,
+		graderRunner: graderRunnerObj, graderName: graderRunner, graderModel: graderModel,
+		builtinGrader: builtinGrader, judgeActive: judgeActive, tier: effectiveTier,
+		crHome: crHome, budgets: budgets, initialReserve: initialReserve, unlimited: unlimited,
+	})
+	attemptedResults := make([]Result, 0, len(results))
+	skippedCount := 0
+	for i := range results {
+		if results[i].Status == statusSkippedBudget {
+			skippedCount++
+			continue
+		}
+		attemptedResults = append(attemptedResults, results[i])
+	}
+	report.Results = attemptedResults
+	report.SkippedBudgetPRs = skippedCount
+	report.BudgetHalted = halted
+	report.BudgetHaltedReason = reason
+	report.BudgetOverrunUSD = overrun
+	report.ReservePerPRUSD = reserveAfter(results, initialReserve)
+	report.Audit = audit
+	if hermetic != nil {
+		report.Audit = hermetic.audit()
+	}
+	AggregateResultMetrics(&report)
+	exact := true
+	anyKnown := false
+	for i := range report.Results {
+		r := &report.Results[i]
+		if r.Status == statusSkippedBudget {
+			continue
+		}
+		if r.CostAccuracy == "exact" {
+			anyKnown = true
+			continue
+		}
+		exact = false
+	}
+	if exact && anyKnown {
+		report.CostAccuracy = "exact"
+	}
+	if opts.OutDir != "" {
+		if err := writeSuiteArtifacts(opts.OutDir, &report); err != nil {
+			return report, err
+		}
+	}
+	return report, nil
+}
+
+func maxCostPtr(v float64, unlimited bool) *float64 {
+	if unlimited {
+		return nil
+	}
+	cp := v
+	return &cp
+}
+
+func hermeticMode(h *hermeticRuntime, enabled bool) string {
+	if !enabled {
+		return "disabled"
+	}
+	if h != nil {
+		return h.mode
+	}
+	return "disabled"
+}
+
+func primaryReviewRunner(cfg *config.Config) string {
+	name := config.CanonicalRunnerName(cfg.LeadReviewer.Runner)
+	if name == "" {
+		return "mixed"
+	}
+	for _, other := range []string{cfg.Models.Heavy.Runner, cfg.Models.Light.Runner} {
+		if config.CanonicalRunnerName(other) != name {
+			return "mixed"
+		}
+	}
+	return name
+}
+
+func reserveAfter(results []Result, initial float64) float64 {
+	reserve := initial
+	for i := range results {
+		if results[i].Status != statusSkippedBudget && results[i].CostUSD > reserve {
+			reserve = results[i].CostUSD
+		}
+	}
+	return reserve
+}
+
+type suiteRun struct {
+	opts           *SuiteOptions
+	cfg            *config.Config
+	tasks          []Task
+	truths         map[string]GroundTruth
+	orch           protocol.ReviewOrchestrator
+	factory        func(name string) (protocol.Runner, error)
+	graderRunner   protocol.Runner
+	graderName     string
+	graderModel    string
+	builtinGrader  bool
+	judgeActive    bool
+	tier           protocol.ReviewTier
+	crHome         string
+	budgets        reserveBudgets
+	initialReserve float64
+	unlimited      bool
+}
+
+func scheduleSuite(ctx context.Context, run *suiteRun) (results []Result, halted bool, reason string, overrun float64, audit Audit) {
+	tasks := run.tasks
+	results = make([]Result, len(tasks))
+	attempted := make([]bool, len(tasks))
+	ch := make(chan prOutcome, len(tasks))
+	spent := 0.0
+	reserve := run.initialReserve
+	reserveAtAdmission := make([]float64, len(tasks))
+	inflight := 0
+	next := 0
+	canAdmit := func() bool {
+		if run.unlimited {
+			return true
+		}
+		return spent+float64(inflight+1)*reserve <= run.opts.MaxCostUSD+1e-9
+	}
+	for {
+		for !halted && next < len(tasks) && inflight < run.opts.Concurrency && canAdmit() {
+			idx := next
+			next++
+			inflight++
+			attempted[idx] = true
+			reserveAtAdmission[idx] = reserve
+			task := &tasks[idx]
+			gtVal := run.truths[task.Task]
+			go func() {
+				ch <- runSuitePR(ctx, run, idx, task, &gtVal)
+			}()
+		}
+		if inflight == 0 {
+			if halted || next >= len(tasks) {
+				break
+			}
+			if !run.unlimited {
+				halted = true
+				reason = "next_pr_exceeds_budget"
+			}
+			break
+		}
+		out := <-ch
+		inflight--
+		res := out.result
+		priorReserve := reserveAtAdmission[out.idx]
+		prCost, accuracy := settleOutcome(&out, priorReserve)
+		res.CostUSD = prCost
+		res.CostAccuracy = string(accuracy)
+		results[out.idx] = res
+		spent += prCost
+		if prCost > priorReserve+1e-9 {
+			overrun += prCost - priorReserve
+			if !halted {
+				halted = true
+				reason = "reserve_overrun"
+			}
+		}
+		if prCost > reserve {
+			reserve = prCost
+		}
+	}
+	for i := range results {
+		if !attempted[i] {
+			results[i] = Result{TaskID: tasks[i].Task, Repo: tasks[i].Repo, PR: tasks[i].PR, Status: statusSkippedBudget, UnmatchedCommentsDetail: []UnmatchedComment{}, MatchedIssueIDs: []string{}}
+		}
+	}
+	audit = Audit{ContactedHosts: []string{}, BlockedEgressScope: scopeProxyObserved}
+	return results, halted, reason, overrun, audit
+}
+
+func settleOutcome(out *prOutcome, priorReserve float64) (float64, protocol.CostAccuracy) {
+	if out.allUsageMissing {
+		return priorReserve, protocol.CostAccuracyEstimated
+	}
+	accuracy := out.accuracy
+	if accuracy == "" {
+		accuracy = protocol.CostAccuracyExact
+	}
+	if !out.reviewCostKnown || !out.graderCostKnown {
+		accuracy = protocol.CostAccuracyEstimated
+	}
+	return out.result.ReviewCostUSD + out.grade.GraderCostUSD + out.missingChargeUSD, accuracy
+}
+
+func runSuitePR(ctx context.Context, run *suiteRun, idx int, task *Task, gt *GroundTruth) prOutcome {
+	start := time.Now()
+	out := prOutcome{idx: idx, result: Result{TaskID: task.Task, Repo: task.Repo, PR: task.PR, Status: statusFailed, MatchedIssueIDs: []string{}, UnmatchedCommentsDetail: []UnmatchedComment{}}}
+	defer func() { out.result.DurationMs = time.Since(start).Milliseconds() }()
+	snapDir, cleanup, err := MaterializeTaskSnapshot(ctx, task, SnapshotOptions{
+		CRHome: run.crHome, GitRemoteURLTemplate: run.opts.GitRemoteURLTemplate, Blind: run.opts.Blind, KeepSnapshots: run.opts.KeepSnapshots,
+	})
+	if err != nil {
+		out.result.Error = sanitizeUnknownErr(err)
+		out.result.ReviewCostKnown = true
+		out.result.GraderCostKnown = true
+		return out
+	}
+	defer cleanup()
+	var round1 protocol.Round1Result
+	gotResult := false
+	env, startErr := session.Start(ctx, &session.StartOptions{
+		RepoRoot:                 snapDir,
+		HomeDir:                  run.opts.HomeDir,
+		CRHome:                   run.crHome,
+		ConfigPath:               run.opts.ConfigPath,
+		BaseRef:                  baseTagName,
+		NoExecVerify:             !run.opts.ExecVerify,
+		NoCache:                  true,
+		Tier:                     run.tier,
+		Orchestrator:             run.orch,
+		OnRound1Result:           func(res protocol.Round1Result) { round1 = res; gotResult = true },
+		DisablePlusAutoDiscovery: true,
+		NoTelemetry:              run.opts.NoTelemetry,
+		Stderr:                   run.opts.Stderr,
+		Now:                      run.opts.Now,
+	})
+	if startErr != nil {
+		out.result.Status = statusFailed
+		out.result.Error = sanitizeUnknownErr(startErr)
+		out.allUsageMissing, out.reviewCostKnown = classifyReviewUsage(gotResult, &round1)
+		out.result.ReviewCostUSD, out.accuracy = reviewCostParts(&round1, gotResult)
+		if !out.allUsageMissing {
+			missing := countMissingInvocations(&round1)
+			out.missingChargeUSD += float64(missing) * run.budgets.heavyCallBudget
+			if missing > 0 {
+				out.reviewCostKnown = false
+			}
+		}
+		out.result.GraderCostKnown = true
+		out.graderCostKnown = true
+		return out
+	}
+	comments := MapFindingsToComments(env.Findings)
+	out.comments = comments
+	out.result.CommentsList = comments
+	out.result.Comments = len(comments)
+	out.result.ReviewCostUSD, out.accuracy = reviewCostParts(&round1, gotResult)
+	out.allUsageMissing, out.reviewCostKnown = classifyReviewUsage(gotResult, &round1)
+	if !out.allUsageMissing {
+		missing := countMissingInvocations(&round1)
+		out.missingChargeUSD += float64(missing) * run.budgets.heavyCallBudget
+		if missing > 0 {
+			out.reviewCostKnown = false
+		}
+	}
+	issues := gt.Issues
+	grade := GradePR(ctx, run.graderRunner, issues, comments, &GraderOptions{
+		Runner: run.graderName, Model: run.graderModel, GraderCmd: run.opts.GraderCmd, JudgePrecision: run.judgeActive,
+		Timeout: run.opts.GraderTimeout, CRHome: run.crHome, WorkDir: snapDir,
+	})
+	out.grade = grade
+	out.graderCostKnown = grade.GraderCostKnown || (grade.GraderMissingCalls == 0 && grade.GraderCostUSD == 0 && run.opts.GraderCmd != "")
+	if grade.GraderMissingCalls > 0 {
+		out.graderCostKnown = false
+		out.missingChargeUSD += float64(grade.GraderMissingCalls) * run.budgets.graderCallBudget
+	}
+	applyGradeToResult(&out.result, &grade)
+	out.result.Status = grade.Status
+	if out.result.Status == "" {
+		out.result.Status = statusCompleted
+	}
+	out.result.Error = grade.Error
+	return out
+}
+
+func classifyReviewUsage(gotResult bool, round1 *protocol.Round1Result) (allMissing, known bool) {
+	if !gotResult {
+		return true, false
+	}
+	if len(round1.Invocations) == 0 {
+		known = round1.CostAccuracy != "" || round1.CostUSD > 0 || round1.TotalInputTokens > 0 || round1.TotalOutputTokens > 0
+		return !known, known
+	}
+	known = true
+	for i := range round1.Invocations {
+		if !round1.Invocations[i].CostKnown {
+			known = false
+		}
+	}
+	return false, known
+}
+
+func countMissingInvocations(round1 *protocol.Round1Result) int {
+	missing := 0
+	for i := range round1.Invocations {
+		if !round1.Invocations[i].CostKnown {
+			missing++
+		}
+	}
+	return missing
+}
+
+func reviewCostParts(round1 *protocol.Round1Result, gotResult bool) (cost float64, accuracy protocol.CostAccuracy) {
+	if !gotResult {
+		return 0, protocol.CostAccuracyEstimated
+	}
+	cost = round1.CostUSD
+	accuracy = round1.CostAccuracy
+	if accuracy == "" && cost > 0 {
+		accuracy = protocol.CostAccuracyEstimated
+	}
+	return cost, accuracy
+}
+
+func applyGradeToResult(res *Result, grade *GradeOutcome) {
+	res.Issues = grade.IssuesP0 + grade.IssuesP1 + grade.IssuesP2
+	res.Found = grade.Found
+	res.IssuesP0, res.IssuesP1, res.IssuesP2 = grade.IssuesP0, grade.IssuesP1, grade.IssuesP2
+	res.FoundP0, res.FoundP1, res.FoundP2 = grade.FoundP0, grade.FoundP1, grade.FoundP2
+	res.MatchedComments = grade.MatchedComments
+	res.UnmatchedComments = len(grade.Unmatched)
+	res.JudgedTruePositives = grade.JudgedTruePos
+	res.UnjudgedComments = grade.Unjudged
+	res.MatchedIssueIDs = grade.MatchedIssueIDs
+	if res.MatchedIssueIDs == nil {
+		res.MatchedIssueIDs = []string{}
+	}
+	res.UnmatchedCommentsDetail = grade.Unmatched
+	if res.UnmatchedCommentsDetail == nil {
+		res.UnmatchedCommentsDetail = []UnmatchedComment{}
+	}
+}
+
+//nolint:gocognit // artifact writer handles several file kinds sequentially
+func writeSuiteArtifacts(outDir string, report *SuiteReport) error {
+	clean := filepath.Clean(outDir)
+	if err := statefs.MkdirAllPath(clean, 0o750); err != nil {
+		return err
+	}
+	reportBytes, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := statefs.WriteFileAtomicPath(filepath.Join(clean, "report.json"), append(reportBytes, '\n'), 0o600); err != nil {
+		return err
+	}
+	for i := range report.Results {
+		r := &report.Results[i]
+		if r.Status == statusSkippedBudget {
+			continue
+		}
+		dir := filepath.Join(clean, "prs", sanitizeTaskDir(r.TaskID))
+		if mkErr := statefs.MkdirAllPath(dir, 0o750); mkErr != nil {
+			return mkErr
+		}
+		resultBytes, marshalErr := json.MarshalIndent(r, "", "  ")
+		if marshalErr != nil {
+			return marshalErr
+		}
+		if wErr := statefs.WriteFileAtomicPath(filepath.Join(dir, "result.json"), append(resultBytes, '\n'), 0o600); wErr != nil {
+			return wErr
+		}
+		if r.Status == statusCompleted || r.Status == statusGradingFailed || r.Status == statusJudgeFailed {
+			reviewBytes, marshalErr := json.MarshalIndent(Output{Comments: r.CommentsList}, "", "  ")
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if wErr := statefs.WriteFileAtomicPath(filepath.Join(dir, "review.json"), append(reviewBytes, '\n'), 0o600); wErr != nil {
+				return wErr
+			}
+		}
+		if r.Status == statusCompleted || r.Status == statusJudgeFailed {
+			grading := map[string]any{
+				"unmatchedComments": r.UnmatchedCommentsDetail,
+				"issueResults":      matchedIssueResults(r.MatchedIssueIDs),
+			}
+			gradingBytes, marshalErr := json.MarshalIndent(grading, "", "  ")
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if wErr := statefs.WriteFileAtomicPath(filepath.Join(dir, "grading.json"), append(gradingBytes, '\n'), 0o600); wErr != nil {
+				return wErr
+			}
+		}
+	}
+	return nil
+}
+
+func matchedIssueResults(ids []string) []map[string]any {
+	out := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, map[string]any{"issueId": id, "found": true})
+	}
+	return out
+}
+
+// FormatSuiteText renders a readable summary table.
+func FormatSuiteText(report *SuiteReport) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "preset=%s tier=%s runner=%s hermetic=%v(%s) blind=%v\n", report.Preset, report.Tier, report.Runner, report.Hermetic, report.HermeticMode, report.Blind)
+	fmt.Fprintf(&b, "completed=%d failed=%d skipped_budget=%d budget_halted=%v\n", report.CompletedPRs, report.FailedPRs, report.SkippedBudgetPRs, report.BudgetHalted)
+	fmt.Fprintf(&b, "recall=%s p0p1_recall=%s raw_precision=%s judged_precision=%s f1=%s\n", formatMetric(report.OverallRecall), formatMetric(report.P0P1Recall), formatMetric(report.RawPrecision), formatMetric(report.JudgedPrecision), formatMetric(report.F1))
+	fmt.Fprintf(&b, "total_cost_usd=%.4f accuracy=%s reserve_per_pr_usd=%.4f overrun=%.4f\n", report.TotalCostUSD, report.CostAccuracy, report.ReservePerPRUSD, report.BudgetOverrunUSD)
+	fmt.Fprintf(&b, "submitted=%d succeeded=%d failed=%d skipped=%d\n", len(report.Results), report.CompletedPRs, report.FailedPRs, report.SkippedBudgetPRs)
+	return b.String()
+}
+
+func formatMetric(v *float64) string {
+	if v == nil {
+		return "-"
+	}
+	return fmt.Sprintf("%.2f%%", *v*100)
+}
+
+// Run executes a single-pass cr v2 Round 1 review and maps Findings into Output.
+func Run(ctx context.Context, opts *Options) (Output, error) {
+	out := Output{Comments: []Comment{}}
+	if opts == nil || strings.TrimSpace(opts.RepoRoot) == "" {
+		return out, errors.New("repo root is required")
+	}
+	var meta TaskMetadata
+	if opts.InstructionPath != "" {
+		parsed, err := ParseInstruction(opts.InstructionPath)
+		if err != nil {
+			return out, err
+		}
+		meta = parsed
+	}
+	repoRoot := filepath.Clean(opts.RepoRoot)
+	baseRef := resolveBenchBaseRef(ctx, repoRoot, opts.BaseRef, &meta)
+	tier := opts.Tier
+	if tier != "" && !tier.Valid() {
+		return out, fmt.Errorf("invalid review tier %q: must be base or plus", tier)
+	}
+	crHome := strings.TrimSpace(opts.CRHome)
+	cleanupCRHome := func() {}
+	if crHome == "" {
+		tmpHome, err := statefs.NewTempDir("cr-bench-*")
+		if err != nil {
+			return out, fmt.Errorf("create temp CR_HOME: %w", err)
+		}
+		crHome = tmpHome
+		cleanupCRHome = func() { _ = statefs.RemoveTempDir(tmpHome) }
+	}
+	defer cleanupCRHome()
+	cfg, err := loadBenchConfig(crHome, opts.HomeDir, opts.ConfigPath)
+	if err != nil {
+		return out, err
+	}
+	deps := opts.Deps
+	if deps.Orchestrator == nil {
+		deps.Orchestrator = opts.Orchestrator
+	}
+	var hermetic *hermeticRuntime
+	if opts.Hermetic {
+		hermetic, err = newHermeticRuntime(ctx, &cfg, false, false, "", deps, crHome, opts.HomeDir)
+		if err != nil {
+			return out, err
+		}
+		defer hermetic.close()
+	}
+	factory := newBenchRunnerFactory(&cfg, hermetic, deps)
+	orch := buildBenchOrchestrator(&cfg, crHome, opts.HomeDir, opts.ConfigPath, opts.NoTelemetry, opts.Stderr, opts.Now, factory, deps)
+	runRoot := repoRoot
+	sessionBase := baseRef
+	cleanupSnap := func() {}
+	if opts.Blind {
+		snapDir, cleanup, snapErr := MaterializeLocalSnapshot(ctx, repoRoot, baseRef, SnapshotOptions{
+			CRHome: crHome, GitRemoteURLTemplate: opts.GitRemoteURLTemplate, Blind: true, KeepSnapshots: opts.KeepSnapshots,
+		})
+		if snapErr != nil {
+			return out, snapErr
+		}
+		runRoot = snapDir
+		sessionBase = "greptile-base"
+		cleanupSnap = cleanup
+	}
+	defer cleanupSnap()
+	env, err := session.Start(ctx, &session.StartOptions{
+		RepoRoot:                 runRoot,
+		HomeDir:                  opts.HomeDir,
+		CRHome:                   crHome,
+		ConfigPath:               opts.ConfigPath,
+		BaseRef:                  sessionBase,
+		NoExecVerify:             !opts.ExecVerify,
+		NoCache:                  true,
+		Tier:                     tier,
+		Orchestrator:             orch,
+		DisablePlusAutoDiscovery: true,
+		NoTelemetry:              opts.NoTelemetry,
+		Stderr:                   opts.Stderr,
+		Now:                      opts.Now,
+	})
+	if err != nil {
+		return out, err
+	}
+	out.Comments = MapFindingsToComments(env.Findings)
+	return out, nil
+}
+
+func resolveBenchBaseRef(ctx context.Context, repoRoot, explicit string, meta *TaskMetadata) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	for _, candidate := range []string{meta.MergeBaseSHA, meta.BaseCommit, meta.BaseSHA} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	gitHome := filepath.Join(os.TempDir(), "cr-bench-git-home")
+	env := gitBaseEnv(gitHome)
+	if _, err := runGit(ctx, repoRoot, env, "rev-parse", "--verify", "--quiet", "greptile-base^{commit}"); err == nil {
+		return "greptile-base"
+	}
+	return ""
+}

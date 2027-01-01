@@ -26,6 +26,9 @@ type falsifierStageResult struct {
 	ResumeToken  string
 	InputTokens  int64
 	OutputTokens int64
+	CostUSD      float64
+	CostAccuracy protocol.CostAccuracy
+	Invocations  []protocol.InvocationUsage
 }
 
 func (o *Orchestrator) runFalsifier(
@@ -82,8 +85,21 @@ func (o *Orchestrator) runFalsifier(
 		tokens := finalizeInvocationTokens(cfg, pricing.TierHeavy, runnerName, model, price, res.Tokens)
 		out.InputTokens += tokens.InputTokens
 		out.OutputTokens += tokens.OutputTokens
-
+		out.CostUSD += tokens.CostUSD
+		out.CostAccuracy = mergeReviewCostAccuracy(out.CostAccuracy, tokens.CostAccuracy)
 		status := classifyTelemetryRunnerStatus(runErr, retried)
+		out.Invocations = append(out.Invocations, protocol.InvocationUsage{
+			Role:         leadRoleName,
+			Runner:       runnerName,
+			Model:        model,
+			InputTokens:  tokens.InputTokens,
+			OutputTokens: tokens.OutputTokens,
+			CostUSD:      tokens.CostUSD,
+			CostAccuracy: tokens.CostAccuracy,
+			CostKnown:    tokens.CostAccuracy != "" || tokens.InputTokens > 0 || tokens.OutputTokens > 0,
+			Status:       string(status),
+		})
+
 		rawCount, validCount, clusterCount := gate.RawCount, gate.ValidCount, len(batch)
 		payload := telemetry.RunnerInvocationPayload{
 			Role:                leadRoleName,
