@@ -2,6 +2,7 @@ package bench
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -221,5 +222,58 @@ func TestSpec26ReserveScalingFormula(t *testing.T) {
 	}
 	if reserves[1] <= reserves[0] {
 		t.Fatalf("large PR reserve=%v should exceed small=%v", reserves[1], reserves[0])
+	}
+}
+
+func TestSpec26ReserveUsesVerificationLensModelTier(t *testing.T) {
+	cfg := config.Default()
+	cfg.Models.Heavy = config.ModelTierConfig{
+		Runner: "claude", Model: "heavy-model", RunnerExplicit: true, ModelExplicit: true,
+		Pricing: &pricing.Rates{InputPer1M: 10, OutputPer1M: 20},
+	}
+	cfg.Models.Light = config.ModelTierConfig{
+		Runner: "claude", Model: "light-model", RunnerExplicit: true, ModelExplicit: true,
+		Pricing: &pricing.Rates{InputPer1M: 1, OutputPer1M: 2},
+	}
+	cfg.LeadReviewer = config.LeadReviewerConfig{Runner: "claude", Model: "heavy-model", RunnerExplicit: true, ModelExplicit: true}
+	v := cfg.Lenses["verification"]
+	v.Enabled = true
+	v.Runner = ""
+	v.Model = ""
+	v.RunnerExplicit = false
+	v.ModelExplicit = false
+	v.Tier = ""
+	v.TierExplicit = false
+	cfg.Lenses["verification"] = v
+
+	without := computeReserveBudgets(&cfg, protocol.ReviewTierBase, false, false, false, "claude", "claude-sonnet-5-5", 2, 2)
+	with := computeReserveBudgets(&cfg, protocol.ReviewTierBase, true, false, false, "claude", "claude-sonnet-5-5", 2, 2)
+	wantVerifyBudget := 120000*1.0/1e6 + 8000*2.0/1e6
+	if math.Abs((with.initial-without.initial)-wantVerifyBudget) > 1e-9 {
+		t.Fatalf("verification reserve delta=%v want light verification budget=%v", with.initial-without.initial, wantVerifyBudget)
+	}
+
+	// Explicit tier: heavy routes verification through the heavy pricing.
+	heavyCfg := cfg
+	heavyCfg.Lenses = maps.Clone(cfg.Lenses)
+	vh := heavyCfg.Lenses["verification"]
+	vh.Tier = pricing.TierHeavy
+	vh.TierExplicit = true
+	heavyCfg.Lenses["verification"] = vh
+	heavyWith := computeReserveBudgets(&heavyCfg, protocol.ReviewTierBase, true, false, false, "claude", "claude-sonnet-5-5", 2, 2)
+	wantHeavyVerifyBudget := 120000*10.0/1e6 + 8000*20.0/1e6
+	if math.Abs((heavyWith.initial-without.initial)-wantHeavyVerifyBudget) > 1e-9 {
+		t.Fatalf("heavy verification reserve delta=%v want heavy budget=%v", heavyWith.initial-without.initial, wantHeavyVerifyBudget)
+	}
+
+	// Disabled verification adds no reserve.
+	disabledCfg := cfg
+	disabledCfg.Lenses = maps.Clone(cfg.Lenses)
+	vd := disabledCfg.Lenses["verification"]
+	vd.Enabled = false
+	disabledCfg.Lenses["verification"] = vd
+	disabledWith := computeReserveBudgets(&disabledCfg, protocol.ReviewTierBase, true, false, false, "claude", "claude-sonnet-5-5", 2, 2)
+	if math.Abs(disabledWith.initial-without.initial) > 1e-9 {
+		t.Fatalf("disabled verification added reserve: delta=%v", disabledWith.initial-without.initial)
 	}
 }

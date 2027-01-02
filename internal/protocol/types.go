@@ -10,6 +10,9 @@ import (
 // SchemaVersion is the current JSON wire schema version emitted by cr.
 const SchemaVersion = 1
 
+// VerificationMaxTurns caps Round 1 empirical/static verification Runner calls.
+const VerificationMaxTurns = 6
+
 // Semantic CLI exit codes defined in docs/protocol-and-config-schema.md.
 const (
 	ExitApproved         = 0

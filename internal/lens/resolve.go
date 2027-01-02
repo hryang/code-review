@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/pathglob"
@@ -57,6 +58,7 @@ type ResolvedLens struct {
 	AbsorbedLenses        []string
 	ZeroTool              bool
 	SandboxMode           protocol.SandboxMode
+	Timeout               time.Duration
 	AxisFocus             string
 	Command               []string
 	SkillContent          string
@@ -316,6 +318,7 @@ func newBaseResolvedLens(id string, lensCfg *config.LensConfig) ResolvedLens {
 		ConfigModelExplicit:   lensCfg.ModelExplicit || lensCfg.ConfigModelExplicit,
 		HasExplicitOverride:   lensCfg.RunnerExplicit || lensCfg.ModelExplicit || lensCfg.TierExplicit || strings.TrimSpace(lensCfg.Tier) != "" || strings.TrimSpace(lensCfg.Skill) != "" || len(lensCfg.Command) > 0,
 		SandboxMode:           sandbox,
+		Timeout:               lensCfg.Timeout.Std(),
 		AxisFocus:             lensCfg.AxisFocus,
 		CompatibilityWarnings: make([]protocol.CompatibilityWarning, 0),
 	}

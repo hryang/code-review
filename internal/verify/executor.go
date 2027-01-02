@@ -37,6 +37,9 @@ func NewExecutor() *Executor {
 
 // RunVerification executes the empirical verification lens inside a disposable
 // /tmp/cr-verify-* copy of req.TreeSHA and destroys the copy before returning.
+// Static read-only fallback skips snapshot materialization and baseline tests.
+//
+//nolint:gocognit,gocyclo // empirical/static branches and downgrade path are explicit
 func (e *Executor) RunVerification(ctx context.Context, req *reviewer.VerificationRequest) (reviewer.VerificationOutcome, error) {
 	if req == nil {
 		return reviewer.VerificationOutcome{}, errors.New("verification request is nil")
@@ -50,6 +53,15 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 		round = e.Round
 	}
 
+	effectiveModel := strings.TrimSpace(req.Lens.Model)
+	if effectiveModel == "" {
+		effectiveModel = strings.TrimSpace(req.LeadModel)
+	}
+	effectiveRunner := strings.TrimSpace(req.Lens.Runner)
+	staticFallback := !canApplySeatbelt() ||
+		!protocol.SupportsEphemeralWorktreeExec(req.Runner) ||
+		req.Lens.SandboxMode == protocol.SandboxRepoReadOnly
+
 	ruleRefs := make([]string, 0, len(req.RulePrecedents))
 	for i := range req.RulePrecedents {
 		p := &req.RulePrecedents[i]
@@ -61,20 +73,28 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 	topo := CompileTopology(req.RepoRoot, &req.Config, req.ChangedFiles, req.NetDiff, req.SpecPaths, ruleRefs)
 	if !hasRunnableVerificationHarness(req, &topo) {
 		return reviewer.VerificationOutcome{
-			Report:     "## Empirical Verification\nNo runnable test harness or executable probe target configured for changed files; no verified findings.\n",
-			Mode:       protocol.VerificationModeEmpiricalExec,
-			RunnerName: req.Lens.Runner,
-			Model:      req.Lens.Model,
+			Report:      "## Empirical Verification\nNo runnable test harness or executable probe target configured for changed files; no verified findings.\n",
+			Mode:        protocol.VerificationModeEmpiricalExec,
+			SandboxMode: verificationSandboxMode(staticFallback),
+			RunnerName:  effectiveRunner,
+			Model:       effectiveModel,
 		}, nil
 	}
 
-	tmpDir, cleanup, err := MaterializeTree(ctx, req.RepoRoot, req.SessionID, round, req.TreeSHA)
-	if err != nil {
-		return reviewer.VerificationOutcome{}, fmt.Errorf("materialize verification sandbox: %w", err)
+	var (
+		tmpDir        string
+		baselineBlock string
+	)
+	if !staticFallback {
+		var err error
+		var cleanup func()
+		tmpDir, cleanup, err = MaterializeTree(ctx, req.RepoRoot, req.SessionID, round, req.TreeSHA)
+		if err != nil {
+			return reviewer.VerificationOutcome{}, fmt.Errorf("materialize verification sandbox: %w", err)
+		}
+		defer cleanup()
+		baselineBlock = runBaselineInDir(ctx, tmpDir, req)
 	}
-	defer cleanup()
-
-	baselineBlock := runBaselineInDir(ctx, tmpDir, req)
 
 	timeout := resolveVerificationTimeout(req)
 	role := strings.TrimSpace(req.Lens.ID)
@@ -82,8 +102,8 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 		role = defaultRoleName
 	}
 
-	staticFallback := !canApplySeatbelt() || !protocol.SupportsEphemeralWorktreeExec(req.Runner)
 	prompt := buildVerificationPrompt(req, &topo, baselineBlock, staticFallback)
+	promptBytes := int64(len(prompt))
 	start := time.Now()
 	runMode := func(sandboxMode protocol.SandboxMode, workDir, promptText string) (protocol.RunResult, error) {
 		return req.Runner.Run(ctx, protocol.RunRequest{
@@ -93,8 +113,9 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 			ReadOnlyDirs: req.ReadOnlyDirs,
 			Prompt:       promptText,
 			JSONSchema:   "", // Verification Review Lens emits free Markdown.
-			Model:        req.Lens.Model,
+			Model:        effectiveModel,
 			Effort:       req.Effort,
+			MaxTurns:     protocol.VerificationMaxTurns,
 			Timeout:      timeout,
 			Ephemeral:    req.Ephemeral,
 		})
@@ -113,15 +134,8 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 			staticFallback = true
 			staticPrompt := buildVerificationPrompt(req, &topo, baselineBlock, true)
 			retryRes, retryErr := runMode(protocol.SandboxRepoReadOnly, req.RepoRoot, staticPrompt)
-			res.Duration += retryRes.Duration
-			res.Tokens.InputTokens += retryRes.Tokens.InputTokens
-			res.Tokens.OutputTokens += retryRes.Tokens.OutputTokens
-			res = protocol.RunResult{
-				Output:      retryRes.Output,
-				Tokens:      res.Tokens,
-				Duration:    res.Duration,
-				ResumeToken: retryRes.ResumeToken,
-			}
+			promptBytes += int64(len(staticPrompt))
+			res = mergeFallbackRunResults(&res, &retryRes)
 			runErr = retryErr
 		}
 	}
@@ -134,13 +148,17 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 	if staticFallback {
 		mode = protocol.VerificationModeStaticReadOnlyFallback
 	}
+	sandboxMode := verificationSandboxMode(staticFallback)
 	outcome := reviewer.VerificationOutcome{
-		Report:     res.Output,
-		Mode:       mode,
-		Duration:   dur,
-		Tokens:     res.Tokens,
-		RunnerName: req.Lens.Runner,
-		Model:      req.Lens.Model,
+		Report:      res.Output,
+		Mode:        mode,
+		SandboxMode: sandboxMode,
+		Duration:    dur,
+		Tokens:      res.Tokens,
+		RunnerName:  effectiveRunner,
+		Model:       effectiveModel,
+		PromptBytes: promptBytes,
+		OutputBytes: int64(len(res.Output) + len(res.JSON)),
 	}
 	if runErr != nil {
 		if errors.Is(runErr, runner.ErrSandboxUnavailable) {
@@ -163,6 +181,29 @@ func (e *Executor) RunVerification(ctx context.Context, req *reviewer.Verificati
 		outcome.Reason = reason
 	}
 	return outcome, nil
+}
+
+func verificationSandboxMode(staticFallback bool) protocol.SandboxMode {
+	if staticFallback {
+		return protocol.SandboxRepoReadOnly
+	}
+	return protocol.SandboxEphemeralWorktreeExec
+}
+
+func mergeFallbackRunResults(first, retry *protocol.RunResult) protocol.RunResult {
+	combined := *retry
+	combined.Duration = first.Duration + retry.Duration
+	combined.Tokens.InputTokens = first.Tokens.InputTokens + retry.Tokens.InputTokens
+	combined.Tokens.UncachedInputTokens = first.Tokens.UncachedInputTokens + retry.Tokens.UncachedInputTokens
+	combined.Tokens.CacheWriteTokens = first.Tokens.CacheWriteTokens + retry.Tokens.CacheWriteTokens
+	combined.Tokens.CachedInputTokens = first.Tokens.CachedInputTokens + retry.Tokens.CachedInputTokens
+	combined.Tokens.OutputTokens = first.Tokens.OutputTokens + retry.Tokens.OutputTokens
+	combined.Tokens.NumTurns = first.Tokens.NumTurns + retry.Tokens.NumTurns
+	combined.Tokens.CostUSD = first.Tokens.CostUSD + retry.Tokens.CostUSD
+	if combined.Tokens.CostAccuracy == "" {
+		combined.Tokens.CostAccuracy = first.Tokens.CostAccuracy
+	}
+	return combined
 }
 
 // ParseEnvUnavailable checks whether report contains a trimmed
@@ -231,11 +272,14 @@ func hasRunnableVerificationHarness(req *reviewer.VerificationRequest, topo *Tes
 }
 
 func resolveVerificationTimeout(req *reviewer.VerificationRequest) time.Duration {
-	if t := req.Config.Timeout.Std(); t > 0 {
-		return t
+	if req.Lens.Timeout > 0 {
+		return req.Lens.Timeout
 	}
 	if req.Timeout > 0 {
 		return req.Timeout
+	}
+	if t := req.Config.Timeout.Std(); t > 0 {
+		return t
 	}
 	return config.DefaultVerificationTimeout
 }
@@ -325,6 +369,7 @@ func buildVerificationPrompt(req *reviewer.VerificationRequest, topo *TestTopolo
 		b.WriteString("- Treat <cr_baseline_test_run> as deterministic Go-side baseline evidence when present. Audit <cr_test_topology> plus newly added/modified test files for always-true assertions, fake mocks, and missing unit-test gaps.\n")
 		b.WriteString("- Perform static path falsification: trace changed exported functions across empty/nil/zero-length/boundary inputs and reachable call sites from source. Cite exact file paths and lines. Do NOT create, edit, or delete files and do NOT run probes or shell commands.\n")
 		b.WriteString("- This is STATIC READ-ONLY FALSIFICATION — NO PROBE EXECUTED. Do NOT output `VERIFICATION_STATUS: pass` or claim runtime test execution; report findings as static code leads with evidence from source.\n")
+		fmt.Fprintf(&b, "- HARD TURN BUDGET (MaxTurns=%d, CRITICAL): complete this read-only audit in at most 3 tool-call turns; by turn %d at the latest call NO tools and output your final Markdown verification report immediately.\n", protocol.VerificationMaxTurns, protocol.VerificationMaxTurns)
 		b.WriteString("- Output free-form Markdown evidence (exact source path/line and expected vs actual). Do NOT wrap output in JSON.\n")
 	} else {
 		b.WriteString("\n[NON-INTERACTIVE EPHEMERAL SANDBOX DISCIPLINE]\n")

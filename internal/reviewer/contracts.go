@@ -188,12 +188,15 @@ type VerificationRequest struct {
 type VerificationOutcome struct {
 	Report         string
 	Mode           protocol.VerificationMode
+	SandboxMode    protocol.SandboxMode
 	EnvUnavailable bool
 	Reason         string
 	Duration       time.Duration
 	Tokens         protocol.TokenUsage
 	RunnerName     string
 	Model          string
+	PromptBytes    int64
+	OutputBytes    int64
 }
 
 // VerificationExecutor runs Round 1 empirical verification probes and Round 2..N

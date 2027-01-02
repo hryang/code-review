@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -127,8 +128,45 @@ func computeTaskReserves(cfg *config.Config, tier protocol.ReviewTier, execVerif
 	return base, reserves
 }
 
+func routedReserveConfig(cfg *config.Config) *config.Config {
+	if cfg == nil {
+		return nil
+	}
+	copied := *cfg
+	copied.Lenses = maps.Clone(cfg.Lenses)
+	copied.ApplyModelRouting()
+	return &copied
+}
+
+func verificationReserveQuote(cfg *config.Config, fallback pricing.Quote) (pricing.Quote, bool) {
+	lensCfg, ok := cfg.Lenses["verification"]
+	if !ok || !lensCfg.Enabled {
+		return pricing.Quote{}, false
+	}
+	tier := config.LensTier("verification", lensCfg.Tier)
+	runnerName := strings.TrimSpace(lensCfg.Runner)
+	model := strings.TrimSpace(lensCfg.Model)
+	if model == "" {
+		return fallback, true
+	}
+	var override *pricing.Rates
+	if tier == pricing.TierHeavy {
+		override = cfg.Models.Heavy.Pricing
+		if runnerName == "" {
+			runnerName = cfg.Models.Heavy.Runner
+		}
+	} else {
+		override = cfg.Models.Light.Pricing
+		if runnerName == "" {
+			runnerName = cfg.Models.Light.Runner
+		}
+	}
+	return pricing.Resolve(runnerName, model, tier, override), true
+}
+
 func computeReserveBudgets(cfg *config.Config, _ protocol.ReviewTier, execVerify, builtinGrader, judge bool, graderRunner, graderModel string, structuredTurns, changedFiles int) reserveBudgets {
 	factor := float64(normalizedGraderTurns(structuredTurns))
+	routedCfg := routedReserveConfig(cfg)
 	lightQuote := pricing.Resolve(cfg.Models.Light.Runner, cfg.Models.Light.Model, pricing.TierLight, cfg.Models.Light.Pricing)
 	heavyQuote := pricing.Resolve(cfg.Models.Heavy.Runner, cfg.Models.Heavy.Model, pricing.TierHeavy, cfg.Models.Heavy.Pricing)
 	leadQuote := pricing.Resolve(cfg.LeadReviewer.Runner, cfg.LeadReviewer.Model, pricing.TierHeavy, cfg.Models.Heavy.Pricing)
@@ -136,15 +174,16 @@ func computeReserveBudgets(cfg *config.Config, _ protocol.ReviewTier, execVerify
 	baseHeavyBudget := callBudgetForRates(heavyQuote.Rates, 120000, 8000)
 	heavyScale := float64(projectedHeavyUnits(changedFiles)) * adaptiveTurnFactor(adaptiveHeavyTurnsForReserve(changedFiles))
 	heavyBudget := baseHeavyBudget * heavyScale
-	leadBudget := callBudgetForRates(leadQuote.Rates, 120000, 8000)
 	falsifierBudget := callBudgetForRates(leadQuote.Rates, 40000, 4000)
 	review := lightBudget + heavyBudget + falsifierBudget
 	for i := range cfg.Models.Plus {
 		plusQuote := pricing.Resolve(cfg.Models.Plus[i].Runner, cfg.Models.Plus[i].Model, pricing.TierHeavy, cfg.Models.Plus[i].Pricing)
 		review += callBudgetForRates(plusQuote.Rates, 120000, 8000) * heavyScale
 	}
-	if execVerify {
-		review += leadBudget
+	if execVerify && routedCfg != nil {
+		if verifyQuote, ok := verificationReserveQuote(routedCfg, leadQuote); ok {
+			review += callBudgetForRates(verifyQuote.Rates, 120000, 8000)
+		}
 	}
 	graderBudget := graderCallBudgetFor(graderRunner, graderModel, normalizedGraderTurns(structuredTurns))
 	initial := review
@@ -174,6 +213,7 @@ func applyRunnerOverrides(cfg *config.Config, runnerName, model string) {
 	cfg.Models.Heavy.Model = modelName
 	cfg.Models.Light.Runner = runnerName
 	cfg.Models.Light.Model = modelName
+	cfg.ApplyModelRouting()
 }
 
 func buildBenchOrchestrator(

@@ -9,6 +9,7 @@ import (
 	"github.com/hryang/code-review/internal/config"
 	"github.com/hryang/code-review/internal/lens"
 	"github.com/hryang/code-review/internal/memory"
+	"github.com/hryang/code-review/internal/pricing"
 	"github.com/hryang/code-review/internal/protocol"
 	"github.com/hryang/code-review/internal/statefs"
 	"github.com/hryang/code-review/internal/telemetry"
@@ -16,12 +17,14 @@ import (
 
 // StartRound1 executes the cr v2 four-stage typed pipeline:
 // Stage 0 (Compile) -> Stage 1 (Hunt, concurrent with optional Round 1 verification) -> Stage 2 (Gate + Falsify).
-func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Request) (protocol.Round1Result, error) { //nolint:gocritic,gocyclo // satisfies protocol.ReviewOrchestrator signature
+func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Request) (protocol.Round1Result, error) { //nolint:gocritic // satisfies protocol.ReviewOrchestrator signature
 	var result protocol.Round1Result
 	cfg, err := o.loadConfig()
 	if err != nil {
 		return result, err
 	}
+	cfg.ApplyModelRouting()
+	verifyLens, verificationEnabled := resolveRound1VerificationLens(&cfg)
 	stateRoot, closeState := o.openStateRoot(ctx, req.RepoRoot)
 	defer closeState()
 	rec := telemetry.NewRecorder(stateRoot, cfg.Telemetry, o.noTelemetry, o.stderr, o.now)
@@ -63,9 +66,9 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 		hunterRes, hunterErr = o.runHunters(ctx, &cfg, plan, tier, rec, req.DisablePlusAutoDiscovery, req.StructuredMaxTurns)
 	})
 
-	if !req.NoExecVerify && o.verificationRunner != nil {
+	if !req.NoExecVerify && o.verificationRunner != nil && verificationEnabled {
 		wg.Go(func() {
-			verifyOut, verifyErr = o.runRound1Verification(ctx, &cfg, plan, &req)
+			verifyOut, verifyErr = o.runRound1Verification(ctx, &cfg, plan, &req, &verifyLens)
 		})
 	}
 	wg.Wait()
@@ -78,32 +81,7 @@ func (o *Orchestrator) StartRound1(ctx context.Context, req protocol.Round1Reque
 	result.CostAccuracy = mergeReviewCostAccuracy(result.CostAccuracy, hunterRes.CostAccuracy)
 	result.Invocations = append(result.Invocations, hunterRes.Invocations...)
 	if verifyOut != nil {
-		result.TotalInputTokens += verifyOut.Tokens.InputTokens
-		result.TotalOutputTokens += verifyOut.Tokens.OutputTokens
-		result.CostUSD += verifyOut.Tokens.CostUSD
-		result.CostAccuracy = mergeReviewCostAccuracy(result.CostAccuracy, verifyOut.Tokens.CostAccuracy)
-		result.Invocations = append(result.Invocations, protocol.InvocationUsage{
-			Role:         lensIDVerification,
-			Runner:       cfg.LeadReviewer.Runner,
-			Model:        cfg.LeadReviewer.Model,
-			InputTokens:  verifyOut.Tokens.InputTokens,
-			OutputTokens: verifyOut.Tokens.OutputTokens,
-			CostUSD:      verifyOut.Tokens.CostUSD,
-			CostAccuracy: verifyOut.Tokens.CostAccuracy,
-			CostKnown:    verifyOut.Tokens.CostAccuracy != "" || verifyOut.Tokens.InputTokens > 0 || verifyOut.Tokens.OutputTokens > 0,
-			Status:       "ok",
-		})
-		if verifyOut.EnvUnavailable {
-			msg := strings.TrimSpace(verifyOut.Reason)
-			if msg == "" {
-				msg = "verification execution environment unavailable"
-			}
-			result.Warnings = append(result.Warnings, protocol.Warning{
-				Code:    protocol.WarningVerificationEnvUnavailable,
-				Lens:    lensIDVerification,
-				Message: msg,
-			})
-		}
+		applyRound1VerificationAccounting(&cfg, plan, &verifyLens, verifyOut, verifyErr, &result, rec)
 	}
 	if verifyErr != nil {
 		result.Warnings = append(result.Warnings, protocol.Warning{
@@ -209,11 +187,23 @@ func (o *Orchestrator) runRound1Verification(
 	cfg *config.Config,
 	plan *ChangePlan,
 	req *protocol.Round1Request,
+	verifyLens *lens.ResolvedLens,
 ) (*VerificationOutcome, error) {
-	runnerName, model, _ := resolveLeadModel(cfg)
+	leadRunner, leadModel, _ := resolveLeadModel(cfg)
+	runnerName := ""
+	if verifyLens != nil {
+		runnerName = strings.TrimSpace(verifyLens.Runner)
+	}
+	if runnerName == "" {
+		runnerName = leadRunner
+	}
 	r, err := o.runnerFactory(runnerName)
 	if err != nil {
 		return nil, err
+	}
+	var lensCfg lens.ResolvedLens
+	if verifyLens != nil {
+		lensCfg = *verifyLens
 	}
 	vreq := &VerificationRequest{
 		RepoRoot:       plan.RepoRoot,
@@ -226,19 +216,159 @@ func (o *Orchestrator) runRound1Verification(
 		SpecPaths:      plan.SpecPaths,
 		CanonicalDocs:  plan.CanonicalDocs.All(),
 		RulePrecedents: plan.Precedents,
-		Lens:           lens.ResolvedLens{ID: lensIDVerification},
+		Lens:           lensCfg,
 		DiffManifest:   plan.Manifest,
 		Runner:         r,
 		Config:         cfg.Verification,
-		LeadModel:      model,
+		Timeout:        lensCfg.Timeout,
+		LeadModel:      leadModel,
 		Ephemeral:      true,
 		Effort:         protocol.ReasoningEffortMedium,
 	}
 	out, err := o.verificationRunner.RunVerification(ctx, vreq)
 	if err != nil {
-		return nil, err
+		return &out, err
 	}
 	return &out, nil
+}
+
+func applyRound1VerificationAccounting(
+	cfg *config.Config,
+	plan *ChangePlan,
+	verifyLens *lens.ResolvedLens,
+	verifyOut *VerificationOutcome,
+	verifyErr error,
+	result *protocol.Round1Result,
+	rec *telemetry.Recorder,
+) {
+	verifyStatus := verificationRunnerStatus(verifyOut, verifyErr)
+	verifyRunner := strings.TrimSpace(verifyOut.RunnerName)
+	if verifyRunner == "" && verifyLens != nil {
+		verifyRunner = strings.TrimSpace(verifyLens.Runner)
+	}
+	verifyModel := strings.TrimSpace(verifyOut.Model)
+	if verifyModel == "" && verifyLens != nil {
+		verifyModel = strings.TrimSpace(verifyLens.Model)
+	}
+	if verifyModel == "" {
+		_, leadModel, _ := resolveLeadModel(cfg)
+		verifyModel = strings.TrimSpace(leadModel)
+	}
+	verifyTier := ""
+	if verifyLens != nil {
+		verifyTier = strings.TrimSpace(verifyLens.Tier)
+	}
+	if verifyTier == "" {
+		verifyTier = config.LensTier(lensIDVerification, "")
+	}
+	var verifyPricing *pricing.Rates
+	if verifyTier == pricing.TierHeavy {
+		verifyPricing = cfg.Models.Heavy.Pricing
+	} else {
+		verifyPricing = cfg.Models.Light.Pricing
+	}
+	tokens := finalizeInvocationTokens(cfg, verifyTier, verifyRunner, verifyModel, verifyPricing, verifyOut.Tokens)
+	verifyOut.Tokens = tokens
+	result.TotalInputTokens += tokens.InputTokens
+	result.TotalOutputTokens += tokens.OutputTokens
+	result.CostUSD += tokens.CostUSD
+	result.CostAccuracy = mergeReviewCostAccuracy(result.CostAccuracy, tokens.CostAccuracy)
+	result.Invocations = append(result.Invocations, protocol.InvocationUsage{
+		Role:         lensIDVerification,
+		Runner:       verifyRunner,
+		Model:        verifyModel,
+		InputTokens:  tokens.InputTokens,
+		OutputTokens: tokens.OutputTokens,
+		CostUSD:      tokens.CostUSD,
+		CostAccuracy: tokens.CostAccuracy,
+		CostKnown:    hasTokenUsage(&tokens),
+		Status:       string(verifyStatus),
+	})
+	sandboxMode := verifyOut.SandboxMode
+	if sandboxMode == "" && verifyLens != nil {
+		sandboxMode = verifyLens.SandboxMode
+	}
+	if sandboxMode == "" && verifyOut.Mode == protocol.VerificationModeStaticReadOnlyFallback {
+		sandboxMode = protocol.SandboxRepoReadOnly
+	}
+	payload := telemetry.RunnerInvocationPayload{
+		Role:             lensIDVerification,
+		LensSource:       telemetry.LensSourceNA,
+		SandboxMode:      sandboxMode,
+		Runner:           verifyRunner,
+		Model:            verifyModel,
+		Status:           verifyStatus,
+		DurationMs:       verifyOut.Duration.Milliseconds(),
+		PromptBytes:      verifyOut.PromptBytes,
+		OutputBytes:      verifyOut.OutputBytes,
+		LensTier:         verifyTier,
+		VerificationMode: string(verifyOut.Mode),
+	}
+	maxTurns := protocol.VerificationMaxTurns
+	payload.MaxTurns = &maxTurns
+	fillTokenTelemetry(&payload, &tokens)
+	rec.RecordRunnerInvocation(plan.SessionID, 1, &payload)
+	if verifyOut.EnvUnavailable {
+		msg := strings.TrimSpace(verifyOut.Reason)
+		if msg == "" {
+			msg = "verification execution environment unavailable"
+		}
+		result.Warnings = append(result.Warnings, protocol.Warning{
+			Code:    protocol.WarningVerificationEnvUnavailable,
+			Lens:    lensIDVerification,
+			Message: msg,
+		})
+	}
+}
+
+func resolveRound1VerificationLens(cfg *config.Config) (lens.ResolvedLens, bool) {
+	if cfg == nil {
+		return lens.ResolvedLens{}, false
+	}
+	lensCfg, exists := cfg.Lenses[lensIDVerification]
+	if !exists {
+		d := config.Default()
+		lensCfg = d.Lenses[lensIDVerification]
+		tier := config.LensTier(lensIDVerification, lensCfg.Tier)
+		tierCfg := cfg.Models.Light
+		if tier == pricing.TierHeavy {
+			tierCfg = cfg.Models.Heavy
+		}
+		if !lensCfg.RunnerExplicit {
+			lensCfg.Runner = tierCfg.Runner
+		}
+		if !lensCfg.ModelExplicit {
+			lensCfg.Model = tierCfg.Model
+		}
+	}
+	if !lensCfg.Enabled {
+		return lens.ResolvedLens{}, false
+	}
+	timeout := lensCfg.Timeout.Std()
+	if timeout <= 0 {
+		timeout = config.DefaultLensTimeout
+	}
+	return lens.ResolvedLens{
+		ID:          lensIDVerification,
+		Enabled:     lensCfg.Enabled,
+		Always:      lensCfg.Always,
+		Paths:       append([]string(nil), lensCfg.Paths...),
+		Runner:      strings.TrimSpace(lensCfg.Runner),
+		Model:       strings.TrimSpace(lensCfg.Model),
+		Tier:        config.LensTier(lensIDVerification, lensCfg.Tier),
+		SandboxMode: lensCfg.SandboxMode,
+		Timeout:     timeout,
+	}, true
+}
+
+func verificationRunnerStatus(out *VerificationOutcome, err error) telemetry.RunnerStatus {
+	if err != nil {
+		return telemetry.RunnerStatusError
+	}
+	if out != nil && out.EnvUnavailable {
+		return telemetry.RunnerStatusEnvUnavailable
+	}
+	return telemetry.RunnerStatusOK
 }
 
 func (o *Orchestrator) loadConfig() (config.Config, error) {
